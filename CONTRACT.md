@@ -29,25 +29,25 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 `export interface RegexBudget { deadlineMs: number; calls: number }`,
 `export function createRegexBudget(timeoutMs: number): RegexBudget`.
 `export function makePatternMatcher(filter?: Pick<LineFilter, "pattern" | "regex">, budget?: RegexBudget): ((text: string) => boolean) | undefined`
-- Shared case-insensitive regex/substring matcher (invalid regex falls back to literal substring);
-  throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to `MAX_REGEX_INPUT_CHARS`
-  (2048 chars per line for regex tests only; literal substring mode scans full lines).
-- Regex patterns use JS `RegExp` guarded by a conservative syntactic scanner that ignores escaped
-  characters, `[...]` character classes, and `?` in group prefixes (`(?:`, `(?=`, `(?!`, `(?<name>`,
-  `(?<=`, `(?<!`), and rejects patterns prone to catastrophic V8 backtracking: more than one heavy
-  quantifier (`*`, `+`, `{n,}`, `{n,m}` with `m > 100`) anywhere in the pattern, heavy quantifiers
-  inside a repeated group, variable-length or ambiguous alternation bodies under heavy/large outer
-  repetition (e.g. `(a+)+b`, `(\w+)+`, `(a|aa)+`, `(a{2,3})+`), and more than 6 light variable
-  quantifiers (`?`, `{n,m}` with `n < m`). Bounded exact/light quantifiers and small repetitions
-  such as `(?:foo|bar)+`, `(?:\d{2}:){2}\d{2}`, `(?:a{2})+b`, and `(\d{1,3}\.){3}\d{1,3}` remain
-  allowed. Rejection throws
-  `Rejecting potentially catastrophic regex pattern: ...; use regex: false for literal matching`.
-- Wall-clock safety: each regex matcher checks `Date.now()` every 100 `RegExp.test` calls against a
+- Shared case-insensitive regex/substring matcher (unsupported or invalid regex falls back to
+  literal substring); throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to
+  `MAX_REGEX_INPUT_CHARS` (2048 chars per line for regex tests only; literal substring mode scans
+  full lines).
+- Regex patterns are compiled by `compileSafeRegex` (`./safe-regex.ts`) into a Thompson NFA and
+  simulated with active-state sets plus epsilon-closure per position: O(text.length × states) with
+  no V8 backtracking, so nested/overlapping quantifiers such as `(a+)+b`, `.*.*.*b`, and `(a|aa)+`
+  are evaluated safely and never rejected as "catastrophic". Unsupported syntax (backreferences,
+  lookaround, named groups, invalid escapes/syntax, nesting depth > 32, `{n,m}` with m > 1000, or
+  more than 4000 compiled states) throws `SyntaxError`, and `makePatternMatcher` falls back to
+  literal substring matching. Compiled NFAs are cached in a bounded Map (max 200 patterns).
+- Wall-clock safety: each regex matcher checks `Date.now()` every 100 NFA `test` calls against a
   shared `RegexBudget.deadlineMs` (default 300ms for a single `getLines`/`findFirstMatch`/around
   scan, 500ms shared across a `listCallsWithMatches` invocation) and throws `REGEX_BUDGET_ERROR`
-  when exceeded. There is no hard per-test timeout; safety comes from conservative syntactic
-  rejection, the 2048-char per-line regex input cap, the wall-clock budget, and bounded line scans.
-  `regex: false` forces linear literal substring matching over full lines as the escape hatch.
+  when exceeded. There is no hard per-test timeout; safety comes from linear-time NFA evaluation,
+  the 2048-char per-line regex input cap, the cumulative wall-clock budget, and bounded line scans
+  (5000 per call for `findFirstMatch`/`listCallsWithMatches`, 100000 for `getLines` and global
+  `listCallsWithMatches`). `regex: false` forces linear literal substring matching over full lines
+  as the escape hatch.
 - Used by `ToolCallsDB.getLines`, `ToolCallsDB.findFirstMatch`, `ToolCallsDB.listCallsWithMatches`,
   and `index.ts` around mode so limits and semantics stay identical.
 
@@ -66,10 +66,9 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
     `CallListResult = { calls: CallRecord[]; scanCapped: boolean; scannedCalls: number; scannedLines: number }`.
     `ListOptions` also accepts `output_pattern`, `output_regex`, `output_max_lines`, and `output_max_lines_per_call`.
     When `output_pattern` is non-empty, scans stored `lines.text` newest-call-first using the shared
-    `makePatternMatcher` (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`,
-    if the regex trips the conservative nested/heavy-quantifier scanner, or if the shared 500ms regex
-    scan budget is exceeded) and returns calls with at least one matching line under bounded
-    line budgets (defaults: 100000 lines globally, 5000 lines per call; overridable via
+    `makePatternMatcher` (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`
+    or if the shared 500ms regex scan budget is exceeded) and returns calls with at least one matching
+    line under bounded line budgets (defaults: 100000 lines globally, 5000 lines per call; overridable via
     `output_max_lines` / `output_max_lines_per_call`).
     `scanCapped` is true when a budget stopped the scan before satisfying `limit` or exhausting candidates;
     `scannedCalls` / `scannedLines` report the work done. Without `output_pattern` there is no line scan
@@ -85,11 +84,10 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   - `getLines(id: string, filter?: LineFilter): LineQueryResult`
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
-    - Regex is JS RegExp (invalid regex falls back to literal substring); the matcher branch stops after
-      `offset + limit + 1` matches when `tail === undefined` and caps its scan at 100000 lines.
-    - Patterns rejected by the conservative nested/heavy-quantifier scanner throw the shared
-      catastrophic-regex error instead of falling back to literal; exceeding the 300ms regex budget
-      throws `REGEX_BUDGET_ERROR`.
+    - Regex uses the linear-time Thompson NFA matcher (unsupported/invalid regex falls back to
+      literal substring); the matcher branch stops after `offset + limit + 1` matches when
+      `tail === undefined` and caps its scan at 100000 lines.
+    - Exceeding the 300ms regex scan budget throws `REGEX_BUDGET_ERROR`.
   - `previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult` (dry-run using the same selection logic, no mutation)
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
     - Requires `opts.confirm === true`, else throws.
@@ -101,6 +99,19 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   - `recordEphemeralQuery(row: EphemeralQueryRecord): void`
   - `stats(): { calls: number; lines: number; ephemeral_queries: number; dbPath: string }`
   - `close(): void`
+
+## safe-regex.ts
+`export interface SafeRegex { test(text: string): boolean }`
+`export function compileSafeRegex(pattern: string): SafeRegex`
+- Case-insensitive boolean-only matcher for a JS regex subset: literals and escaped metachars, `.`,
+  `[...]`/`[^...]` classes (ranges, shorthand escapes, control escapes), `\d\D\w\W\s\S`, `\n\r\t\0`,
+  `^`/`$`, `\b`/`\B`, `(...)`/`(?:...)`, `|`, concatenation, and `*`/`+`/`?`/`{n}`/`{n,}`/`{n,m}`
+  (optional lazy `?` ignored). Compiled to a Thompson NFA with epsilon/zero-width-assertion
+  transitions and simulated via epsilon-closure over active-state sets (visited set prevents epsilon
+  cycles from looping); O(text.length × states), no recursion over text, cached in a bounded Map
+  (max 200 patterns).
+- Throws `SyntaxError` for backreferences, lookaround, named groups, invalid syntax, nesting depth
+  > 32, `{n,m}` with m > 1000, or > 4000 compiled states.
 
 ## runner.ts
 `export function generateCallId(now?: Date): string`
@@ -168,8 +179,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - `query` declares `outputSchema` (TypeBox) and always returns `structuredContent` on success for codemode scripts:
   `{ id: string, mode: string, matched_line_nos: number[], shown_line_nos: number[], matched: number, total: number, truncated: boolean, ephemeral?: boolean }`.
   In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the deduped line numbers of actually rendered lines (`rendered.shown`), also capped at 200; `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated` = `answer.linesProvided < (stdout_lines + stderr_lines)`, `ephemeral: true`. Text results remain bounded by `bounder.boundContext`.
-- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars, catastrophic nested/heavy-quantifier regexes, or regex scan budget
-exceeded with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex })` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
+- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars or regex scan budget exceeded with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex })` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
 - `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - `on("session_shutdown")`: calls `loadedDb?.close()` inside `try/catch`, logs `tool-calls-db: close failed: ...` if `close()` throws, and clears cached `loadedDb`, `loadedConfig`, and `loadedBounder` in `finally` so the next call recovers with a fresh state.

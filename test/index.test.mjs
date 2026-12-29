@@ -440,6 +440,7 @@ test("around mode rejects oversized patterns using the shared db.ts cap", async 
 test("tool parameter descriptions document matcher semantics, UTC cutoffs, and precedence", () => {
 	const queryProps = tools.get("query").parameters.properties;
 	assert.match(queryProps.pattern.description, /prefilters lines in both deterministic and llm modes/);
+	assert.match(queryProps.regex.description, /linear-time Thompson NFA/);
 	assert.match(queryProps.regex.description, /falls back to literal substring if invalid/);
 	assert.match(queryProps.regex.description, /false forces literal substring/);
 
@@ -1042,32 +1043,32 @@ test("list output_pattern stays fast with many lines per call and accurate snipp
 	assert.ok(text.split("\n")[1].startsWith(ids[19]));
 });
 
-test("catastrophic regex patterns return structured errors in list and query", async () => {
+test("nested-quantifier regex patterns match correctly in list and query", async () => {
 	const run = await callTool("execute", {
-		command: "printf '(a+)+b\\n'",
-		purpose: "catastrophic-regex-seed",
+		command: "printf 'aaab (a+)+b\\n'",
+		purpose: "nfa-regex-seed",
 	});
 	const id = run.details.id;
 	for (const pattern of ["(a+)+b", "(\\w+)+", "(a|aa)+", "(?:a|aa)+"]) {
-		const listed = await callTool("list", { output_pattern: pattern });
-		assert.equal(listed.isError, true);
-		assert.match(textOf(listed), /Rejecting potentially catastrophic regex pattern/);
-		assert.match(textOf(listed), /use regex: false for literal matching/);
+		const listed = await callTool("list", { output_pattern: pattern, filter: "nfa-regex-seed" });
+		assert.equal(listed.isError, undefined, pattern);
+		assert.equal(listed.details.count, 1, pattern);
+		assert.match(textOf(listed), /\| match \[stdout:1\] aaab \(a\+\)\+b/, pattern);
 
 		const queried = await callTool("query", { id, pattern });
-		assert.equal(queried.isError, true);
-		assert.match(textOf(queried), /Rejecting potentially catastrophic regex pattern/);
+		assert.equal(queried.isError, undefined, pattern);
+		assert.equal(queried.details.matched, 1, pattern);
 	}
-	const literal = await callTool("list", { output_pattern: "(a+)+b", output_regex: false });
+	const literal = await callTool("list", { output_pattern: "(a+)+b", output_regex: false, filter: "nfa-regex-seed" });
 	assert.equal(literal.isError, undefined);
 	assert.equal(literal.details.count, 1);
-	assert.match(textOf(literal), /\| match \[stdout:1\] \(a\+\)\+b/);
+	assert.match(textOf(literal), /\| match \[stdout:1\] aaab \(a\+\)\+b/);
 });
 
-test("overlapping unparenthesized catastrophic quantifiers return structured errors quickly", async () => {
+test("overlapping unparenthesized catastrophic quantifiers evaluate quickly in tool handlers", async () => {
 	const run = await callTool("execute", {
-		command: "node -e 'process.stdout.write(\"a\".repeat(4096)+\"b\\n\")'",
-		purpose: "redos-seed",
+		command: "node -e 'process.stdout.write(\"a\".repeat(2000)+\"b\\n\")'",
+		purpose: "nfa-redos-seed",
 	});
 	const id = run.details.id;
 	assert.ok(id);
@@ -1077,16 +1078,16 @@ test("overlapping unparenthesized catastrophic quantifiers return structured err
 		"a+a+a+a+a+a+a+a+b",
 		"a*a*a*a*a*a*a*a*b",
 		"(a+)+b",
+		"a{1,100}a{1,100}.*b",
 	]) {
 		const started = Date.now();
-		const listed = await callTool("list", { output_pattern: pattern });
+		const listed = await callTool("list", { output_pattern: pattern, filter: "nfa-redos-seed" });
 		const queried = await callTool("query", { id, pattern });
-		assert.ok(Date.now() - started < 100, `rejecting ${pattern} in tool handlers took too long`);
-		assert.equal(listed.isError, true, pattern);
-		assert.match(textOf(listed), /Rejecting potentially catastrophic regex pattern/);
-		assert.match(textOf(listed), /use regex: false for literal matching/);
-		assert.equal(queried.isError, true, pattern);
-		assert.match(textOf(queried), /Rejecting potentially catastrophic regex pattern/);
+		assert.ok(Date.now() - started < 250, `evaluating ${pattern} in tool handlers took too long`);
+		assert.equal(listed.isError, undefined, pattern);
+		assert.equal(listed.details.count, 1, pattern);
+		assert.equal(queried.isError, undefined, pattern);
+		assert.equal(queried.details.matched, 1, pattern);
 	}
 });
 
@@ -1115,20 +1116,26 @@ test("group-prefix and bounded regexes are accepted and match in query and list"
 });
 
 test("regex wall-clock budget returns structured errors in query and list", async () => {
-	// Six bounded variable quantifiers pass the static scanner but are slow on 2048-char lines.
-	const pattern = "a{1,3}a{1,3}a{1,3}a{1,3}a{1,3}a{1,3}b";
 	const seeded = await callTool("execute", {
-		command: `node -e 'process.stdout.write(("a".repeat(2048)+"\\n").repeat(150))'`,
+		command: "printf 'aaa\\n'",
 		purpose: "regex-budget-seed",
 	});
 	const id = seeded.details.id;
 	assert.ok(id);
-	const queried = await callTool("query", { id, pattern });
-	assert.equal(queried.isError, true);
-	assert.match(textOf(queried), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
-	const listed = await callTool("list", { output_pattern: pattern, filter: "regex-budget-seed" });
-	assert.equal(listed.isError, true);
-	assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+	// Advance the clock between budget creation and its first check so the defensive cap trips deterministically.
+	const realNow = Date.now;
+	let ticks = 0;
+	Date.now = () => realNow() + ++ticks * 1000;
+	try {
+		const queried = await callTool("query", { id, pattern: "a+" });
+		assert.equal(queried.isError, true);
+		assert.match(textOf(queried), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+		const listed = await callTool("list", { output_pattern: "a+", filter: "regex-budget-seed" });
+		assert.equal(listed.isError, true);
+		assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+	} finally {
+		Date.now = realNow;
+	}
 });
 
 test("list ignores empty or whitespace output_pattern without fake snippets", async () => {

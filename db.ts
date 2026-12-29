@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { compileSafeRegex, type SafeRegex } from "./safe-regex.ts";
 import type {
 	CallListResult,
 	CallPatch,
@@ -86,9 +87,6 @@ export const LIST_REGEX_SCAN_BUDGET_MS = 500;
 export const REGEX_BUDGET_ERROR =
 	"Regex scan time budget exceeded; simplify pattern or use regex: false";
 const CLOCK_CHECK_CALLS = 100;
-const MAX_HEAVY_QUANTIFIERS = 1;
-const MAX_LIGHT_VARIABLE_QUANTIFIERS = 6;
-const MAX_NESTED_OUTER_REPEAT = 4;
 const DEFAULT_OUTPUT_MAX_LINES = 100000;
 const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
 const MAX_GET_LINES_MATCH_SCAN = DEFAULT_OUTPUT_MAX_LINES;
@@ -113,202 +111,6 @@ function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-/** Advance past a JS character class, including a leading `]` and escaped characters. */
-function scanCharClass(s: string, open: number): number {
-	let i = open + 1;
-	if (s[i] === "^") i++;
-	if (s[i] === "]") i++;
-	while (i < s.length) {
-		if (s[i] === "\\") i += 2;
-		else if (s[i] === "]") return i + 1;
-		else i++;
-	}
-	return s.length;
-}
-
-/** Length of the group prefix after `(`, so `?` in (?: (?= (?! (?< (?<= (?<! is not a quantifier. */
-function groupPrefixLength(s: string, open: number): number {
-	if (s[open + 1] !== "?") return 1;
-	const rest = s.slice(open);
-	if (/^\(\?<[=!]/.test(rest)) return 3;
-	const named = /^\(\?<[A-Za-z_$][\w$]*>/.exec(rest);
-	if (named) return named[0].length;
-	if (/^\(\?[:=!]/.test(rest)) return 3;
-	return 2;
-}
-
-interface Quantifier {
-	length: number;
-	heavy: boolean;
-	variable: boolean;
-	max: number;
-}
-
-function quantifierAt(s: string, start: number): Quantifier | undefined {
-	const ch = s[start];
-	if (ch === "*" || ch === "+") return { length: 1, heavy: true, variable: true, max: Infinity };
-	if (ch === "?") return { length: 1, heavy: false, variable: true, max: 1 };
-	if (ch === "{") {
-		const m = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(start));
-		if (!m) return undefined;
-		const min = Number(m[1]);
-		const unbounded = m[2] !== undefined && m[2] === "";
-		const max = unbounded ? Infinity : m[2] === undefined ? min : Number(m[2]);
-		return { length: m[0].length, heavy: unbounded || max > 100, variable: min !== max, max };
-	}
-	return undefined;
-}
-
-/** Replace character classes and backslash escapes with inert atoms so their metachars are ignored. */
-function stripRegexLiterals(input: string): string {
-	let out = "";
-	for (let i = 0; i < input.length; ) {
-		const ch = input[i];
-		if (ch === "\\") {
-			out += "E";
-			i += 2;
-		} else if (ch === "[") {
-			out += "C";
-			i = scanCharClass(input, i);
-		} else {
-			out += ch;
-			i++;
-		}
-	}
-	return out;
-}
-
-function topLevelBranches(s: string): string[] {
-	const branches: string[] = [];
-	let depth = 0;
-	let start = 0;
-	for (let i = 0; i < s.length; i++) {
-		const ch = s[i];
-		if (ch === "\\") {
-			i++;
-			continue;
-		}
-		if (ch === "[") {
-			i = scanCharClass(s, i) - 1;
-			continue;
-		}
-		if (ch === "(") depth++;
-		else if (ch === ")") depth--;
-		else if (ch === "|" && depth === 0) {
-			branches.push(s.slice(start, i));
-			start = i + 1;
-		}
-	}
-	branches.push(s.slice(start));
-	return branches;
-}
-
-/** Conservative check for overlapping alternation branches under a quantifier (e.g. `(a|aa)+`). */
-function hasAmbiguousAlternation(s: string): boolean {
-	const branches = topLevelBranches(stripRegexLiterals(s)).map((b) =>
-		b
-			.replace(/^\?:/, "")
-			.replace(/^\?(?:=|!|<=|<!)/, "")
-			.replace(/^\?<[A-Za-z_$][\w$]*>/, "")
-			.replace(/^\^+/, "")
-			.trim(),
-	);
-	if (branches.length < 2) return false;
-	if (branches.some((b) => b.length === 0)) return true;
-	for (let i = 0; i < branches.length; i++) {
-		for (let j = i + 1; j < branches.length; j++) {
-			if (branches[i][0] === branches[j][0]) return true;
-		}
-	}
-	return false;
-}
-
-interface GroupFrame {
-	start: number;
-	prefixLen: number;
-	heavy: boolean;
-	variable: boolean;
-	ambiguous: boolean;
-}
-
-/**
- * Conservative syntactic rejection of patterns prone to catastrophic V8 backtracking:
- * - more than one heavy quantifier (`*`, `+`, `{n,}`, `{n,m}` with m > 100) anywhere,
- * - heavy quantifiers nested inside a repeated group,
- * - variable-length or ambiguous group bodies under heavy / large outer repetition,
- * - too many light variable quantifiers (`?`, `{n,m}` with n < m).
- * Run only on syntactically valid patterns; invalid ones fall back to literal substring matching.
- */
-function hasCatastrophicQuantifiers(pattern: string): boolean {
-	let heavyCount = 0;
-	let lightVariableCount = 0;
-	const stack: GroupFrame[] = [];
-	const record = (q: Quantifier): boolean => {
-		if (q.heavy) {
-			heavyCount++;
-			if (heavyCount > MAX_HEAVY_QUANTIFIERS) return true;
-		} else if (q.variable) {
-			lightVariableCount++;
-			if (lightVariableCount > MAX_LIGHT_VARIABLE_QUANTIFIERS) return true;
-		}
-		for (const frame of stack) {
-			if (q.heavy) frame.heavy = true;
-			else if (q.variable) frame.variable = true;
-		}
-		return false;
-	};
-	const propagate = (frame: GroupFrame): void => {
-		const parent = stack[stack.length - 1];
-		if (!parent) return;
-		if (frame.heavy) parent.heavy = true;
-		if (frame.variable) parent.variable = true;
-		if (frame.ambiguous) parent.ambiguous = true;
-	};
-
-	for (let i = 0; i < pattern.length; ) {
-		const ch = pattern[i];
-		if (ch === "(") {
-			const prefixLen = groupPrefixLength(pattern, i);
-			stack.push({ start: i, prefixLen, heavy: false, variable: false, ambiguous: false });
-			i += prefixLen;
-			continue;
-		}
-		if (ch === ")") {
-			const frame = stack.pop();
-			if (!frame) return false;
-			const q = quantifierAt(pattern, i + 1);
-			if (q) {
-				const inner = pattern.slice(frame.start + frame.prefixLen, i);
-				const ambiguous = frame.ambiguous || hasAmbiguousAlternation(inner);
-				if (frame.heavy) return true;
-				if ((frame.variable || ambiguous) && (q.heavy || q.max > MAX_NESTED_OUTER_REPEAT)) return true;
-				if (record(q)) return true;
-				if (ambiguous) frame.ambiguous = true;
-				propagate(frame);
-				i += 1 + q.length;
-				if (pattern[i] === "?") i++; // lazy modifier, not another quantifier
-				continue;
-			}
-			propagate(frame);
-			i++;
-			continue;
-		}
-		// Escaped chars and character classes are inert atoms; check for a quantifier right after them.
-		const atomEnd = ch === "\\" ? Math.min(i + 2, pattern.length)
-			: ch === "[" ? scanCharClass(pattern, i)
-			: i + 1;
-		const q = quantifierAt(pattern, atomEnd);
-		if (q) {
-			if (record(q)) return true;
-			i = atomEnd + q.length;
-			if (pattern[i] === "?") i++; // lazy modifier, not another quantifier
-			continue;
-		}
-		i = atomEnd;
-	}
-	return false;
-}
-
 /** Shared case-insensitive regex/substring matcher with identical caps for SQL and in-memory windows. */
 export function makePatternMatcher(
 	filter?: Pick<LineFilter, "pattern" | "regex">,
@@ -323,18 +125,12 @@ export function makePatternMatcher(
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
 	}
-	let re: RegExp;
+	let nfa: SafeRegex;
 	try {
-		re = new RegExp(pattern, "i");
+		nfa = compileSafeRegex(pattern);
 	} catch {
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
-	}
-	if (hasCatastrophicQuantifiers(pattern)) {
-		throw new Error(
-			`Rejecting potentially catastrophic regex pattern: ${JSON.stringify(pattern)}; ` +
-				`use regex: false for literal matching`,
-		);
 	}
 	const scan = budget ?? createRegexBudget(REGEX_SCAN_BUDGET_MS);
 	return (text) => {
@@ -342,7 +138,7 @@ export function makePatternMatcher(
 			throw new Error(REGEX_BUDGET_ERROR);
 		}
 		scan.calls++;
-		return re.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
+		return nfa.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
 	};
 }
 

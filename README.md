@@ -15,10 +15,20 @@ active model's `contextWindow` when available), with `x-session-ephemeral: 1` in
 so the local AI server can treat it as a cheap ephemeral session. It does not touch the main session
 context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
 
-`list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (rejecting
-patterns over 500 chars and marking `[scan capped]` when a budget stops the scan) rather than maintaining an
-FTS5 index: stored output is arbitrary escaped log text searched with the same case-insensitive regex/substring
-matcher as `query`, so `list`, `query`, and around-mode share semantics without a second index to keep in sync.
+`list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
+lines by default, rejecting patterns over 500 chars and marking `[scan capped]` when a budget stops the scan)
+rather than maintaining an FTS5 index: stored output is arbitrary escaped log text searched with the same
+case-insensitive regex/substring matcher as `query`, so `list`, `query`, and around-mode share semantics
+without a second index to keep in sync.
+
+Regex matching uses a linear-time Thompson NFA simulation (no backtracking, so nested or overlapping
+quantifiers like `(a+)+b` or `.*.*.*b` evaluate quickly instead of being blacklisted). There is no
+nested-quantifier rejection list: patterns are bounded by a 500-char pattern cap and a 2048-char
+per-line regex input cap, plus a cumulative wall-clock scan budget (300ms for a query/around scan,
+500ms for a `list` output scan). Unsupported syntax (backreferences, lookaround, named groups, or
+compilation limits) falls back to literal substring matching, and `regex: false` forces literal
+substring matching over full lines.
+
 `query` declares `outputSchema` and returns `structuredContent` with `matched_line_nos` / `shown_line_nos`,
 `matched`, `total`, `truncated`, and `ephemeral` so codemode scripts can consume exact line numbers directly.
 

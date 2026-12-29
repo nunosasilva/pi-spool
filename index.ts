@@ -504,7 +504,7 @@ const queryParameters = Type.Object({
 	regex: Type.Optional(
 		Type.Boolean({
 			description:
-				"Regex match (JS RegExp with conservative rejection of nested/heavy quantifiers, a 2048-char per-line input cap, and a wall-clock scan budget; falls back to literal substring if invalid); false forces literal substring",
+				"Regex match (linear-time Thompson NFA with no backtracking, a 2048-char per-line input cap, and a wall-clock scan budget; falls back to literal substring if invalid or unsupported); false forces literal substring",
 		}),
 	),
 	stream: Type.Optional(
@@ -549,7 +549,7 @@ const listParameters = Type.Object({
 	output_regex: Type.Optional(
 		Type.Boolean({
 			description:
-				"Regex match for output_pattern (default true; JS RegExp with conservative rejection of nested/heavy quantifiers, a 2048-char per-line input cap, and a wall-clock scan budget; invalid regex falls back to literal substring); false forces literal substring",
+				"Regex match for output_pattern (default true; linear-time Thompson NFA with no backtracking, a 2048-char per-line input cap, and a wall-clock scan budget; invalid or unsupported regex falls back to literal substring); false forces literal substring",
 		}),
 	),
 	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id (ignored when current_session_only is true)" })),
