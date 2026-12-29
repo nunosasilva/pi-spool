@@ -907,6 +907,28 @@ test("db: heavy quantifiers in any top-level alternative cannot bypass the nativ
 	assert.equal(database.getLines(id, { pattern: "$|(?:a|b)[^b].*\\s" }).matched_count, 2);
 });
 
+test("db: non-ASCII /i canonicalization ambiguity is routed to the linear NFA", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_unicode_fold";
+	database.createCall(callRec(id));
+	const line = "\u03c3".repeat(60000) + "!"; // sigma, matches /i both σ and ς
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: line }]);
+	const patterns = ["^(?:σ|ς)+b", "^(?:β|ϐ)+b", "^(?:σ|ς){40}b", "^(?:σ|ς)+b|z"];
+	for (const pattern of patterns) {
+		assert.equal(isNativeSafeRegex(pattern), false, pattern);
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), false, pattern);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 400, `${pattern} on a 60k adversarial line took ${elapsed}ms`);
+	}
+	assert.deepEqual(database.getLines(id, { pattern: "^(?:σ|ς)+b" }).lines, []);
+	// Non-ASCII /i alternation still matches correctly on short inputs.
+	assert.equal(makePatternMatcher({ pattern: "^(?:σ|ς)+b" })("σςb"), true);
+});
+
 test("db: native fast path scans 50k absent-pattern lines quickly with exact JS semantics", (t) => {
 	const { database } = newDB(t);
 	const { makePatternMatcher } = dbMod;

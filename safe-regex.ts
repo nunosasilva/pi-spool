@@ -593,6 +593,10 @@ function anyFirst(): FirstSet {
 }
 
 function firstChar(ch: string): FirstSet {
+	// Native /i uses ECMA-262 Canonicalize (toUpperCase), not toLowerCase: non-ASCII pairs like
+	// σ/ς and β/ϐ fold to the same character under /i even though their lowercase forms differ.
+	// Conservatively return `any` for non-ASCII so first-set overlap checks cannot under-approximate.
+	if (ch.length !== 1 || ch.charCodeAt(0) > 127) return anyFirst();
 	return { any: false, chars: new Set([ch.toLowerCase()]) };
 }
 
@@ -831,7 +835,7 @@ class NativeScreen {
 			return baseInfo();
 		}
 		this.pos++;
-		return charInfo(firstChar(ch.toLowerCase()));
+		return charInfo(firstChar(ch));
 	}
 
 	private parseGroup(): NativeInfo {
@@ -891,7 +895,7 @@ class NativeScreen {
 		}
 		if (CONTROL_ESCAPES[ch] !== undefined) {
 			this.pos++;
-			return charInfo(firstChar(CONTROL_ESCAPES[ch].toLowerCase()));
+			return charInfo(firstChar(CONTROL_ESCAPES[ch]));
 		}
 		if (ch === "0") {
 			const next = this.src[this.pos + 1];
@@ -906,7 +910,7 @@ class NativeScreen {
 			const escaped = this.readHexEscape();
 			if (!escaped) return baseInfo();
 			this.pos += escaped.length;
-			return charInfo(firstChar(escaped.value.toLowerCase()));
+			return charInfo(firstChar(escaped.value));
 		}
 		if (/[A-Za-z0-9]/.test(ch)) {
 			this.unsafe = true;
@@ -914,7 +918,7 @@ class NativeScreen {
 			return baseInfo();
 		}
 		this.pos++;
-		return charInfo(firstChar(ch.toLowerCase()));
+		return charInfo(firstChar(ch));
 	}
 
 	private parseClass(): NativeInfo {

@@ -923,7 +923,7 @@ test("execute script_path runs a multi-line script file without shell quoting", 
 	for (const badPath of ["script-dir/no-such.sh", "script-dir"]) {
 		const missing = await callTool("execute", { script_path: badPath });
 		assert.equal(missing.isError, true, `expected error for ${badPath}`);
-		assert.match(textOf(missing), /script_path not found or not readable/);
+		assert.match(textOf(missing), /script_path (not found or not readable|realpath failed)/);
 	}
 	for (const params of [{}, { command: "echo hi", script_path: scriptRel }]) {
 		const bad = await callTool("execute", params);

@@ -927,28 +927,8 @@ export default function (pi: ExtensionAPI) {
 				let realScript: string | undefined;
 				if (hasScript) {
 					resolvedScript = resolve(runCwd, params.script_path!);
-					let scriptStat;
-					try {
-						scriptStat = statSync(resolvedScript);
-						if (!scriptStat.isFile()) throw new Error("not a regular file");
-						if (scriptStat.size > MAX_SCRIPT_FILE_BYTES) {
-							return errorResult(
-								bounder.boundContext(
-									`script_path exceeds 1 MiB (${MAX_SCRIPT_FILE_BYTES} bytes): ${resolvedScript} (${scriptStat.size} bytes)`,
-								),
-								{ scriptPath: params.script_path, reason: "too_large", sizeBytes: scriptStat.size, maxBytes: MAX_SCRIPT_FILE_BYTES },
-							);
-						}
-						accessSync(resolvedScript, fsConstants.R_OK);
-					} catch (err) {
-						return errorResult(
-							bounder.boundContext(
-								`script_path not found or not readable: ${resolvedScript} (${err instanceof Error ? err.message : String(err)})`,
-							),
-							{ scriptPath: params.script_path, reason: "unreadable" },
-						);
-					}
-					// Resolve symlinks on both sides and require the script to be strictly inside cwd.
+					// Resolve symlinks on both sides FIRST so the size/readability checks apply to the
+					// exact canonical inode/path we pass to the runner (no symlink-rebind gap).
 					let canonicalCwd: string;
 					let canonicalScript: string;
 					try {
@@ -970,6 +950,27 @@ export default function (pi: ExtensionAPI) {
 								`script_path must resolve inside cwd (symlinks escaping cwd are rejected): ${resolvedScript} -> ${canonicalScript} outside ${canonicalCwd}`,
 							),
 							{ scriptPath: params.script_path, reason: "outside_cwd", realScript: canonicalScript, realCwd: canonicalCwd },
+						);
+					}
+					let scriptStat;
+					try {
+						scriptStat = statSync(canonicalScript);
+						if (!scriptStat.isFile()) throw new Error("not a regular file");
+						if (scriptStat.size > MAX_SCRIPT_FILE_BYTES) {
+							return errorResult(
+								bounder.boundContext(
+									`script_path exceeds 1 MiB (${MAX_SCRIPT_FILE_BYTES} bytes): ${resolvedScript} (${scriptStat.size} bytes)`,
+								),
+								{ scriptPath: params.script_path, reason: "too_large", sizeBytes: scriptStat.size, maxBytes: MAX_SCRIPT_FILE_BYTES },
+							);
+						}
+						accessSync(canonicalScript, fsConstants.R_OK);
+					} catch (err) {
+						return errorResult(
+							bounder.boundContext(
+								`script_path not found or not readable: ${resolvedScript} (${err instanceof Error ? err.message : String(err)})`,
+							),
+							{ scriptPath: params.script_path, reason: "unreadable" },
 						);
 					}
 					// Spawn the canonical realpaths so a symlink cannot be rebound between validation and spawn.
