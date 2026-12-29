@@ -8,13 +8,15 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Precedence: env > project `<cwd>/.pi/tool-calls-db.json` > global `<agentDir>/tool-calls-db.json` > defaults.
 - Defaults: `dbPath = <agentDir>/tool-calls-db/calls.sqlite` (agentDir default `~/.pi/agent`),
   `timeoutMs = 120000`, `maxBytesPerStream = 5 * 1024 * 1024`, `maxLinesPerStream = 50000`,
-  `previewLines = 5`, `maxQueryLines = 200`, `llmInputLines = 160`, `llmInputChars = 16000`
+  `previewLines = 5`, `inlineLineThreshold = 20`, `inlineByteThreshold = 4096`,
+  `maxQueryLines = 200`, `llmInputLines = 160`, `llmInputChars = 16000`
   (small-model-safe defaults; `queryLlm` further caps effective input from `ctx.model.contextWindow` — see below),
   `ephemeralModel = undefined` (use active `ctx.model`),
   `ephemeralHeader = { "x-session-ephemeral": "1" }`, `ephemeralMaxTokens = 2048`,
   `deleteEnabled = true`, `replaceBash = true`.
 - Env overrides: `PI_TOOL_CALLS_DB_PATH`, `PI_TOOL_CALLS_TIMEOUT_MS`, `PI_TOOL_CALLS_MAX_BYTES`,
-  `PI_TOOL_CALLS_MAX_LINES`, `PI_TOOL_CALLS_MODEL`, `PI_TOOL_CALLS_EPHEMERAL_HEADER` (JSON object),
+  `PI_TOOL_CALLS_MAX_LINES`, `PI_TOOL_CALLS_INLINE_LINES`, `PI_TOOL_CALLS_INLINE_BYTES`,
+  `PI_TOOL_CALLS_MODEL`, `PI_TOOL_CALLS_EPHEMERAL_HEADER` (JSON object),
   `PI_TOOL_CALLS_DELETE_ENABLED`, `PI_TOOL_CALLS_REPLACE_BASH`.
 - Config file may set any of the same keys (camelCase).
 
@@ -75,13 +77,14 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Caps config values to `llmInputLines <= 160` and, when `ctx.model.contextWindow` is available,
   `llmInputChars <= floor(contextWindow * 0.5 * 2.5)`; smaller explicit config values are honored.
 
-`export async function queryLlm(ctx, db, args: { call: CallRecord; question: string; pattern?: string; regex?: boolean; stream?: string; config: ToolCallsConfig; signal?: AbortSignal }): Promise<{ text: string; linesProvided: number; model: string; usage?: unknown }>`
+`export async function queryLlm(ctx, db, args: { call: CallRecord; question: string; pattern?: string; regex?: boolean; stream?: string; config: ToolCallsConfig; signal?: AbortSignal }): Promise<{ text: string; linesProvided: number; model: string; selectionNote: string; usage?: unknown }>`
 - Uses `ctx.modelRegistry.complete(model, { systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] }, { headers, signal, maxTokens: config.ephemeralMaxTokens })`
   where `model` = config.ephemeralModel resolved via `ctx.modelRegistry.find(provider, id)` or `ctx.model`;
   if `config.ephemeralModel` is set but cannot be resolved, throws `Configured ephemeral model not found: <spec>`.
 - `headers` always merges `config.ephemeralHeader` (dropping any case-variant `x-session-ephemeral` key) with `"x-session-ephemeral": "1"`.
 - Bounds selected lines with `effectiveLlmBudget(config, ctx.model?.contextWindow)`; treats `stopReason === "error"` or `"aborted"` as a failure even when partial text exists.
-- Formats user content with call metadata (id, purpose, command, EC expected/actual) + formatted candidate lines with line numbers + the question.
+- Formats user content with call metadata (id, purpose, command, EC expected/actual, selection policy) + formatted candidate lines with line numbers + the question.
+- Returns `selectionNote` stating the exact selection policy and counts: `all N stored lines provided` when complete, or `ephemeral selection: X of N lines (stderr and error-like lines prioritized, plus stdout head/tail); not all stored lines were shown` plus pattern/stream filter and runner-cap caveats when applicable.
 - Calls `pi.appendUsage({ kind: "ephemeral", provider, model, usage, note: "tool-calls-db query" })` when usage is available,
   and `db.recordEphemeralQuery(...)` including `header_sent`.
 - Does NOT mutate main session history/messages.
@@ -90,8 +93,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Default export `function (pi: ExtensionAPI)`.
 - `loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd ... })` lazily on `session_start` / first tool call; keep one DB handle per Pi process.
 - Register tools: `execute`, `query`, `list`, `delete` (TypeBox schemas).
-- `execute`: runs `runCommand`, returns compact stub: ID, EC vs expected, line/byte counts, bounded preview (first `previewLines` of stdout/stderr; on EC mismatch also last `previewLines` of stderr), and explicit hint to use `query`.
-- `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `summary`) with exact `[stream:line_no]` lines; LLM mode when `mode: "llm"` or `question` given. LLM mode rejects `start_line`, `end_line`, `limit`, `offset`, `around` (use deterministic mode for slices or `pattern`/`stream` to prefilter LLM input). Always bounded by `maxQueryLines` with "showing X of Y" note in deterministic modes, and `boundContext` on every result/error.
+- `execute`: runs `runCommand`, returns stub: ID, EC vs expected, line/byte counts. When `stdout_lines + stderr_lines <= inlineLineThreshold` AND `stdout_bytes + stderr_bytes <= inlineByteThreshold` AND not truncated (and no DB write error), includes the full `[stream:line_no]` output inline with the note `(full output included inline; also stored in SQLite as ID ...)`; otherwise returns the compact stub with bounded preview (first `previewLines` of stdout/stderr) and query hint. On EC mismatch, also includes the last up to 10 stderr lines and last up to 5 stdout lines (or `stderr: (empty)`), plus a note when the final pipeline stage is a likely "no match" filter (`grep`, `egrep`, `fgrep`, `rg`, `test`, `[`).
+- `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `errors`, `summary`) with exact `[stream:line_no]` lines; `errors` shows all stderr plus head/tail of stdout. LLM mode when `mode: "llm"` or `question` given. LLM mode rejects `start_line`, `end_line`, `limit`, `offset`, `around` (use deterministic mode for slices or `pattern`/`stream` to prefilter LLM input). Always bounded by `maxQueryLines` with "showing X of Y" note in deterministic modes, and `boundContext` on every result/error.
 - `list`: compact rows of matching calls (`id | ec | lines | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id.
 - `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).

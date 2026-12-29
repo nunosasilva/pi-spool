@@ -1,0 +1,400 @@
+import assert from "node:assert/strict";
+import test, { after, beforeEach } from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { config as configMod, db as dbModule, tempDir, cleanupDir } from "./harness.mjs";
+
+const require = createRequire(import.meta.url);
+const tempRoot = existsSync("/tmp/opencode") ? "/tmp/opencode" : undefined;
+const dir = mkdtempSync(join(tempRoot ?? homedir(), "pi-tool-calls-db-ux-"));
+const dbPath = join(dir, "calls.sqlite");
+process.env.PI_TOOL_CALLS_DB_PATH = dbPath;
+
+function findJiti() {
+	if (process.env.PI_JITI_PATH) return process.env.PI_JITI_PATH;
+	const releasesDir = join(homedir(), ".pi", "agent", "install", "releases");
+	const releases = readdirSync(releasesDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+	for (const release of releases) {
+		const candidate = join(releasesDir, release, "node_modules", "jiti");
+		try {
+			require.resolve(candidate);
+			return candidate;
+		} catch {
+			// Try the next release.
+		}
+	}
+	throw new Error("jiti not found in any installed pi release; set PI_JITI_PATH");
+}
+
+const jitiPath = findJiti();
+const releaseNodeModules = join(dirname(dirname(jitiPath)), "node_modules");
+const typeboxPath = join(releaseNodeModules, "typebox", "build", "index.mjs");
+
+const minimalType = {
+	Object: (properties) => ({ type: "object", properties }),
+	String: (options) => ({ type: "string", ...options }),
+	Number: (options) => ({ type: "number", ...options }),
+	Integer: (options) => ({ type: "integer", ...options }),
+	Boolean: (options) => ({ type: "boolean", ...options }),
+	Optional: (schema) => schema,
+	Union: (anyOf) => ({ anyOf }),
+	Literal: (constValue) => ({ type: "literal", const: constValue }),
+};
+
+const { createJiti } = require(jitiPath);
+const jiti = createJiti(import.meta.url, {
+	interopDefault: true,
+	virtualModules: {
+		"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+		...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+	},
+	...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+});
+
+const extension = (await jiti.import("../index.ts")).default;
+
+function makePi() {
+	const tools = new Map();
+	const commands = new Map();
+	const handlers = new Map();
+	const usage = [];
+	let activeTools = ["bash", "read", "edit", "write"];
+	return {
+		pi: {
+			registerTool: (def) => tools.set(def.name, def),
+			registerCommand: (name, def) => commands.set(name, def),
+			on: (event, handler) => {
+				if (!handlers.has(event)) handlers.set(event, []);
+				handlers.get(event).push(handler);
+			},
+			getActiveTools: () => [...activeTools],
+			setActiveTools: (names) => {
+				activeTools = [...names];
+			},
+			appendUsage: (record) => usage.push(record),
+		},
+		tools,
+		commands,
+		handlers,
+		usage,
+	};
+}
+
+function makeCtx(pi, overrides = {}) {
+	const completeCalls = [];
+	return {
+		ctx: {
+			cwd: dir,
+			ui: { notify: () => {} },
+			sessionManager: { getSessionId: () => "session-ux" },
+			model: { provider: "local", id: "active-model" },
+			modelRegistry: {
+				find: () => undefined,
+				complete: async (model, context, options) => {
+					completeCalls.push({ model, context, options });
+					return {
+						content: [{ type: "text", text: "ephemeral answer" }],
+						usage: { input: 10, output: 5 },
+						provider: model.provider,
+						model: model.id,
+						stopReason: "stop",
+					};
+				},
+			},
+			...overrides,
+		},
+		completeCalls,
+	};
+}
+
+const env = makePi();
+extension(env.pi);
+const { tools, handlers } = env;
+const { ctx } = makeCtx(env.pi);
+
+function callTool(name, params, toolCtx = ctx) {
+	return tools.get(name).execute(`call-${name}`, params, undefined, () => {}, toolCtx);
+}
+
+function textOf(result) {
+	return result.content.map((part) => part.text).join("\n");
+}
+
+async function fire(event, eventData = {}, eventCtx = ctx) {
+	for (const handler of handlers.get(event) ?? []) await handler(eventData, eventCtx);
+}
+
+const numberedLines = (text) => text.split("\n").filter((line) => /^\[(stdout|stderr):\d+\] /.test(line));
+
+beforeEach(async () => {
+	await fire("session_shutdown");
+	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+	delete process.env.PI_TOOL_CALLS_MAX_LINES;
+});
+
+after(async () => {
+	await fire("session_shutdown");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("config: inline thresholds defaults, config files, env overrides, and malformed values", () => {
+	const root = tempDir("pi-tool-calls-ux-config-");
+	try {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "tool-calls-db.json"),
+			JSON.stringify({ inlineLineThreshold: 7, inlineByteThreshold: 200 }),
+		);
+		writeFileSync(
+			join(cwd, ".pi", "tool-calls-db.json"),
+			JSON.stringify({ inlineLineThreshold: 11 }),
+		);
+
+		const defaults = configMod.loadConfig({ agentDir: join(root, "empty-agent"), cwd: join(root, "empty-cwd"), env: {} });
+		assert.equal(defaults.inlineLineThreshold, 20);
+		assert.equal(defaults.inlineByteThreshold, 4096);
+
+		const fromFile = configMod.loadConfig({ agentDir, cwd, env: {} });
+		assert.equal(fromFile.inlineLineThreshold, 11);
+		assert.equal(fromFile.inlineByteThreshold, 200);
+
+		const fromEnv = configMod.loadConfig({ agentDir, cwd, env: {
+			PI_TOOL_CALLS_INLINE_LINES: "3",
+			PI_TOOL_CALLS_INLINE_BYTES: "100",
+		} });
+		assert.equal(fromEnv.inlineLineThreshold, 3);
+		assert.equal(fromEnv.inlineByteThreshold, 100);
+
+		const malformed = configMod.loadConfig({ agentDir, cwd, env: {
+			PI_TOOL_CALLS_INLINE_LINES: "-1",
+			PI_TOOL_CALLS_INLINE_BYTES: "garbage",
+		} });
+		assert.equal(malformed.inlineLineThreshold, 11);
+		assert.equal(malformed.inlineByteThreshold, 200);
+	} finally {
+		cleanupDir(root);
+	}
+});
+
+test("execute inlines small outputs with the full-output note", async () => {
+	const result = await callTool("execute", {
+		command: "printf 'one\\ntwo\\n'; echo err >&2",
+		purpose: "ux-inline-small",
+	});
+	const text = textOf(result);
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details.inline, true);
+	assert.match(text, new RegExp(`\\(full output included inline; also stored in SQLite as ID ${result.details.id}\\)`));
+	assert.match(text, /\[stdout:1\] one/);
+	assert.match(text, /\[stdout:2\] two/);
+	assert.match(text, /\[stderr:1\] err/);
+	assert.match(text, /no query needed here/);
+	assert.equal(text.includes("preview stdout"), false);
+	assert.equal(text.includes("preview stderr"), false);
+
+	// The same exact lines are also stored in SQLite.
+	const stored = await callTool("query", { id: result.details.id, mode: "lines" });
+	assert.equal(stored.details.showing, 3);
+	assert.deepEqual(
+		numberedLines(textOf(stored)).map((line) => line.replace(/^\[(stdout|stderr):\d+\] /, "")),
+		["one", "two", "err"],
+	);
+});
+
+test("execute keeps compact stub when line count, byte count, or capture cap is exceeded", async () => {
+	const byLines = await callTool("execute", { command: "seq 1 25" });
+	assert.equal(byLines.details.inline, false);
+	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
+	assert.match(textOf(byLines), /Hint: full output is in SQLite\. Use query/);
+	assert.equal(textOf(byLines).includes("full output included inline"), false);
+	assert.equal(textOf(byLines).includes("[stdout:25]"), false);
+
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "100";
+	process.env.PI_TOOL_CALLS_INLINE_BYTES = "10";
+	const byBytes = await callTool("execute", { command: "printf 'abcdefghij\\nklmnopqrst\\n'" });
+	assert.equal(byBytes.details.inline, false);
+	assert.match(textOf(byBytes), /preview stdout \(first 5\):/);
+
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "1000";
+	process.env.PI_TOOL_CALLS_INLINE_BYTES = "100000";
+	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
+	const capped = await callTool("execute", { command: "seq 1 20" });
+	assert.equal(capped.details.truncated, true);
+	assert.equal(capped.details.inline, false);
+	assert.match(textOf(capped), /; truncated/);
+	assert.match(textOf(capped), /preview stdout \(first 5\):/);
+	assert.equal(textOf(capped).includes("full output included inline"), false);
+});
+
+test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipeline filter note", async () => {
+	const bigFailure = await callTool("execute", {
+		command:
+			'i=1; while [ "$i" -le 20 ]; do echo "out$i"; i=$((i+1)); done; ' +
+			'i=1; while [ "$i" -le 30 ]; do echo "err$i" >&2; i=$((i+1)); done; exit 1',
+		purpose: "ux-big-failure",
+	});
+	assert.equal(bigFailure.details.matched, false);
+	assert.equal(bigFailure.details.inline, false);
+	const bigText = textOf(bigFailure);
+	assert.match(bigText, /preview stderr \(first 5\):/);
+	assert.match(bigText, /preview stderr \(last 10\):/);
+	assert.match(bigText, /preview stdout \(last 5\):/);
+	assert.match(bigText, /\[stderr:1\] err1/);
+	assert.match(bigText, /\[stderr:30\] err30/);
+	assert.match(bigText, /\[stdout:20\] out20/);
+	assert.match(bigText, /\[stdout:16\] out16/);
+	assert.equal(bigText.includes("stderr: (empty)"), false);
+
+	const emptyStderr = await callTool("execute", { command: "printf 'only out\\n'; exit 4" });
+	assert.equal(emptyStderr.details.matched, false);
+	assert.match(textOf(emptyStderr), /stderr: \(empty\)/);
+
+	for (const [command, stage] of [
+		['printf "hello\\nworld\\n" | grep nomatch', "grep"],
+		["[ -f /nonexistent-file-xyz ]", "["],
+		["test -f /nonexistent-file-xyz", "test"],
+	]) {
+		const res = await callTool("execute", { command });
+		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
+		assert.match(
+			textOf(res),
+			new RegExp(`Note: final pipeline stage is ${stage === "[" ? "\\[" : stage}; a nonzero EC can mean "no match" rather than an error\\.`),
+		);
+		assert.match(textOf(res), /stderr: \(empty\)/);
+	}
+	const rg = await callTool("execute", { command: 'printf "hello\\nworld\\n" | rg nomatch' });
+	assert.match(textOf(rg), /Note: final pipeline stage is rg;/);
+
+	// A quoted pipe inside the final command must not trigger a false positive.
+	const quoted = await callTool("execute", { command: "printf 'a | grep' > /dev/null; exit 2" });
+	assert.equal(quoted.details.matched, false);
+	assert.equal(textOf(quoted).includes("final pipeline stage"), false);
+});
+
+test("query mode errors returns all stderr plus stdout head/tail with explicit policy header", async () => {
+	const seeded = await callTool("execute", {
+		command:
+			'i=1; while [ "$i" -le 30 ]; do echo "out$i"; i=$((i+1)); done; ' +
+			'i=1; while [ "$i" -le 12 ]; do echo "err$i" >&2; i=$((i+1)); done; exit 1',
+		expected_ec: 1,
+		purpose: "ux-errors-mode",
+	});
+	const id = seeded.details.id;
+	assert.equal(seeded.details.matched, true);
+
+	const errors = await callTool("query", { id, mode: "errors" });
+	assert.equal(errors.isError, undefined);
+	assert.equal(errors.details.mode, "errors");
+	assert.match(
+		textOf(errors),
+		/showing \d+ lines \(all stderr \+ first 10\/last 10 stdout\) of \d+ matched \(42 total\)/,
+	);
+	const lines = numberedLines(textOf(errors));
+	assert.equal(lines.filter((line) => line.startsWith("[stderr:")).length, 12);
+	assert.equal(lines.some((line) => line === "[stderr:1] err1"), true);
+	assert.equal(lines.some((line) => line === "[stderr:12] err12"), true);
+	assert.equal(lines.some((line) => line === "[stdout:1] out1"), true);
+	assert.equal(lines.some((line) => line === "[stdout:10] out10"), true);
+	assert.equal(lines.some((line) => line === "[stdout:21] out21"), true);
+	assert.equal(lines.some((line) => line === "[stdout:30] out30"), true);
+	assert.equal(lines.some((line) => line === "[stdout:15] out15"), false);
+	// Deduplicated and in shared seq order.
+	const database = new dbModule.ToolCallsDB(dbPath);
+	try {
+		const all = database.getLines(id).lines;
+		const stdout = all.filter((line) => line.stream === "stdout");
+		const expectedSelection = [
+			...all.filter((line) => line.stream === "stderr"),
+			...stdout.slice(0, 10),
+			...stdout.slice(-10),
+		];
+		const expected = [...new Map(expectedSelection.map((line) => [line.id, line])).values()]
+			.sort((a, b) => a.seq - b.seq || a.id - b.id)
+			.map((line) => `[${line.stream}:${line.line_no}] ${line.text}`);
+		assert.deepEqual(lines, expected);
+		assert.equal(numberedLines(textOf(errors)).length, new Set(numberedLines(textOf(errors))).size);
+	} finally {
+		database.close();
+	}
+
+	const filtered = await callTool("query", { id, mode: "errors", pattern: "err7|out25" });
+	assert.equal(filtered.details.showing, 2);
+	assert.match(textOf(filtered), /\[stderr:7\] err7/);
+	assert.match(textOf(filtered), /\[stdout:25\] out25/);
+
+	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	assert.equal(stderrOnly.details.showing, 12);
+	assert.equal(numberedLines(textOf(stderrOnly)).every((line) => line.startsWith("[stderr:")), true);
+
+	const conflicts = [
+		[{ mode: "errors", start_line: 1 }, /start_line\/end_line cannot be combined with mode "errors"/],
+		[{ mode: "errors", end_line: 5 }, /start_line\/end_line cannot be combined with mode "errors"/],
+		[{ mode: "errors", offset: 1 }, /offset cannot be combined with mode "errors"/],
+		[{ mode: "errors", around: 1 }, /around is only valid with mode "around"/],
+		[{ mode: "errors", question: "why?" }, /question cannot be combined/],
+	];
+	for (const [extra, pattern] of conflicts) {
+		const res = await callTool("query", { id, ...extra });
+		assert.equal(res.isError, true);
+		assert.match(textOf(res), pattern);
+	}
+	assert.match(JSON.stringify(tools.get("query").parameters), /"errors"/);
+});
+
+test("query LLM mode reports accurate selection policy for all lines, subsets, filters, and capped capture", async () => {
+	const small = await callTool("execute", { command: "printf 'alpha\\nbeta\\ngamma\\n'" });
+	const smallCtx = makeCtx(env.pi);
+	const all = await callTool("query", { id: small.details.id, question: "Summarize" }, smallCtx.ctx);
+	assert.equal(all.details.selectionNote, "all 3 stored lines provided");
+	assert.match(textOf(all), /all 3 stored lines provided/);
+	assert.match(smallCtx.completeCalls[0].context.messages[0].content, /selection_policy: all 3 stored lines provided/);
+
+	const big = await callTool("execute", {
+		command: "i=1; while [ \"$i\" -le 300 ]; do echo \"row$i padding\"; i=$((i+1)); done",
+	});
+	assert.equal(big.details.stdoutLines, 300);
+	const subsetCtx = makeCtx(env.pi, { model: { provider: "local", id: "small-model", contextWindow: 2000 } });
+	const subset = await callTool("query", { id: big.details.id, question: "Summarize" }, subsetCtx.ctx);
+	assert.equal(subset.details.ephemeral, true);
+	assert.ok(subset.details.linesProvided < 300);
+	assert.match(
+		subset.details.selectionNote,
+		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown$/,
+	);
+	assert.match(textOf(subset), /not all stored lines were shown/);
+	assert.match(
+		subsetCtx.completeCalls[0].context.messages[0].content,
+		/selection_policy: ephemeral selection: \d+ of 300 lines/,
+	);
+
+	const filterCtx = makeCtx(env.pi);
+	const filtered = await callTool(
+		"query",
+		{ id: big.details.id, question: "Find row7", pattern: "^row7 padding$" },
+		filterCtx.ctx,
+	);
+	assert.equal(filtered.details.linesProvided, 1);
+	assert.match(
+		filtered.details.selectionNote,
+		/ephemeral selection: 1 of 300 lines.*; pattern\/stream filter matched 1 of 300 stored lines/,
+	);
+
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
+	const capped = await callTool("execute", { command: "seq 1 20" });
+	assert.equal(capped.details.truncated, true);
+	const cappedCtx = makeCtx(env.pi);
+	const cappedAnswer = await callTool("query", { id: capped.details.id, question: "Summarize" }, cappedCtx.ctx);
+	assert.equal(
+		cappedAnswer.details.selectionNote,
+		"all 3 stored lines provided; stored output was capped during capture (incomplete)",
+	);
+});

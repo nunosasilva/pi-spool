@@ -123,6 +123,8 @@ export interface ToolCallsConfig {
   maxBytesPerStream: number;
   maxLinesPerStream: number;
   previewLines: number;
+  inlineLineThreshold: number;
+  inlineByteThreshold: number;
   maxQueryLines: number;
   llmInputLines: number;
   llmInputChars: number;

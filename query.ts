@@ -104,7 +104,32 @@ export interface QueryLlmResult {
 	text: string;
 	linesProvided: number;
 	model: string;
+	selectionNote: string;
 	usage?: unknown;
+}
+
+/** Concise, accurate statement of which lines reached the ephemeral model and why. */
+export function buildSelectionNote(opts: {
+	selectedLines: number;
+	matchedCount: number;
+	totalLines: number;
+	callTruncated: boolean;
+	filtered: boolean;
+}): string {
+	const { selectedLines, matchedCount, totalLines, callTruncated, filtered } = opts;
+	if (selectedLines >= totalLines) {
+		return callTruncated
+			? `all ${totalLines} stored lines provided; stored output was capped during capture (incomplete)`
+			: `all ${totalLines} stored lines provided`;
+	}
+	let note =
+		`ephemeral selection: ${selectedLines} of ${totalLines} lines ` +
+		`(stderr and error-like lines prioritized, plus stdout head/tail); not all stored lines were shown`;
+	if (filtered || matchedCount < totalLines) {
+		note += `; pattern/stream filter matched ${matchedCount} of ${totalLines} stored lines`;
+	}
+	if (callTruncated) note += "; stored output was capped during capture (incomplete)";
+	return note;
 }
 
 function formatLine(line: LineRecord): string {
@@ -238,6 +263,14 @@ export async function queryLlm(
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
 	const selected = selectLlmWindow(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
+	const filtered = Boolean(pattern || (stream && stream !== "both"));
+	const selectionNote = buildSelectionNote({
+		selectedLines: selected.length,
+		matchedCount: lineResult.matched_count,
+		totalLines: lineResult.total_lines,
+		callTruncated: Boolean(call.truncated),
+		filtered,
+	});
 
 	const metadata = [
 		`call_id: ${call.id}`,
@@ -246,6 +279,7 @@ export async function queryLlm(
 		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
 		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 		`lines_provided: ${selected.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} total)`,
+		`selection_policy: ${selectionNote}`,
 	];
 	if (pattern) metadata.push(`pattern: ${clipText(pattern, 200)}`);
 	if (stream) metadata.push(`stream: ${stream}`);
@@ -319,5 +353,5 @@ export async function queryLlm(
 		});
 	}
 	record(text, response?.errorMessage);
-	return { text, linesProvided: selected.length, model: modelLabel, usage };
+	return { text, linesProvided: selected.length, model: modelLabel, selectionNote, usage };
 }
