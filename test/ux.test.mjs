@@ -157,8 +157,8 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		);
 
 		const defaults = configMod.loadConfig({ agentDir: join(root, "empty-agent"), cwd: join(root, "empty-cwd"), env: {} });
-		assert.equal(defaults.inlineLineThreshold, 20);
-		assert.equal(defaults.inlineByteThreshold, 4096);
+		assert.equal(defaults.inlineLineThreshold, 100);
+		assert.equal(defaults.inlineByteThreshold, 8192);
 
 		const fromFile = configMod.loadConfig({ agentDir, cwd, env: {} });
 		assert.equal(fromFile.inlineLineThreshold, 11);
@@ -207,13 +207,54 @@ test("execute inlines small outputs with the full-output note", async () => {
 	);
 });
 
+test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async () => {
+	// Realistic cat package.json && cat README.md shape: many short lines, small byte cost.
+	const shortLines = await callTool("execute", {
+		command: "i=1; while [ \"$i\" -le 66 ]; do printf 'key_%02d: value-%02d\\n' \"$i\" \"$i\"; i=$((i+1)); done",
+		purpose: "ux-inline-short-lines",
+	});
+	assert.equal(shortLines.details.inline, true);
+	assert.equal(shortLines.details.stdoutLines, 66);
+	const shortText = textOf(shortLines);
+	assert.match(shortText, /full output included inline/);
+	assert.match(shortText, /\[stdout:66\] key_66: value-66/);
+	assert.equal(shortText.includes("preview stdout"), false);
+
+	// Near the 8 KiB byte budget: 100 lines x 80 bytes = 8000 bytes stays inline.
+	await fire("session_shutdown");
+	const upper = await callTool("execute", {
+		command: "i=1; while [ \"$i\" -le 100 ]; do printf '%079d\\n' \"$i\"; i=$((i+1)); done",
+		purpose: "ux-inline-8000",
+	});
+	assert.equal(upper.details.inline, true);
+	assert.equal(upper.details.stdoutBytes, 8000);
+
+	// Just over the byte budget (110 lines x 80 bytes = 8800 bytes) falls back to stub.
+	await fire("session_shutdown");
+	const overBudget = await callTool("execute", {
+		command: "i=1; while [ \"$i\" -le 110 ]; do printf '%079d\\n' \"$i\"; i=$((i+1)); done",
+		purpose: "ux-inline-over-8192",
+	});
+	assert.equal(overBudget.details.inline, false);
+	assert.match(textOf(overBudget), /preview stdout \(first 5\):/);
+
+	// Long single line (>800 chars) is never claimed as inline full output.
+	await fire("session_shutdown");
+	const longLine = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"a\".repeat(8000))'",
+		purpose: "ux-inline-8000-clip",
+	});
+	assert.equal(longLine.details.inline, false);
+	assert.equal(longLine.details.stdoutBytes, 8000);
+});
+
 test("execute keeps compact stub when line count, byte count, or capture cap is exceeded", async () => {
-	const byLines = await callTool("execute", { command: "seq 1 25" });
+	const byLines = await callTool("execute", { command: "seq 1 120" });
 	assert.equal(byLines.details.inline, false);
 	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
 	assert.match(textOf(byLines), /Hint: full output is in SQLite\. Use query/);
 	assert.equal(textOf(byLines).includes("full output included inline"), false);
-	assert.equal(textOf(byLines).includes("[stdout:25]"), false);
+	assert.equal(textOf(byLines).includes("[stdout:120]"), false);
 
 	await fire("session_shutdown");
 	process.env.PI_TOOL_CALLS_INLINE_LINES = "100";
@@ -235,6 +276,9 @@ test("execute keeps compact stub when line count, byte count, or capture cap is 
 });
 
 test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipeline filter note", async () => {
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+	await fire("session_shutdown");
+	try {
 	const bigFailure = await callTool("execute", {
 		command:
 			'i=1; while [ "$i" -le 20 ]; do echo "out$i"; i=$((i+1)); done; ' +
@@ -277,6 +321,9 @@ test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipel
 	const quoted = await callTool("execute", { command: "printf 'a | grep' > /dev/null; exit 2" });
 	assert.equal(quoted.details.matched, false);
 	assert.equal(textOf(quoted).includes("final pipeline stage"), false);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+	}
 });
 
 test("query mode errors returns all stderr plus stdout head/tail with explicit policy header", async () => {
@@ -401,6 +448,8 @@ test("query LLM mode reports accurate selection policy for all lines, subsets, f
 });
 
 test("execute EC mismatch deduplicates tail lines by id and omits fully covered tails", async () => {
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+	await fire("session_shutdown");
 	// Compact stub (30 stdout lines) with only 4 stderr lines (<= preview 5):
 	// the stderr tail is fully covered by the preview, so no tail section is emitted.
 	const covered = await callTool("execute", {
