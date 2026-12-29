@@ -999,6 +999,8 @@ test("query structuredContent reports accurate line numbers under display clippi
 	assert.deepEqual(llm.structuredContent.shown_line_nos, []);
 	assert.equal(llm.structuredContent.matched, llm.details.linesProvided);
 	assert.equal(llm.structuredContent.total, 20);
-	assert.equal(llm.structuredContent.truncated, false);
+	// Long lines exceed the LLM char budget, so the model saw only part of the call.
+	assert.ok(llm.details.linesProvided < 20);
+	assert.equal(llm.structuredContent.truncated, true);
 	assert.equal(llm.structuredContent.ephemeral, true);
 });

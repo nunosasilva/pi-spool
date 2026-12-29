@@ -502,7 +502,10 @@ const queryParameters = Type.Object({
 		Type.String({ description: "Regex or substring filter (prefilters lines in both deterministic and llm modes)" }),
 	),
 	regex: Type.Optional(
-		Type.Boolean({ description: "Regex match (falls back to literal substring if invalid); false forces literal substring" }),
+		Type.Boolean({
+			description:
+				"Regex match (JS RegExp with nested-quantifier rejection and a 4096-char per-line input cap; falls back to literal substring if invalid); false forces literal substring",
+		}),
 	),
 	stream: Type.Optional(
 		Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
@@ -527,7 +530,7 @@ const queryOutputSchema = Type.Object({
 		description: "Per-stream line numbers of matched lines (deduped, capped at 200; empty in llm mode)",
 	}),
 	shown_line_nos: Type.Array(Type.Integer(), {
-		description: "Per-stream line numbers of actually rendered lines (empty in llm mode)",
+		description: "Per-stream line numbers of actually rendered lines (deduped, capped at 200; empty in llm mode)",
 	}),
 	matched: Type.Integer({ description: "Number of matched lines (lines provided in llm mode)" }),
 	total: Type.Integer({ description: "Total stored lines" }),
@@ -546,7 +549,7 @@ const listParameters = Type.Object({
 	output_regex: Type.Optional(
 		Type.Boolean({
 			description:
-				"Regex match for output_pattern (default true; invalid regex falls back to literal substring); false forces literal substring",
+				"Regex match for output_pattern (default true; JS RegExp with nested-quantifier rejection and a 4096-char per-line input cap; invalid regex falls back to literal substring); false forces literal substring",
 		}),
 	),
 	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id (ignored when current_session_only is true)" })),
@@ -750,7 +753,7 @@ function deterministicQuery(
 				(stream === undefined || stream === "both" || line.stream === stream) &&
 				(!matcher || matcher(line.text)),
 		);
-		const matchSlice = matches.slice(0, Math.min(maxLines, 50));
+		const matchSlice = matches.slice(0, maxLines);
 		const byStreamLine = new Map<string, LineRecord>();
 		for (const line of all.lines) byStreamLine.set(`${line.stream}:${line.line_no}`, line);
 		const collected = new Map<number, LineRecord>();
@@ -1053,7 +1056,7 @@ export default function (pi: ExtensionAPI) {
 							shown_line_nos: [],
 							matched: answer.linesProvided,
 							total: resolved.stdout_lines + resolved.stderr_lines,
-							truncated: false,
+							truncated: answer.linesProvided < resolved.stdout_lines + resolved.stderr_lines,
 							ephemeral: true,
 						},
 					);
@@ -1148,6 +1151,7 @@ export default function (pi: ExtensionAPI) {
 			const ready = safeEnsureState("list", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { db, bounder } = ready.state;
+			const hasOutputPattern = Boolean(params.output_pattern?.trim());
 			if (params.output_pattern !== undefined && params.output_pattern.length > MAX_PATTERN_CHARS) {
 				return errorResult(bounder.boundContext(`output_pattern exceeds ${MAX_PATTERN_CHARS} characters`));
 			}
@@ -1161,7 +1165,7 @@ export default function (pi: ExtensionAPI) {
 					ec_mismatch_only: params.ec_mismatch_only,
 					limit,
 				};
-				const matchResult = params.output_pattern !== undefined
+				const matchResult = hasOutputPattern
 					? db.listCallsWithMatches({
 							...opts,
 							output_pattern: params.output_pattern,
@@ -1178,11 +1182,11 @@ export default function (pi: ExtensionAPI) {
 						truncate(call.purpose || call.command, 100),
 					].join(" | ");
 					if (!withOutput) return row;
-					const first = db.getLines(call.id, {
+					// Bounded per-call stream: stop at the first match instead of scanning all lines.
+					const first = db.findFirstMatch(call.id, {
 						pattern: params.output_pattern,
 						regex: params.output_regex,
-						limit: 1,
-					}).lines[0];
+					});
 					if (!first) return row;
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;

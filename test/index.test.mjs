@@ -986,3 +986,115 @@ test("query declares outputSchema and returns structuredContent with accurate li
 	assert.equal(llm.structuredContent.truncated, false);
 	assert.equal(llm.structuredContent.ephemeral, true);
 });
+
+test("list output_pattern stays fast with many lines per call and accurate snippets", async () => {
+	await fire("session_shutdown");
+	const seedDb = new dbModule.ToolCallsDB(dbPath);
+	const ids = [];
+	try {
+		for (let c = 1; c <= 20; c++) {
+			const id = `20260301_000000_${String(c).padStart(3, "0")}_${String(c).padStart(8, "0")}`;
+			ids.push(id);
+			seedDb.createCall({
+				id,
+				pi_session_id: "session-A",
+				cwd: dir,
+				command: `echo bulk-${c}`,
+				expected_ec: 0,
+				purpose: `bulk-list-${c}`,
+				started_at: `2026-03-01T00:00:${String(c).padStart(2, "0")}.000Z`,
+			});
+			const lines = [];
+			for (let i = 1; i <= 20000; i++) {
+				lines.push({
+					seq: i,
+					stream: "stdout",
+					line_no: i,
+					text: i === 1 ? `BULK-CANARY-${c} first line` : `padding-${c}-${i}`,
+				});
+			}
+			seedDb.appendLines(id, lines);
+			seedDb.finishCall(id, {
+				actual_ec: 0,
+				expected_ec_matched: 1,
+				stdout_lines: 20000,
+				stdout_bytes: lines.reduce((sum, line) => sum + line.text.length, 0),
+			});
+		}
+	} finally {
+		seedDb.close();
+	}
+
+	const started = Date.now();
+	const res = await callTool("list", { output_pattern: "BULK-CANARY", limit: 20 });
+	const elapsed = Date.now() - started;
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.count, 20);
+	assert.ok(elapsed < 1000, `list with output_pattern took ${elapsed}ms`);
+	const text = textOf(res);
+	for (let c = 1; c <= 20; c++) {
+		const id = ids[c - 1];
+		const expected =
+			`${id} | 0 (exp 0) | 20000/0 | bulk-list-${c} | match [stdout:1] BULK-CANARY-${c} first line`;
+		assert.ok(text.includes(expected), `missing accurate snippet for call ${c}`);
+	}
+	// Newest call appears first.
+	assert.ok(text.split("\n")[1].startsWith(ids[19]));
+});
+
+test("catastrophic regex patterns return structured errors in list and query", async () => {
+	const run = await callTool("execute", {
+		command: "printf '(a+)+b\\n'",
+		purpose: "catastrophic-regex-seed",
+	});
+	const id = run.details.id;
+	for (const pattern of ["(a+)+b", "(\\w+)+", "(a|aa)+", "(?:a|aa)+"]) {
+		const listed = await callTool("list", { output_pattern: pattern });
+		assert.equal(listed.isError, true);
+		assert.match(textOf(listed), /Rejecting potentially catastrophic regex pattern/);
+		assert.match(textOf(listed), /use regex: false for literal matching/);
+
+		const queried = await callTool("query", { id, pattern });
+		assert.equal(queried.isError, true);
+		assert.match(textOf(queried), /Rejecting potentially catastrophic regex pattern/);
+	}
+	const literal = await callTool("list", { output_pattern: "(a+)+b", output_regex: false });
+	assert.equal(literal.isError, undefined);
+	assert.equal(literal.details.count, 1);
+	assert.match(textOf(literal), /\| match \[stdout:1\] \(a\+\)\+b/);
+});
+
+test("list ignores empty or whitespace output_pattern without fake snippets", async () => {
+	const run = await callTool("execute", {
+		command: "printf '   hello world\\n'",
+		purpose: "blank-pattern-seed",
+	});
+	assert.ok(run.details.id);
+	for (const output_pattern of ["", "   "]) {
+		const res = await callTool("list", { output_pattern, filter: "blank-pattern-seed" });
+		assert.equal(res.isError, undefined, `failed for ${JSON.stringify(output_pattern)}`);
+		assert.equal(res.details.count, 1);
+		assert.equal(res.details.scannedLines, undefined);
+		assert.equal(res.details.scanCapped, undefined);
+		assert.equal(textOf(res).includes("| match "), false);
+	}
+});
+
+test("query around mode reports up to 200 matched_line_nos", async () => {
+	const run = await callTool("execute", {
+		command: "node -e 'for (let i=1;i<=120;i++) console.log(\"MATCH-\"+i)'",
+		purpose: "around-200-matched",
+	});
+	const res = await callTool("query", {
+		id: run.details.id,
+		mode: "around",
+		pattern: "MATCH-",
+		around: 0,
+		limit: 200,
+	});
+	assert.equal(res.isError, undefined);
+	assert.equal(res.structuredContent.matched, 120);
+	assert.equal(res.structuredContent.matched_line_nos.length, 120);
+	assert.deepEqual(res.structuredContent.matched_line_nos.slice(0, 3), [1, 2, 3]);
+	assert.equal(res.structuredContent.shown_line_nos.length, 120);
+});

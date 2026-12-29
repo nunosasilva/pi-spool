@@ -703,7 +703,7 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 				: (() => {
 					try {
 						const re = new RegExp(filter.pattern, "i");
-						return (text) => re.test(text.slice(0, 64 * 1024));
+						return (text) => re.test(text.slice(0, dbMod.MAX_REGEX_INPUT_CHARS));
 					} catch {
 						const needle = filter.pattern.toLowerCase();
 						return (text) => text.toLowerCase().includes(needle);
@@ -772,8 +772,9 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 });
 
 test("db: makePatternMatcher and MAX_PATTERN_CHARS are shared with identical caps", () => {
-	const { makePatternMatcher, MAX_PATTERN_CHARS } = dbMod;
+	const { makePatternMatcher, MAX_PATTERN_CHARS, MAX_REGEX_INPUT_CHARS } = dbMod;
 	assert.equal(MAX_PATTERN_CHARS, 500);
+	assert.equal(MAX_REGEX_INPUT_CHARS, 4096);
 	const regex = makePatternMatcher({ pattern: "a.b" });
 	assert.equal(regex("AXB"), true);
 	assert.equal(regex("axxb"), false);
@@ -807,6 +808,93 @@ test("db: regex matching is bounded on very long lines", (t) => {
 	assert.equal(result.matched_count, 1);
 	assert.equal(result.total_lines, 2);
 	assert.equal(result.lines[0].line_no, 1);
+});
+
+test("db: findFirstMatch streams with a bounded per-call scan and returns the first match", (t) => {
+	const { database } = newDB(t);
+	const early = "20260110_100000_000_firstmatch";
+	const late = "20260110_100000_000_latematch";
+	database.createCall(callRec(early));
+	database.createCall(callRec(late));
+	const earlyLines = [];
+	const lateLines = [];
+	for (let i = 1; i <= 6000; i++) {
+		earlyLines.push({
+			seq: i,
+			stream: "stdout",
+			line_no: i,
+			text: i === 1 ? "FIRST-MATCH early" : `filler-${i}`,
+		});
+		lateLines.push({
+			seq: i,
+			stream: "stdout",
+			line_no: i,
+			text: i === 5500 ? "LATE-MATCH" : `filler-${i}`,
+		});
+	}
+	database.appendLines(early, earlyLines);
+	database.appendLines(late, lateLines);
+
+	const first = database.findFirstMatch(early, { pattern: "FIRST-MATCH" });
+	assert.equal(first?.line_no, 1);
+	assert.equal(first?.text, "FIRST-MATCH early");
+	// Prefix resolution and pushed-down stream/line range filters work identically.
+	assert.equal(database.findFirstMatch("20260110_100000_000_first", { pattern: "FIRST-MATCH" })?.line_no, 1);
+	assert.equal(database.findFirstMatch(early, { pattern: "^filler-1$", stream: "stderr" }), undefined);
+	assert.equal(database.findFirstMatch(early, { pattern: "^filler-1$", start_line: 2 }), undefined);
+	assert.equal(database.findFirstMatch(early, { pattern: "^filler-2$", start_line: 2, end_line: 3 })?.line_no, 2);
+	// The 5000-line per-call cap stops before a match beyond it.
+	assert.equal(database.findFirstMatch(late, { pattern: "LATE-MATCH" }), undefined);
+	assert.equal(database.findFirstMatch(early), undefined);
+	assert.equal(database.findFirstMatch("missing-call", { pattern: "FIRST-MATCH" }), undefined);
+});
+
+test("db: nested-quantifier regex patterns are rejected across matcher and DB APIs", (t) => {
+	const { makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_catastrophic";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "(a+)+b (\\w+)+ (a|aa)+" },
+	]);
+	for (const pattern of ["(a+)+b", "(\\w+)+", "(a|aa)+", "(?:a|aa)+", "(a{2,3})+"]) {
+		assert.throws(
+			() => makePatternMatcher({ pattern }),
+			/Rejecting potentially catastrophic regex pattern: .*use regex: false for literal matching/,
+		);
+		assert.throws(
+			() => database.getLines(id, { pattern }),
+			/Rejecting potentially catastrophic regex pattern/,
+		);
+		assert.throws(
+			() => database.listCallsWithMatches({ output_pattern: pattern }),
+			/Rejecting potentially catastrophic regex pattern/,
+		);
+		assert.throws(
+			() => database.findFirstMatch(id, { pattern }),
+			/Rejecting potentially catastrophic regex pattern/,
+		);
+		// Literal mode still accepts the same text.
+		assert.equal(makePatternMatcher({ pattern, regex: false })(pattern), true);
+	}
+	assert.equal(database.getLines(id, { pattern: "(a+)+b", regex: false }).matched_count, 1);
+});
+
+test("db: regex matching only tests the 4096-char prefix of a 64 KiB line", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_prefixcap";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(4096) + "Z" + "a".repeat(60 * 1024) },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "short" },
+	]);
+	const started = Date.now();
+	// "Z" lies past the regex input cap, so these must not match.
+	assert.equal(database.getLines(id, { pattern: "^a{4096}Z" }).matched_count, 0);
+	assert.equal(database.getLines(id, { pattern: "^a{4096}$" }).matched_count, 1);
+	assert.ok(Date.now() - started < 1000, "regex on a 64 KiB line took too long");
+	// Literal substring matching still scans the full line.
+	assert.equal(database.getLines(id, { pattern: "Z", regex: false }).matched_count, 1);
 });
 
 // ---------------------------------------------------------------------------

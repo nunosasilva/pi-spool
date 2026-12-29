@@ -80,9 +80,10 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 ]);
 
 export const MAX_PATTERN_CHARS = 500;
-export const MAX_REGEX_INPUT_CHARS = 64 * 1024;
+export const MAX_REGEX_INPUT_CHARS = 4096;
 const DEFAULT_OUTPUT_MAX_LINES = 100000;
 const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
+const MAX_GET_LINES_MATCH_SCAN = DEFAULT_OUTPUT_MAX_LINES;
 
 function normalizeCap(value: number | undefined, fallback: number): number {
 	return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
@@ -90,6 +91,142 @@ function normalizeCap(value: number | undefined, fallback: number): number {
 
 function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/** Replace character classes and backslash escapes with inert atoms so their metachars are ignored. */
+function stripRegexLiterals(input: string): string {
+	let out = "";
+	for (let i = 0; i < input.length; ) {
+		const ch = input[i];
+		if (ch === "\\") {
+			out += "E";
+			i += 2;
+		} else if (ch === "[") {
+			out += "C";
+			i++;
+			while (i < input.length && input[i] !== "]") {
+				if (input[i] === "\\") i++;
+				i++;
+			}
+			i++;
+		} else {
+			out += ch;
+			i++;
+		}
+	}
+	return out;
+}
+
+function findMatchingParen(s: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < s.length; i++) {
+		const ch = s[i];
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			i++;
+			while (i < s.length && s[i] !== "]") {
+				if (s[i] === "\\") i++;
+				i++;
+			}
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+function quantifierLength(s: string, start: number): number {
+	const ch = s[start];
+	if (ch === "*" || ch === "+" || ch === "?") return 1;
+	if (ch === "{") {
+		const m = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(start));
+		return m ? m[0].length : 0;
+	}
+	return 0;
+}
+
+function hasQuantifier(s: string): boolean {
+	const clean = stripRegexLiterals(s);
+	for (let i = 0; i < clean.length; i++) {
+		if (quantifierLength(clean, i) > 0) return true;
+	}
+	return false;
+}
+
+function topLevelBranches(s: string): string[] {
+	const branches: string[] = [];
+	let depth = 0;
+	let start = 0;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			i++;
+			while (i < s.length && s[i] !== "]") {
+				if (s[i] === "\\") i++;
+				i++;
+			}
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")") depth--;
+		else if (ch === "|" && depth === 0) {
+			branches.push(s.slice(start, i));
+			start = i + 1;
+		}
+	}
+	branches.push(s.slice(start));
+	return branches;
+}
+
+/** Conservative check for overlapping alternation branches under a quantifier (e.g. `(a|aa)+`). */
+function hasAmbiguousAlternation(s: string): boolean {
+	const branches = topLevelBranches(stripRegexLiterals(s)).map((b) =>
+		b
+			.replace(/^\?:/, "")
+			.replace(/^\?(?:=|!|<=|<!)/, "")
+			.replace(/^\?<[A-Za-z_$][\w$]*>/, "")
+			.replace(/^\^+/, "")
+			.trim(),
+	);
+	if (branches.length < 2) return false;
+	if (branches.some((b) => b.length === 0)) return true;
+	for (let i = 0; i < branches.length; i++) {
+		for (let j = i + 1; j < branches.length; j++) {
+			if (branches[i][0] === branches[j][0]) return true;
+		}
+	}
+	return false;
+}
+
+/** Conservative syntactic rejection of nested quantifiers that can backtrack catastrophically. */
+function hasNestedQuantifier(pattern: string): boolean {
+	const clean = stripRegexLiterals(pattern);
+	const check = (s: string): boolean => {
+		for (let i = 0; i < s.length; i++) {
+			if (s[i] !== "(") continue;
+			const close = findMatchingParen(s, i);
+			if (close < 0) return false; // Invalid regex: handled by literal fallback.
+			const inner = s.slice(i + 1, close);
+			const qLen = quantifierLength(s, close + 1);
+			if (qLen > 0 && (hasQuantifier(inner) || hasAmbiguousAlternation(inner))) return true;
+			if (check(inner)) return true;
+			const lazy = qLen > 0 && s[close + 1 + qLen] === "?" ? 1 : 0;
+			i = close + qLen + lazy;
+		}
+		return false;
+	};
+	return check(clean);
 }
 
 /** Shared case-insensitive regex/substring matcher with identical caps for SQL and in-memory windows. */
@@ -104,6 +241,12 @@ export function makePatternMatcher(
 	if (filter.regex === false) {
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
+	}
+	if (hasNestedQuantifier(pattern)) {
+		throw new Error(
+			`Rejecting potentially catastrophic regex pattern: ${JSON.stringify(pattern)}; ` +
+				`use regex: false for literal matching`,
+		);
 	}
 	try {
 		const re = new RegExp(pattern, "i");
@@ -306,6 +449,27 @@ export class ToolCallsDB {
 		return { sql: conditions.join(" AND "), params };
 	}
 
+	/**
+	 * Stream a call's lines via the (call_id, stream, line_no) index and return the FIRST
+	 * pattern match, scanning at most DEFAULT_OUTPUT_MAX_LINES_PER_CALL lines. Used for
+	 * list snippets so each call costs O(1) lines in the common case.
+	 * Honors stream, start_line, end_line, pattern, and regex; ignores limit/offset/tail.
+	 */
+	findFirstMatch(callIdOrPrefix: string, filter?: LineFilter): LineRecord | undefined {
+		const call = this.getCall(callIdOrPrefix);
+		if (!call) return undefined;
+		const matcher = makePatternMatcher(filter);
+		if (!matcher) return undefined;
+		const { sql: where, params } = this.lineWhere(call.id, filter);
+		const stmt = this.db.prepare(
+			`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
+		);
+		for (const line of stmt.iterate(...params, DEFAULT_OUTPUT_MAX_LINES_PER_CALL) as Iterable<LineRecord>) {
+			if (matcher(line.text)) return line;
+		}
+		return undefined;
+	}
+
 	getLines(idOrPrefix: string, filter?: LineFilter): LineQueryResult {
 		const call = this.getCall(idOrPrefix);
 		if (!call) return { lines: [], matched_count: 0, total_lines: 0, truncated: false };
@@ -329,22 +493,34 @@ export class ToolCallsDB {
 
 		let matchedCount: number;
 		let out: LineRecord[];
+		let scanCapped = false;
 		if (matcher) {
 			// SQL pushes down call/stream/line_no; JS handles the pattern on a bounded prefix.
+			// Without tail, stop after offset + limit matches plus one probe match for exact truncation.
+			const stopAfter = tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
 			matchedCount = 0;
 			const found: LineRecord[] = [];
-			const stmt = this.db.prepare(`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC`);
-			for (const line of stmt.iterate(...params) as Iterable<LineRecord>) {
-				if (matcher(line.text)) {
-					matchedCount++;
+			const stmt = this.db.prepare(
+				`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
+			);
+			let scanned = 0;
+			for (const line of stmt.iterate(...params, MAX_GET_LINES_MATCH_SCAN + 1) as Iterable<LineRecord>) {
+				if (scanned >= MAX_GET_LINES_MATCH_SCAN) {
+					scanCapped = true;
+					break;
+				}
+				scanned++;
+				if (!matcher(line.text)) continue;
+				if (matchedCount >= offset && (stopAfter === undefined || found.length < limit! + 1)) {
 					found.push(line);
 				}
+				matchedCount++;
+				if (stopAfter !== undefined && matchedCount >= stopAfter) break;
 			}
-			let sliced = found;
-			if (offset > 0) sliced = sliced.slice(offset);
-			if (tail !== undefined) sliced = sliced.slice(Math.max(0, sliced.length - tail));
-			if (limit !== undefined) sliced = sliced.slice(0, limit);
-			out = sliced;
+			out = tail !== undefined
+				? found.slice(Math.max(0, found.length - tail))
+				: found.slice(0, limit);
+			if (tail !== undefined && limit !== undefined) out = out.slice(0, limit);
 		} else {
 			matchedCount = (
 				this.db.prepare(`SELECT COUNT(*) AS n FROM lines WHERE ${where}`).get(...params) as { n: number }
@@ -369,7 +545,7 @@ export class ToolCallsDB {
 			lines: out,
 			matched_count: matchedCount,
 			total_lines: totalLines,
-			truncated: out.length < matchedCount,
+			truncated: out.length < matchedCount || scanCapped,
 		};
 	}
 

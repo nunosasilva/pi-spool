@@ -23,12 +23,18 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Config file may set any of the same keys (camelCase).
 
 ## db.ts
-`export const MAX_PATTERN_CHARS = 500`, `export const MAX_REGEX_INPUT_CHARS = 64 * 1024`.
+`export const MAX_PATTERN_CHARS = 500`, `export const MAX_REGEX_INPUT_CHARS = 4096`.
 `export function makePatternMatcher(filter?: Pick<LineFilter, "pattern" | "regex">): ((text: string) => boolean) | undefined`
 - Shared case-insensitive regex/substring matcher (invalid regex falls back to literal substring);
-  throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to `MAX_REGEX_INPUT_CHARS`.
-- Used by `ToolCallsDB.getLines`, `ToolCallsDB.listCallsWithMatches`, and `index.ts` around mode so
-  limits and semantics stay identical.
+  throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to `MAX_REGEX_INPUT_CHARS`
+  (4096 chars per line for regex tests only; literal substring mode scans full lines).
+- Regex patterns use JS `RegExp` with a conservative syntactic check rejecting nested quantifiers
+  (e.g. `(a+)+b`, `(\w+)+`, `(a|aa)+`), throwing
+  `Rejecting potentially catastrophic regex pattern: ...; use regex: false for literal matching`.
+  There is no hard regex timeout: safety comes from nested-quantifier rejection, the 4096-char
+  per-line regex input cap, and bounded line scans.
+- Used by `ToolCallsDB.getLines`, `ToolCallsDB.findFirstMatch`, `ToolCallsDB.listCallsWithMatches`,
+  and `index.ts` around mode so limits and semantics stay identical.
 
 `export class ToolCallsDB` with constructor `(dbPath: string)`.
 - Creates parent dir, opens SQLite with WAL + `foreign_keys = ON` + `busy_timeout = 5000`.
@@ -45,18 +51,28 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
     `CallListResult = { calls: CallRecord[]; scanCapped: boolean; scannedCalls: number; scannedLines: number }`.
     `ListOptions` also accepts `output_pattern`, `output_regex`, `output_max_lines`, and `output_max_lines_per_call`.
     When `output_pattern` is non-empty, scans stored `lines.text` newest-call-first using the shared
-    `makePatternMatcher` (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`)
-    and returns calls with at least one matching line under bounded line budgets (defaults: 100000 lines globally,
-    5000 lines per call; overridable via `output_max_lines` / `output_max_lines_per_call`).
+    `makePatternMatcher` (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`
+    or if the regex has nested quantifiers) and returns calls with at least one matching line under bounded
+    line budgets (defaults: 100000 lines globally, 5000 lines per call; overridable via
+    `output_max_lines` / `output_max_lines_per_call`).
     `scanCapped` is true when a budget stopped the scan before satisfying `limit` or exhausting candidates;
     `scannedCalls` / `scannedLines` report the work done. Without `output_pattern` there is no line scan
     (`scanCapped: false`, `scannedLines: 0`). FTS5 is deliberately not used: output is arbitrary ANSI/UTF-8
     escaped log text with regex patterns and per-call bounded scanning, and the shared JS matcher keeps
     `list`, `query`, and around-mode semantics identical without a second index to maintain or migrate.
+  - `findFirstMatch(idOrPrefix: string, filter?: LineFilter): LineRecord | undefined`
+    - Streams lines via `stmt.iterate` pushed down by call/stream/line_no and returns on the FIRST match,
+      scanning at most 5000 lines per call (`DEFAULT_OUTPUT_MAX_LINES_PER_CALL`); returns `undefined` when
+      there is no pattern or no match within the cap. Honors `stream`, `start_line`, `end_line`, `pattern`,
+      and `regex`; ignores `limit`, `offset`, and `tail`. Used for `list` snippets so each returned call
+      costs O(1) lines in the common case.
   - `getLines(id: string, filter?: LineFilter): LineQueryResult`
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
-    - Regex is JS RegExp (try case-insensitive plain pattern first, fall back to literal substring if invalid regex).
+    - Regex is JS RegExp (try case-insensitive plain pattern first, fall back to literal substring if invalid
+      regex); the matcher branch stops after `offset + limit + 1` matches when `tail === undefined` and
+      caps its scan at 100000 lines.
+    - Nested-quantifier patterns throw the shared catastrophic-regex error instead of falling back to literal.
   - `previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult` (dry-run using the same selection logic, no mutation)
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
     - Requires `opts.confirm === true`, else throws.
@@ -134,8 +150,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `errors`, `summary`) with exact `[stream:line_no]` lines; `errors` prioritizes stderr (first half / last half of the stderr cap when stderr overflows, reserving room for stdout head/tail where possible) plus head/tail of stdout, with a policy header built from the actual shown/total counts. `summary` uses `selectLlmWindowDetailed` with `llmInputLines = min(config.maxQueryLines, params.limit ?? config.maxQueryLines, max(config.previewLines * 2, 10))` and `llmInputChars = min(config.llmInputChars, 8192)`: stderr and error-like lines prioritized plus stdout head/tail, preserving `seq` order; its policy header states that selection and its line/char budgets, appends `; line text clipped to <charBudget> chars` when `clipped`, and `; truncated` when fewer lines were selected than matched (with display-clip disclosure added if rendering drops lines). LLM mode when `mode: "llm"` or `question` given. LLM mode rejects `start_line`, `end_line`, `limit`, `offset`, `around` (use deterministic mode for slices or `pattern`/`stream` to prefilter LLM input). Always bounded by `maxQueryLines` with "showing X of Y" note in deterministic modes, and `bounder.boundContext` on every result/error. In deterministic results the `Hint:` line is placed immediately after the header (before the body), and the body is rendered within `bounder.bodyBudgetFor(header, hint)` (`maxContextChars - header.length - hint.length - margin`) with 8192-char per-line clipping; `errors` splits the body budget between head and tail halves so recent tail stderr gets room. The header policy and `details.showing` / `details.truncated` / `details.displayClipped` reflect the actually rendered lines (with `display clipped` disclosure when rendering drops lines), never the DB-selected count alone. `details.displayClipped` covers both dropped lines and per-line char clipping, while `details.truncated` is true only when selected/displayed lines were omitted (DB capture truncation is disclosed separately by the `; truncated` flag in the `execute` stub and call details).
 - `query` declares `outputSchema` (TypeBox) and always returns `structuredContent` on success for codemode scripts:
   `{ id: string, mode: string, matched_line_nos: number[], shown_line_nos: number[], matched: number, total: number, truncated: boolean, ephemeral?: boolean }`.
-  In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the line numbers of actually rendered lines (`rendered.shown`); `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated: false`, `ephemeral: true`. Text results remain bounded by `bounder.boundContext`.
-- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.getLines(call.id, { pattern, regex, limit: 1 })`, and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. All output goes through `bounder.boundContext`.
+  In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the deduped line numbers of actually rendered lines (`rendered.shown`), also capped at 200; `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated` = `answer.linesProvided < (stdout_lines + stderr_lines)`, `ephemeral: true`. Text results remain bounded by `bounder.boundContext`.
+- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars or catastrophic nested-quantifier regexes with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex })` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
 - `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - `on("session_shutdown")`: calls `loadedDb?.close()` inside `try/catch`, logs `tool-calls-db: close failed: ...` if `close()` throws, and clears cached `loadedDb`, `loadedConfig`, and `loadedBounder` in `finally` so the next call recovers with a fresh state.
