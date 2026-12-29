@@ -966,6 +966,11 @@ test("execute script_path composes with a written script and resolves relative t
 	const both = await callTool("execute", { command: "echo hi", script_path: "multi.sh", cwd: "ux-scripts" });
 	assert.equal(both.isError, true);
 	assert.match(textOf(both), /exactly one of command or script_path/);
+
+	const executeTool = tools.get("execute");
+	assert.match(executeTool.description, /realpath/);
+	assert.match(executeTool.description, /1 MiB/);
+	assert.ok(executeTool.promptGuidelines.some((rule) => rule.includes("symlinks escaping cwd")));
 });
 
 test("query structuredContent reports accurate line numbers under display clipping and in llm mode", async () => {
@@ -990,6 +995,9 @@ test("query structuredContent reports accurate line numbers under display clippi
 
 	const schema = tools.get("query").outputSchema;
 	assert.ok(schema && schema.properties.matched_line_nos && schema.properties.shown_line_nos);
+	assert.ok(schema.properties.answer, "outputSchema must declare answer");
+	assert.equal(schema.required.includes("answer"), false);
+	assert.ok(schema.properties.regexFallback && schema.properties.budgetExceeded && schema.properties.inputTruncated);
 
 	const llmCtx = makeCtx(env.pi);
 	const llm = await callTool("query", { id, question: "Summarize" }, llmCtx.ctx);
@@ -1003,4 +1011,50 @@ test("query structuredContent reports accurate line numbers under display clippi
 	assert.ok(llm.details.linesProvided < 20);
 	assert.equal(llm.structuredContent.truncated, true);
 	assert.equal(llm.structuredContent.ephemeral, true);
+	assert.equal(llm.structuredContent.answer, "ephemeral answer");
+});
+
+test("query LLM mode discloses regex fallback in stub text, details, and structuredContent", async () => {
+	const seeded = await callTool("execute", {
+		command: "printf 'foo[ literal\\n'",
+		purpose: "ux-llm-fallback",
+	});
+	const llmCtx = makeCtx(env.pi);
+	const res = await callTool("query", { id: seeded.details.id, question: "What happened?", pattern: "foo[" }, llmCtx.ctx);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.regexFallback, true);
+	assert.equal(res.structuredContent.regexFallback, true);
+	assert.equal(res.structuredContent.answer, "ephemeral answer");
+	assert.match(textOf(res).split("\n")[0], /invalid regex treated as literal substring/);
+});
+
+test("list header discloses degradation flags alongside [scan capped]", async () => {
+	const seeded = await callTool("execute", { command: "printf 'needle\\n'", purpose: "ux-degraded-list" });
+	assert.ok(seeded.details.id);
+	const original = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
+	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
+		return {
+			...original.call(this, opts),
+			scanCapped: true,
+			scannedCalls: 3,
+			scannedLines: 5000,
+			regexFallback: true,
+			budgetExceeded: true,
+			inputTruncated: true,
+		};
+	};
+	try {
+		const res = await callTool("list", { output_pattern: "needle" });
+		assert.equal(res.isError, undefined);
+		const header = textOf(res).split("\n")[0];
+		assert.match(header, /\[scan capped\]/);
+		assert.match(header, /invalid regex treated as literal substring/);
+		assert.match(header, /regex budget exceeded — partial results/);
+		assert.match(header, /input truncated/);
+		assert.equal(res.details.regexFallback, true);
+		assert.equal(res.details.budgetExceeded, true);
+		assert.equal(res.details.inputTruncated, true);
+	} finally {
+		dbModule.ToolCallsDB.prototype.listCallsWithMatches = original;
+	}
 });

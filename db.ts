@@ -1,7 +1,13 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { compileSafeRegex, REGEX_BUDGET_ERROR, type SafeRegex } from "./safe-regex.ts";
+import {
+	compileSafeRegex,
+	isNativeSafeRegex,
+	REGEX_BUDGET_ERROR,
+	requiredLiteral,
+	type SafeRegex,
+} from "./safe-regex.ts";
 import type {
 	CallListResult,
 	CallPatch,
@@ -81,10 +87,21 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 ]);
 
 export const MAX_PATTERN_CHARS = 500;
-export const MAX_REGEX_INPUT_CHARS = 2048;
 export const REGEX_SCAN_BUDGET_MS = 300;
 export const LIST_REGEX_SCAN_BUDGET_MS = 500;
-export { REGEX_BUDGET_ERROR };
+export { REGEX_BUDGET_ERROR, isNativeSafeRegex, requiredLiteral };
+
+/** Case-insensitive line matcher plus engine/degradation metadata. */
+export interface PatternMatcher {
+	(text: string): boolean;
+	regexFallback?: boolean;
+	engine?: "native" | "nfa" | "literal";
+	inputTruncated?: boolean;
+}
+
+function isBudgetError(error: unknown): boolean {
+	return error instanceof Error && error.message === REGEX_BUDGET_ERROR;
+}
 const DEFAULT_OUTPUT_MAX_LINES = 100000;
 const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
 const MAX_GET_LINES_MATCH_SCAN = DEFAULT_OUTPUT_MAX_LINES;
@@ -109,38 +126,66 @@ function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-/** Shared case-insensitive regex/substring matcher with identical caps for SQL and in-memory windows. */
+/**
+ * Shared case-insensitive regex/substring matcher used by SQL scans, in-memory windows,
+ * and around mode. Safe patterns use native RegExp for exact JS semantics and speed;
+ * risky patterns use the linear-time Thompson NFA. Full lines are always tested.
+ */
 export function makePatternMatcher(
 	filter?: Pick<LineFilter, "pattern" | "regex">,
 	budget?: RegexBudget,
-): ((text: string) => boolean) | undefined {
+): PatternMatcher | undefined {
 	const pattern = filter?.pattern;
 	if (pattern === undefined || pattern === "") return undefined;
 	if (pattern.length > MAX_PATTERN_CHARS) {
 		throw new Error(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
 	}
-	if (filter.regex === false) {
-		const needle = pattern.toLowerCase();
-		return (text) => text.toLowerCase().includes(needle);
-	}
-	let nfa: SafeRegex;
-	try {
-		nfa = compileSafeRegex(pattern);
-	} catch {
-		const needle = pattern.toLowerCase();
-		return (text) => text.toLowerCase().includes(needle);
-	}
 	const scan = budget ?? createRegexBudget(REGEX_SCAN_BUDGET_MS);
-	return (text) => {
+	const literal = (): PatternMatcher => {
+		const needle = pattern.toLowerCase();
+		const matcher: PatternMatcher = (text) => text.toLowerCase().includes(needle);
+		matcher.engine = "literal";
+		matcher.regexFallback = filter.regex !== false;
+		matcher.inputTruncated = false;
+		return matcher;
+	};
+	if (filter.regex === false) {
+		return literal();
+	}
+	let test: ((text: string, deadlineMs?: number) => boolean) | undefined;
+	let engine: "native" | "nfa" | undefined;
+	if (isNativeSafeRegex(pattern)) {
+		try {
+			const re = new RegExp(pattern, "i");
+			test = (text) => re.test(text);
+			engine = "native";
+		} catch {
+			// Fall through to the NFA (or literal fallback if unsupported there too).
+		}
+	}
+	if (test === undefined) {
+		let nfa: SafeRegex;
+		try {
+			nfa = compileSafeRegex(pattern);
+		} catch {
+			return literal();
+		}
+		test = (text, deadlineMs) => nfa.test(text, deadlineMs);
+		engine = "nfa";
+	}
+	const run = test;
+	const activeEngine = engine;
+	const matcher: PatternMatcher = (text) => {
 		if (Date.now() > scan.deadlineMs) {
 			throw new Error(REGEX_BUDGET_ERROR);
 		}
 		scan.calls++;
-		return nfa.test(
-			text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text,
-			scan.deadlineMs,
-		);
+		return activeEngine === "nfa" ? run(text, scan.deadlineMs) : run(text);
 	};
+	matcher.engine = activeEngine;
+	matcher.regexFallback = false;
+	matcher.inputTruncated = false;
+	return matcher;
 }
 
 export class ToolCallsDB {
@@ -263,15 +308,32 @@ export class ToolCallsDB {
 		const { where, params } = this.callFilterSql(opts);
 		const limit = opts.limit !== undefined && opts.limit >= 0 ? Math.floor(opts.limit) : undefined;
 		const order = "ORDER BY started_at DESC, id DESC";
+		const regexFallback = matcher?.regexFallback === true;
 		if (!matcher) {
 			const limitSql = limit !== undefined ? " LIMIT ?" : "";
 			const calls = this.db
 				.prepare(`SELECT * FROM calls ${where} ${order}${limitSql}`)
 				.all(...params, ...(limit !== undefined ? [limit] : [])) as CallRecord[];
-			return { calls, scanCapped: false, scannedCalls: calls.length, scannedLines: 0 };
+			return {
+				calls,
+				scanCapped: false,
+				scannedCalls: calls.length,
+				scannedLines: 0,
+				regexFallback,
+				budgetExceeded: false,
+				inputTruncated: false,
+			};
 		}
 		if (limit === 0) {
-			return { calls: [], scanCapped: false, scannedCalls: 0, scannedLines: 0 };
+			return {
+				calls: [],
+				scanCapped: false,
+				scannedCalls: 0,
+				scannedLines: 0,
+				regexFallback,
+				budgetExceeded: false,
+				inputTruncated: false,
+			};
 		}
 		const globalCap = normalizeCap(opts.output_max_lines, DEFAULT_OUTPUT_MAX_LINES);
 		const perCallCap = normalizeCap(opts.output_max_lines_per_call, DEFAULT_OUTPUT_MAX_LINES_PER_CALL);
@@ -279,6 +341,7 @@ export class ToolCallsDB {
 		let scannedCalls = 0;
 		let scannedLines = 0;
 		let scanCapped = false;
+		let budgetExceeded = false;
 		const calls: CallRecord[] = [];
 		const callStmt = this.db.prepare(`SELECT * FROM calls ${where} ${order}`);
 		const lineStmt = this.db.prepare(
@@ -301,13 +364,21 @@ export class ToolCallsDB {
 					break;
 				}
 				examined++;
-				if (matcher(row.text)) {
-					matched = true;
+				try {
+					if (matcher(row.text)) {
+						matched = true;
+						break;
+					}
+				} catch (error) {
+					if (!isBudgetError(error)) throw error;
+					budgetExceeded = true;
+					scanCapped = true;
 					break;
 				}
 			}
 			scannedLines += examined;
 			remaining -= examined;
+			if (budgetExceeded) break;
 			if (matched) {
 				calls.push(call);
 				if (limit !== undefined && calls.length >= limit) break;
@@ -315,12 +386,28 @@ export class ToolCallsDB {
 			}
 			if (scanCapped) break;
 		}
-		return { calls, scanCapped, scannedCalls, scannedLines };
+		return {
+			calls,
+			scanCapped,
+			scannedCalls,
+			scannedLines,
+			regexFallback,
+			budgetExceeded,
+			inputTruncated: false,
+		};
 	}
 
-	private lineWhere(callId: string, filter?: LineFilter): { sql: string; params: unknown[] } {
+	private lineWhere(
+		callId: string,
+		filter?: LineFilter,
+		prefilter?: string,
+	): { sql: string; params: unknown[] } {
 		const conditions = ["call_id = ?"];
 		const params: unknown[] = [callId];
+		if (prefilter) {
+			conditions.push("instr(lower(text), ?) > 0");
+			params.push(prefilter);
+		}
 		const stream = filter?.stream;
 		if (stream !== undefined && stream !== "both") {
 			conditions.push("stream = ?");
@@ -357,16 +444,33 @@ export class ToolCallsDB {
 			`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
 		);
 		for (const line of stmt.iterate(...params, DEFAULT_OUTPUT_MAX_LINES_PER_CALL) as Iterable<LineRecord>) {
-			if (matcher(line.text)) return line;
+			try {
+				if (matcher(line.text)) return line;
+			} catch (error) {
+				if (!isBudgetError(error)) throw error;
+				return undefined; // Budget expired: no match found within the time budget.
+			}
 		}
 		return undefined;
 	}
 
 	getLines(idOrPrefix: string, filter?: LineFilter): LineQueryResult {
 		const call = this.getCall(idOrPrefix);
-		if (!call) return { lines: [], matched_count: 0, total_lines: 0, truncated: false };
+		if (!call) {
+			return {
+				lines: [],
+				matched_count: 0,
+				total_lines: 0,
+				truncated: false,
+				regexFallback: false,
+				budgetExceeded: false,
+				inputTruncated: false,
+			};
+		}
 		const matcher = makePatternMatcher(filter);
-		const { sql: where, params } = this.lineWhere(call.id, filter);
+		const regexFallback = matcher?.regexFallback === true;
+		const prefilter = matcher?.engine === "native" ? requiredLiteral(filter?.pattern ?? "") : undefined;
+		const { sql: where, params } = this.lineWhere(call.id, filter, prefilter);
 		const totalLines = (
 			this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?").get(call.id) as { n: number }
 		).n;
@@ -386,25 +490,40 @@ export class ToolCallsDB {
 		let matchedCount: number;
 		let out: LineRecord[];
 		let scanCapped = false;
+		let budgetExceeded = false;
 		if (matcher) {
-			// SQL pushes down call/stream/line_no; JS handles the pattern on a bounded prefix.
+			// SQL pushes down call/stream/line_no; JS handles the pattern over full lines.
 			// Without tail, stop after offset + limit matches plus one probe match for exact truncation.
 			const stopAfter = tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
 			matchedCount = 0;
 			const found: LineRecord[] = [];
+			// Only materialize id+text while scanning; hydrate full rows for matches.
 			const stmt = this.db.prepare(
-				`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
+				`SELECT id, text FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
 			);
+			const byId = this.db.prepare("SELECT * FROM lines WHERE id = ?");
 			let scanned = 0;
-			for (const line of stmt.iterate(...params, MAX_GET_LINES_MATCH_SCAN + 1) as Iterable<LineRecord>) {
+			for (const row of stmt.iterate(...params, MAX_GET_LINES_MATCH_SCAN + 1) as Iterable<{
+				id: number;
+				text: string;
+			}>) {
 				if (scanned >= MAX_GET_LINES_MATCH_SCAN) {
 					scanCapped = true;
 					break;
 				}
 				scanned++;
-				if (!matcher(line.text)) continue;
+				let isMatch: boolean;
+				try {
+					isMatch = matcher(row.text);
+				} catch (error) {
+					if (!isBudgetError(error)) throw error;
+					budgetExceeded = true;
+					scanCapped = true;
+					break;
+				}
+				if (!isMatch) continue;
 				if (matchedCount >= offset && (stopAfter === undefined || found.length < limit! + 1)) {
-					found.push(line);
+					found.push(byId.get(row.id) as LineRecord);
 				}
 				matchedCount++;
 				if (stopAfter !== undefined && matchedCount >= stopAfter) break;
@@ -438,6 +557,9 @@ export class ToolCallsDB {
 			matched_count: matchedCount,
 			total_lines: totalLines,
 			truncated: out.length < matchedCount || scanCapped,
+			regexFallback,
+			budgetExceeded,
+			inputTruncated: false,
 		};
 	}
 

@@ -82,6 +82,12 @@ export interface CallListResult {
   scanCapped: boolean;
   scannedCalls: number;
   scannedLines: number;
+  /** True when an invalid/unsupported regex fell back to literal substring matching. */
+  regexFallback?: boolean;
+  /** True when the regex wall-clock budget expired and the scan returned partial results. */
+  budgetExceeded?: boolean;
+  /** Always false now that the 2048-char regex input cap has been removed. */
+  inputTruncated?: boolean;
 }
 
 export interface LineFilter {
@@ -100,6 +106,12 @@ export interface LineQueryResult {
   matched_count: number;
   total_lines: number;
   truncated: boolean;
+  /** True when an invalid/unsupported regex fell back to literal substring matching. */
+  regexFallback?: boolean;
+  /** True when the regex wall-clock budget expired and the scan returned partial results. */
+  budgetExceeded?: boolean;
+  /** Always false now that the 2048-char regex input cap has been removed. */
+  inputTruncated?: boolean;
 }
 
 export interface DeleteOptions {

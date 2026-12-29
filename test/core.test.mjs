@@ -210,6 +210,9 @@ test("db: CRUD, seq ordering, per-stream line_no, and stats", (t) => {
 		matched_count: 0,
 		total_lines: 0,
 		truncated: false,
+		regexFallback: false,
+		budgetExceeded: false,
+		inputTruncated: false,
 	});
 
 	database.appendLines(id, [
@@ -429,6 +432,9 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 		scanCapped: false,
 		scannedCalls: 5,
 		scannedLines: 6,
+		regexFallback: false,
+		budgetExceeded: false,
+		inputTruncated: false,
 	});
 	assert.deepEqual(database.listCalls({ output_pattern: "SENTINEL" }).map((c) => c.id), [ids.stderrCanary]);
 
@@ -457,7 +463,15 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 	// Call-level filters and newest-first ordering still apply, and limit stops early.
 	assert.deepEqual(
 		database.listCallsWithMatches({ output_pattern: "a.b", limit: 1 }),
-		{ calls: [database.getCall(ids.literalDot)], scanCapped: false, scannedCalls: 1, scannedLines: 1 },
+		{
+			calls: [database.getCall(ids.literalDot)],
+			scanCapped: false,
+			scannedCalls: 1,
+			scannedLines: 1,
+			regexFallback: false,
+			budgetExceeded: false,
+			inputTruncated: false,
+		},
 	);
 	assert.deepEqual(
 		database.listCallsWithMatches({ output_pattern: "SENTINEL", session_id: "session-2" }).calls.map((c) => c.id),
@@ -477,7 +491,15 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 	);
 	assert.deepEqual(
 		database.listCallsWithMatches({ output_pattern: "SENTINEL", limit: 0 }),
-		{ calls: [], scanCapped: false, scannedCalls: 0, scannedLines: 0 },
+		{
+			calls: [],
+			scanCapped: false,
+			scannedCalls: 0,
+			scannedLines: 0,
+			regexFallback: false,
+			budgetExceeded: false,
+			inputTruncated: false,
+		},
 	);
 
 	assert.throws(() => database.listCallsWithMatches({ output_pattern: "x".repeat(501) }), /500/);
@@ -708,7 +730,7 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 				: (() => {
 					try {
 						const re = new RegExp(filter.pattern, "i");
-						return (text) => re.test(text.slice(0, dbMod.MAX_REGEX_INPUT_CHARS));
+						return (text) => re.test(text);
 					} catch {
 						const needle = filter.pattern.toLowerCase();
 						return (text) => text.toLowerCase().includes(needle);
@@ -731,6 +753,9 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 			matched_count: matched.length,
 			total_lines: all.length,
 			truncated: out.length < matched.length,
+			regexFallback: false,
+			budgetExceeded: false,
+			inputTruncated: false,
 		};
 	};
 
@@ -776,18 +801,25 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 	);
 });
 
-test("db: makePatternMatcher and MAX_PATTERN_CHARS are shared with identical caps", () => {
-	const { makePatternMatcher, MAX_PATTERN_CHARS, MAX_REGEX_INPUT_CHARS } = dbMod;
+test("db: makePatternMatcher exposes engine and degradation metadata", () => {
+	const { makePatternMatcher, MAX_PATTERN_CHARS } = dbMod;
 	assert.equal(MAX_PATTERN_CHARS, 500);
-	assert.equal(MAX_REGEX_INPUT_CHARS, 2048);
+	assert.equal("MAX_REGEX_INPUT_CHARS" in dbMod, false, "2048-char regex input cap must be removed");
 	const regex = makePatternMatcher({ pattern: "a.b" });
 	assert.equal(regex("AXB"), true);
 	assert.equal(regex("axxb"), false);
+	assert.equal(regex.engine, "native");
+	assert.equal(regex.regexFallback, false);
+	assert.equal(regex.inputTruncated, false);
 	const literal = makePatternMatcher({ pattern: "a.b", regex: false });
 	assert.equal(literal("A.B"), true);
 	assert.equal(literal("AXB"), false);
+	assert.equal(literal.engine, "literal");
+	assert.equal(literal.regexFallback, false);
 	const fallback = makePatternMatcher({ pattern: "a[broken" });
 	assert.equal(fallback("A[BROKEN"), true);
+	assert.equal(fallback.engine, "literal");
+	assert.equal(fallback.regexFallback, true);
 	assert.equal(makePatternMatcher({ pattern: "" }), undefined);
 	assert.equal(makePatternMatcher(), undefined);
 	assert.throws(() => makePatternMatcher({ pattern: "x".repeat(MAX_PATTERN_CHARS + 1) }), /500/);
@@ -795,10 +827,71 @@ test("db: makePatternMatcher and MAX_PATTERN_CHARS are shared with identical cap
 		() => makePatternMatcher({ pattern: "x".repeat(MAX_PATTERN_CHARS + 1), regex: false }),
 		/500/,
 	);
-	// Regex input is bounded identically to db.ts.
-	const bounded = makePatternMatcher({ pattern: "^a+$" });
-	assert.equal(bounded("a".repeat(100 * 1024)), true);
-	assert.equal(bounded("short"), false);
+	// Full lines are tested, with no 2048-char input cap.
+	const fullLine = makePatternMatcher({ pattern: "^a+$" });
+	assert.equal(fullLine.engine, "native");
+	assert.equal(fullLine("a".repeat(100 * 1024)), true);
+	assert.equal(fullLine("short"), false);
+});
+
+test("db: isNativeSafeRegex screens common patterns and rejects catastrophic ones", () => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const approved = [
+		"INFO", "\\bERROR\\b", "status=ok", "module=svc_(3|17)\\b", "(?:foo|bar)+",
+		"(?:\\d{2}:){2}\\d{2}", "(\\d{1,3}\\.){3}\\d{1,3}", "CANARY-[0-9]{3}",
+		"a.b", "^50$",
+	];
+	const rejected = [
+		"(a+)+b", ".*.*.*b", "a+a+a+a+a+a+a+a+b", "a{1,100}a{1,100}.*b",
+		"(?:(a|aa))+b", "(a|aa)+b",
+	];
+	for (const pattern of approved) {
+		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
+		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+	}
+	for (const pattern of rejected) {
+		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
+		assert.equal(makePatternMatcher({ pattern }).engine, "nfa", pattern);
+	}
+});
+
+test("db: native fast path scans 50k absent-pattern lines quickly with exact JS semantics", (t) => {
+	const { database } = newDB(t);
+	const { makePatternMatcher } = dbMod;
+	const id = "20260110_100000_000_native_fast";
+	database.createCall(callRec(id));
+	const filler = "x".repeat(200);
+	database.appendLines(
+		id,
+		Array.from({ length: 50000 }, (_, i) => ({
+			seq: i + 1,
+			stream: "stdout",
+			line_no: i + 1,
+			text: i % 1000 === 0 ? `line ${i} \u0130 [] ] [\\d-a]` : filler,
+		})),
+	);
+	for (const pattern of ["INFO", "\\bERROR\\b", "status=ok"]) {
+		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+		const started = Date.now();
+		const result = database.getLines(id, { pattern });
+		const elapsed = Date.now() - started;
+		assert.equal(result.matched_count, 0, pattern);
+		assert.equal(result.budgetExceeded, false, pattern);
+		assert.ok(elapsed < 100, `${pattern} on 50k lines took ${elapsed}ms`);
+	}
+	// Case-insensitive native semantics match JS RegExp exactly on Unicode and Annex B quirks.
+	for (const [pattern, sample] of [
+		["i", "\u0130"],
+		["[]]", "]"],
+		["[^]]", "a]"],
+		["[\\d-a]", "a"],
+		["[\\d-a]", "-"],
+		["[A-z]", "["],
+	]) {
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "native", pattern);
+		assert.equal(matcher(sample), new RegExp(pattern, "i").test(sample), `${pattern} on ${JSON.stringify(sample)}`);
+	}
 });
 
 test("db: regex matching is bounded on very long lines", (t) => {
@@ -813,6 +906,7 @@ test("db: regex matching is bounded on very long lines", (t) => {
 	assert.equal(result.matched_count, 1);
 	assert.equal(result.total_lines, 2);
 	assert.equal(result.lines[0].line_no, 1);
+	assert.equal(result.inputTruncated, false);
 });
 
 test("db: findFirstMatch streams with a bounded per-call scan and returns the first match", (t) => {
@@ -868,6 +962,7 @@ test("db: nested-quantifier regex patterns evaluate quickly across matcher and D
 	for (const pattern of ["(a+)+b", "(\\w+)+b", "(a|aa)+b", "(?:a|aa)+b", "(a{2,3})+b"]) {
 		const matcher = makePatternMatcher({ pattern });
 		assert.ok(matcher, pattern);
+		assert.equal(matcher.engine, "nfa", pattern);
 		const noMatchStart = Date.now();
 		assert.equal(matcher(allA), false, `${pattern} should not match all-a line`);
 		assert.ok(Date.now() - noMatchStart < 100, `evaluating ${pattern} negative took too long`);
@@ -887,21 +982,24 @@ test("db: nested-quantifier regex patterns evaluate quickly across matcher and D
 	assert.equal(database.getLines(id, { pattern: "(a+)+b", regex: false }).matched_count, 0);
 });
 
-test("db: regex matching only tests the 2048-char prefix of a 64 KiB line", (t) => {
+test("db: regex tests full 64 KiB lines with no 2048-char truncation", (t) => {
 	const { database } = newDB(t);
-	const id = "20260110_100000_000_prefixcap";
+	const id = "20260110_100000_000_full_line";
 	database.createCall(callRec(id));
 	database.appendLines(id, [
-		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(2048) + "Z" + "a".repeat(60 * 1024) },
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(60 * 1024) + "TAILCANARY_END" },
 		{ seq: 2, stream: "stdout", line_no: 2, text: "short" },
 	]);
 	const started = Date.now();
-	// "Z" lies past the regex input cap, so these must not match.
-	assert.equal(database.getLines(id, { pattern: "^a+Z" }).matched_count, 0);
-	assert.equal(database.getLines(id, { pattern: "^a+$" }).matched_count, 1);
+	const tail = database.getLines(id, { pattern: "TAILCANARY_END" });
+	assert.equal(tail.matched_count, 1);
+	assert.equal(tail.lines[0].line_no, 1);
+	assert.equal(tail.budgetExceeded, false);
+	assert.equal(tail.inputTruncated, false);
 	assert.ok(Date.now() - started < 1000, "regex on a 64 KiB line took too long");
-	// Literal substring matching still scans the full line.
-	assert.equal(database.getLines(id, { pattern: "Z", regex: false }).matched_count, 1);
+	// Anchored patterns must see past the old 2048-char cap too.
+	assert.equal(database.getLines(id, { pattern: "^a+TAILCANARY_END$" }).matched_count, 1);
+	assert.equal(database.getLines(id, { pattern: "^a+$" }).matched_count, 0);
 });
 
 test("db: overlapping unparenthesized catastrophic quantifiers evaluate quickly", (t) => {
@@ -927,6 +1025,7 @@ test("db: overlapping unparenthesized catastrophic quantifiers evaluate quickly"
 	for (const pattern of patterns) {
 		const matcher = makePatternMatcher({ pattern });
 		assert.ok(matcher, pattern);
+		assert.equal(matcher.engine, "nfa", pattern);
 		const noMatchStart = Date.now();
 		assert.equal(matcher(allA), false, pattern);
 		assert.ok(Date.now() - noMatchStart < 100, `evaluating ${pattern} negative took too long`);
@@ -945,6 +1044,51 @@ test("db: overlapping unparenthesized catastrophic quantifiers evaluate quickly"
 	}
 });
 
+test("db: NFA adversarial patterns stay linear on 2k-20k char lines", () => {
+	const { makePatternMatcher } = dbMod;
+	const cases = [
+		["(a+)+b", "a".repeat(20000), false],
+		["(a+)+b", "a".repeat(20000) + "b", true],
+		[".*.*.*b", "a".repeat(10000), false],
+		[".*.*.*b", "a".repeat(10000) + "b", true],
+		["a{1,100}a{1,100}.*b", "a".repeat(2000), false],
+		["a{1,100}a{1,100}.*b", "a".repeat(2000) + "b", true],
+		["(?:(a|aa))+b", "a".repeat(10000), false],
+		["(?:(a|aa))+b", "a".repeat(10000) + "b", true],
+	];
+	for (const [pattern, line, expected] of cases) {
+		const matcher = makePatternMatcher({ pattern });
+		assert.ok(matcher, pattern);
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), expected, pattern);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 200, `${pattern} on ${line.length} chars took ${elapsed}ms`);
+	}
+});
+
+test("db: invalid regex falls back loudly to literal substring", (t) => {
+	const { database } = newDB(t);
+	const { makePatternMatcher } = dbMod;
+	const id = "20260110_100000_000_invalid_regex";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "contains foo[ literal" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "unrelated line" },
+	]);
+	const matcher = makePatternMatcher({ pattern: "foo[" });
+	assert.equal(matcher.engine, "literal");
+	assert.equal(matcher.regexFallback, true);
+	const lines = database.getLines(id, { pattern: "foo[" });
+	assert.equal(lines.regexFallback, true);
+	assert.equal(lines.budgetExceeded, false);
+	assert.deepEqual(lines.lines.map((l) => l.line_no), [1]);
+	const listed = database.listCallsWithMatches({ output_pattern: "foo[" });
+	assert.equal(listed.regexFallback, true);
+	assert.deepEqual(listed.calls.map((c) => c.id), [id]);
+	assert.equal(database.getLines(id, { pattern: "foo[", regex: false }).regexFallback, false);
+});
+
 test("db: NFA matcher parity with JS RegExp on representative patterns", () => {
 	const { makePatternMatcher } = dbMod;
 	const samples = [
@@ -953,7 +1097,7 @@ test("db: NFA matcher parity with JS RegExp on representative patterns", () => {
 		"can't", "CANARY-789", "a_b", "  \t x", "\u00e9", "x\r\ny", "hello world",
 		"(a+)+b", "a+a+a+a+b", "ababab", "xyz", "ALPHA", "z", "0", "_", "-",
 		"a".repeat(50) + "b", "12:34", "999.999.999.999", "alpha[broken", "a]b",
-		"a\0b", "a+b", "A-Z", "[]", "foo\u2028bar",
+		"a\0b", "a+b", "A-Z", "[]", "foo\u2028bar", "\u0130", "\u212A", "\u017F", "[]]", "a]", "[\d-a]", "[",
 	];
 	const patterns = [
 		"^a+$", "a.b", "^[a-z]+$", "[A-Z]{3}", "[^0-9]+", "[a-f0-9]{2}",
@@ -962,17 +1106,23 @@ test("db: NFA matcher parity with JS RegExp on representative patterns", () => {
 		"(a|aa)+b", "(\\w+)+b", "\\s+", "\\S+", "\\D+", "\\W+", "\\n|\\r",
 		"\\.", "a\\+b", "a\\[b", "a\\]b", "a{1,3}?a{1,3}?b", "((a|b)+c)+d",
 		"^[A-Za-z0-9_]+$", "[\\d\\s]+", "a\\0b", "\u00e9+", "a$", "[]", "[^]",
-		"[A-z]", "a\\x62", "a\\u0062",
+		"[A-z]", "a\\x62", "a\\u0062", "[]]", "[^]]", "[\\d-a]", "i", "\\u0130",
 	];
 	for (const pattern of patterns) {
 		const re = new RegExp(pattern, "i");
 		const nfa = makePatternMatcher({ pattern });
+		const compiled = compileSafeRegex(pattern);
 		assert.ok(nfa, pattern);
 		for (const sample of samples) {
 			assert.equal(
 				nfa(sample),
 				re.test(sample),
 				`parity failed for /${pattern}/i on ${JSON.stringify(sample)}`,
+			);
+			assert.equal(
+				compiled.test(sample),
+				re.test(sample),
+				`NFA parity failed for /${pattern}/i on ${JSON.stringify(sample)}`,
 			);
 		}
 	}
@@ -1012,8 +1162,17 @@ test("db: unsupported NFA syntax and compilation limits fall back to literal sub
 		assert.throws(() => compileSafeRegex(pattern), SyntaxError, pattern);
 		const matcher = makePatternMatcher({ pattern });
 		assert.ok(matcher, pattern);
-		assert.equal(matcher(`prefix ${pattern} suffix`), true, pattern);
-		assert.equal(matcher("unrelated text"), false, pattern);
+		if (dbMod.isNativeSafeRegex(pattern)) {
+			// Valid JS regex that the NFA cannot compile still runs natively and exactly.
+			assert.equal(matcher.engine, "native", pattern);
+			assert.equal(matcher.regexFallback, false, pattern);
+			assert.equal(matcher("a".repeat(1001)), new RegExp(pattern, "i").test("a".repeat(1001)), pattern);
+		} else {
+			assert.equal(matcher.engine, "literal", pattern);
+			assert.equal(matcher.regexFallback, true, pattern);
+			assert.equal(matcher(`prefix ${pattern} suffix`), true, pattern);
+			assert.equal(matcher("unrelated text"), false, pattern);
+		}
 	}
 });
 
@@ -1069,29 +1228,49 @@ test("db: regex wall-clock budget throws and can be shared across matchers", (t)
 	assert.equal(shared.calls, 2);
 });
 
-test("db: heavy NFA aborts inside the simulation loop within the regex budget", (t) => {
+test("db: heavy NFA budget expiry returns partial results instead of throwing", (t) => {
 	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
 	const id = "20260110_100000_000_heavy_nfa";
 	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(400) + "b" },
+		...Array.from({ length: 8 }, (_, i) => ({
+			seq: i + 2,
+			stream: "stdout",
+			line_no: i + 2,
+			text: "a".repeat(2048),
+		})),
+	]);
+	const pattern = "(?:a|aa){400}b";
+	const started = Date.now();
+	const lines = database.getLines(id, { pattern });
+	assert.equal(lines.budgetExceeded, true);
+	assert.equal(lines.truncated, true);
+	assert.deepEqual(lines.lines.map((l) => l.line_no), [1], "partial results before expiry");
+	assert.ok(Date.now() - started < 2000, "getLines overshot the regex budget");
+
+	// A call with no early match expires the shared list budget before finding anything.
+	const listId = "20260110_100000_001_heavy_nfa";
+	database.createCall(callRec(listId, { started_at: "2026-01-11T10:00:00.000Z" }));
 	database.appendLines(
-		id,
-		Array.from({ length: 10 }, (_, i) => ({
+		listId,
+		Array.from({ length: 8 }, (_, i) => ({
 			seq: i + 1,
 			stream: "stdout",
 			line_no: i + 1,
 			text: "a".repeat(2048),
 		})),
 	);
-	const pattern = "(?:a|aa){400}b";
-	for (const [label, fn] of [
-		["getLines", () => database.getLines(id, { pattern })],
-		["listCallsWithMatches", () => database.listCallsWithMatches({ output_pattern: pattern })],
-		["findFirstMatch", () => database.findFirstMatch(id, { pattern })],
-	]) {
-		const started = Date.now();
-		assert.throws(fn, /Regex scan time budget exceeded/, label);
-		assert.ok(Date.now() - started < 2000, `${label} overshot the regex budget`);
-	}
+	const listed = database.listCallsWithMatches({
+		output_pattern: pattern,
+		regex_budget: createRegexBudget(150),
+	});
+	assert.equal(listed.budgetExceeded, true);
+	assert.equal(listed.scanCapped, true);
+	assert.deepEqual(listed.calls, []);
+	assert.equal(database.findFirstMatch(listId, { pattern }, createRegexBudget(100)), undefined);
+	assert.ok(Date.now() - started < 6000, "heavy NFA DB calls overshot the regex budget");
 });
 
 test("db: listCallsWithMatches and findFirstMatch share regex_budget", (t) => {
@@ -1108,10 +1287,7 @@ test("db: listCallsWithMatches and findFirstMatch share regex_budget", (t) => {
 	assert.equal(budget.calls, 1);
 	// Expiring the same budget must abort the snippet lookup before its first test.
 	budget.deadlineMs = Date.now() - 1;
-	assert.throws(
-		() => database.findFirstMatch(id, { pattern: "needle" }, budget),
-		/Regex scan time budget exceeded/,
-	);
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" }, budget), undefined);
 	assert.equal(budget.calls, 1);
 	assert.equal(database.findFirstMatch(id, { pattern: "needle" })?.line_no, 1);
 });

@@ -4,8 +4,8 @@ SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tool
 
 | Tool | Purpose |
 |---|---|
-| `execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
-| `query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers for codemode scripts |
+| `execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
+| `query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers (and the LLM `answer` text) for codemode scripts |
 | `list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory |
 | `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
 
@@ -18,19 +18,29 @@ context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes f
 `list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
 lines by default, rejecting patterns over 500 chars and marking `[scan capped]` when a budget stops the scan)
 rather than maintaining an FTS5 index: stored output is arbitrary escaped log text searched with the same
-case-insensitive regex/substring matcher as `query`, so `list`, `query`, and around-mode share semantics
+case-insensitive hybrid matcher as `query`, so `list`, `query`, and around-mode share semantics
 without a second index to keep in sync.
 
-Regex matching uses a linear-time Thompson NFA simulation (no backtracking, so nested or overlapping
-quantifiers like `(a+)+b` or `.*.*.*b` evaluate quickly instead of being blacklisted). There is no
-nested-quantifier rejection list: patterns are bounded by a 500-char pattern cap and a 2048-char
-per-line regex input cap, plus a cumulative wall-clock scan budget (300ms for a query/around scan,
-500ms for a `list` output scan). Unsupported syntax (backreferences, lookaround, named groups, or
-compilation limits) falls back to literal substring matching, and `regex: false` forces literal
-substring matching over full lines.
+Regex matching is hybrid: native `RegExp` runs for screened-safe patterns, and risky patterns
+(nested/overlapping quantifiers like `(a+)+b` or `.*.*.*b`) use a linear-time Thompson NFA
+simulation (no backtracking) instead of being blacklisted. Regex modes test **full lines** (no
+per-line input cap) under a shared cumulative wall-clock scan budget (300ms for a query/around scan,
+500ms for a `list` output scan); budget expiry returns partial results with `budgetExceeded: true`
+rather than an error. Invalid or unsupported regex (backreferences, lookaround, named groups, or
+exceeding the 4000-state compilation cap) falls back to literal substring matching and sets
+`regexFallback: true`. `regex: false` forces native literal substring matching over full lines
+without a regex deadline (still bounded by the line-scan caps). Any degradation is disclosed loudly
+in the tool header/text (`; invalid regex treated as literal substring`, `; regex budget exceeded —
+partial results`, `; input truncated`) and in `details` / `structuredContent`.
+
+`script_path` is confined to the effective `cwd` tree: both the script and cwd are resolved with
+`realpathSync`, symlinks escaping cwd are rejected, and scripts larger than 1 MiB are rejected with
+structured errors. The default `purpose` for `script_path` is clipped to 120 chars.
 
 `query` declares `outputSchema` and returns `structuredContent` with `matched_line_nos` / `shown_line_nos`,
-`matched`, `total`, `truncated`, and `ephemeral` so codemode scripts can consume exact line numbers directly.
+`matched`, `total`, `truncated`, `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), and
+optional degradation flags so codemode scripts can consume exact line numbers, answers, and matcher status
+directly.
 
 Install: `pi install ./pi-tool-calls-db` (or load with `pi -e ./pi-tool-calls-db`). Run `/reload`
 in an existing Pi session.

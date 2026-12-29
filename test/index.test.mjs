@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	ftruncateSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -441,8 +452,10 @@ test("tool parameter descriptions document matcher semantics, UTC cutoffs, and p
 	const queryProps = tools.get("query").parameters.properties;
 	assert.match(queryProps.pattern.description, /prefilters lines in both deterministic and llm modes/);
 	assert.match(queryProps.regex.description, /linear-time Thompson NFA/);
-	assert.match(queryProps.regex.description, /falls back to literal substring if invalid/);
+	assert.match(queryProps.regex.description, /full-line testing/);
+	assert.match(queryProps.regex.description, /falls back to literal substring with loud disclosure if invalid/);
 	assert.match(queryProps.regex.description, /false forces literal substring/);
+	assert.equal(queryProps.regex.description.includes("2048"), false);
 
 	const listProps = tools.get("list").parameters.properties;
 	assert.match(listProps.filter.description, /Case-insensitive literal substring over purpose, command, or id/);
@@ -919,16 +932,68 @@ test("execute script_path runs a multi-line script file without shell quoting", 
 	assert.match(tools.get("execute").promptGuidelines.join(" "), /script_path/);
 	assert.match(tools.get("execute").description, /script_path/);
 	assert.match(tools.get("execute").parameters.properties.script_path.description, /relative to cwd or absolute/);
+	assert.match(tools.get("execute").description, /1 MiB/);
+	assert.match(tools.get("execute").promptGuidelines.join(" "), /1 MiB/);
+	assert.match(tools.get("execute").parameters.properties.script_path.description, /<= 1 MiB/);
+});
+
+test("execute script_path confines symlinks to cwd, caps file size at 1 MiB, and truncates default purpose", async () => {
+	const outsideDir = mkdtempSync(join(tempRoot ?? homedir(), "pi-tool-calls-db-outside-"));
+	const scriptsDir = join(dir, "confine-scripts");
+	mkdirSync(scriptsDir, { recursive: true });
+	try {
+		const outsideScript = join(outsideDir, "outside.sh");
+		writeFileSync(outsideScript, "echo escaped\n");
+		const escapeLink = join(scriptsDir, "escape.sh");
+		symlinkSync(outsideScript, escapeLink);
+		const escaped = await callTool("execute", { script_path: escapeLink });
+		assert.equal(escaped.isError, true);
+		assert.equal(escaped.details.reason, "outside_cwd");
+		assert.match(textOf(escaped), /script_path must resolve inside cwd/);
+
+		const bigPath = join(scriptsDir, "huge.sh");
+		const fd = openSync(bigPath, "w");
+		try {
+			ftruncateSync(fd, 1024 * 1024 + 1);
+		} finally {
+			closeSync(fd);
+		}
+		const tooBig = await callTool("execute", { script_path: bigPath });
+		assert.equal(tooBig.isError, true);
+		assert.equal(tooBig.details.reason, "too_large");
+		assert.match(textOf(tooBig), /script_path exceeds 1 MiB/);
+
+		const longScriptPath = join(scriptsDir, `${"p".repeat(180)}.sh`);
+		writeFileSync(longScriptPath, "echo confined-ok\n");
+		const ok = await callTool("execute", { script_path: longScriptPath });
+		assert.equal(ok.isError, undefined);
+		assert.match(textOf(ok), /confined-ok/);
+		await fire("session_shutdown");
+		const check = new DatabaseSync(dbPath);
+		try {
+			const row = check.prepare("SELECT purpose FROM calls WHERE id = ?").get(ok.details.id);
+			assert.ok(row.purpose.length <= 120, `default purpose too long: ${row.purpose.length}`);
+			assert.equal(row.purpose, `script: ${longScriptPath}`.slice(0, 119) + "…");
+		} finally {
+			check.close();
+		}
+	} finally {
+		rmSync(outsideDir, { recursive: true, force: true });
+	}
 });
 
 test("query declares outputSchema and returns structuredContent with accurate line numbers", async () => {
 	const schema = tools.get("query").outputSchema;
 	assert.ok(schema, "query tool should declare outputSchema");
-	for (const key of ["id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated", "ephemeral"]) {
+	for (const key of [
+		"id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated",
+		"ephemeral", "answer", "regexFallback", "budgetExceeded", "inputTruncated",
+	]) {
 		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
 	}
 	assert.ok(schema.required.includes("matched_line_nos"));
 	assert.equal(schema.required.includes("ephemeral"), false);
+	assert.equal(schema.required.includes("answer"), false);
 
 	const run = await callTool("execute", {
 		command: "printf 'alpha\\nERROR one\\nbeta\\nERROR two\\nlast\\n'",
@@ -986,6 +1051,7 @@ test("query declares outputSchema and returns structuredContent with accurate li
 	assert.equal(llm.structuredContent.total, 5);
 	assert.equal(llm.structuredContent.truncated, false);
 	assert.equal(llm.structuredContent.ephemeral, true);
+	assert.equal(llm.structuredContent.answer, "ephemeral answer: ERROR one");
 });
 
 test("list output_pattern stays fast with many lines per call and accurate snippets", async () => {
@@ -1115,7 +1181,39 @@ test("group-prefix and bounded regexes are accepted and match in query and list"
 	}
 });
 
-test("regex wall-clock budget returns structured errors in query and list", async () => {
+test("invalid regex fallback is loudly disclosed in query (deterministic and llm) and list", async () => {
+	const seeded = await callTool("execute", {
+		command: "printf 'plain line\\ncontains foo[ literal\\n'",
+		purpose: "regex-fallback-seed",
+	});
+	const id = seeded.details.id;
+	const queried = await callTool("query", { id, pattern: "foo[" });
+	assert.equal(queried.isError, undefined);
+	assert.equal(queried.details.regexFallback, true);
+	assert.equal(queried.structuredContent.regexFallback, true);
+	assert.match(textOf(queried), /invalid regex treated as literal substring/);
+	assert.match(textOf(queried), /\[stdout:2\] contains foo\[ literal/);
+
+	const around = await callTool("query", { id, mode: "around", pattern: "foo[" });
+	assert.equal(around.isError, undefined);
+	assert.equal(around.details.regexFallback, true);
+	assert.match(textOf(around), /invalid regex treated as literal substring/);
+
+	const llmCtx = makeCtx(env.pi);
+	const answered = await callTool("query", { id, question: "What failed?", pattern: "foo[" }, llmCtx.ctx);
+	assert.equal(answered.isError, undefined);
+	assert.equal(answered.details.regexFallback, true);
+	assert.equal(answered.structuredContent.regexFallback, true);
+	assert.match(textOf(answered), /invalid regex treated as literal substring/);
+
+	const listed = await callTool("list", { output_pattern: "foo[", filter: "regex-fallback-seed" });
+	assert.equal(listed.isError, undefined);
+	assert.equal(listed.details.regexFallback, true);
+	assert.match(textOf(listed).split("\n")[0], /invalid regex treated as literal substring/);
+	assert.match(textOf(listed), /\| match \[stdout:2\] contains foo\[ literal/);
+});
+
+test("regex budget expiry returns loudly disclosed partial results in query and list", async () => {
 	const seeded = await callTool("execute", {
 		command: "printf 'aaa\\n'",
 		purpose: "regex-budget-seed",
@@ -1128,17 +1226,50 @@ test("regex wall-clock budget returns structured errors in query and list", asyn
 	Date.now = () => realNow() + ++ticks * 1000;
 	try {
 		const queried = await callTool("query", { id, pattern: "a+" });
-		assert.equal(queried.isError, true);
-		assert.match(textOf(queried), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+		assert.equal(queried.isError, undefined);
+		assert.equal(queried.details.budgetExceeded, true);
+		assert.equal(queried.structuredContent.budgetExceeded, true);
+		assert.match(textOf(queried), /regex budget exceeded — partial results/);
+
 		const listed = await callTool("list", { output_pattern: "a+", filter: "regex-budget-seed" });
-		assert.equal(listed.isError, true);
-		assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+		assert.equal(listed.isError, undefined);
+		assert.equal(listed.details.budgetExceeded, true);
+		assert.match(textOf(listed).split("\n")[0], /regex budget exceeded — partial results/);
+
+		const around = await callTool("query", { id, mode: "around", pattern: "a+", around: 1 });
+		assert.equal(around.isError, undefined);
+		assert.equal(around.details.budgetExceeded, true);
+		assert.equal(around.structuredContent.budgetExceeded, true);
+		assert.match(textOf(around), /regex budget exceeded — partial results/);
 	} finally {
 		Date.now = realNow;
 	}
 });
 
-test("heavy NFA on a 2048-char line aborts list within 2 seconds", async () => {
+test("regex modes test full 64 KiB lines without a 2048-char input cap", async () => {
+	const seeded = await callTool("execute", {
+		command: 'node -e \'process.stdout.write("a".repeat(65000) + "TAILCANARY\\n")\'',
+		purpose: "full-line-cap-seed",
+	});
+	const id = seeded.details.id;
+	assert.equal(seeded.details.stdoutLines, 1);
+
+	const queried = await callTool("query", { id, pattern: "a+TAILCANARY$" });
+	assert.equal(queried.isError, undefined);
+	assert.equal(queried.details.matched, 1, "regex must find a match beyond 2048 chars");
+	assert.equal(queried.details.regexFallback, undefined);
+	assert.equal(queried.structuredContent.matched_line_nos[0], 1);
+
+	const anchored = await callTool("query", { id, pattern: "TAILCANARY$" });
+	assert.equal(anchored.details.matched, 1);
+
+	const listed = await callTool("list", { output_pattern: "a+TAILCANARY$", filter: "full-line-cap-seed" });
+	assert.equal(listed.isError, undefined);
+	assert.equal(listed.details.count, 1);
+	assert.equal(listed.details.regexFallback, undefined);
+});
+
+test("heavy NFA on long lines aborts list within 2 seconds with partial results", async () => {
 	const seeded = await callTool("execute", {
 		command: "node -e 'for (let i=0;i<10;i++) process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
 		purpose: "heavy-nfa-seed",
@@ -1150,9 +1281,11 @@ test("heavy NFA on a 2048-char line aborts list within 2 seconds", async () => {
 		filter: "heavy-nfa-seed",
 	});
 	const elapsed = Date.now() - started;
-	assert.equal(listed.isError, true);
-	assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+	assert.equal(listed.isError, undefined);
 	assert.ok(elapsed < 2000, `list with heavy NFA took ${elapsed}ms`);
+	if (listed.details.budgetExceeded) {
+		assert.match(textOf(listed), /regex budget exceeded — partial results/);
+	}
 });
 
 test("list ignores empty or whitespace output_pattern without fake snippets", async () => {

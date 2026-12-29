@@ -1,6 +1,6 @@
 /** Pi extension entry: compact SQLite-backed shell tools and ephemeral querying. */
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
@@ -34,7 +34,67 @@ const ERROR_MODE_HEAD = 10;
 const ERROR_MODE_TAIL = 10;
 const MAX_STRUCTURED_LINE_NOS = 200;
 const MAX_LIST_MATCH_SNIPPET_CHARS = 120;
+const MAX_SCRIPT_FILE_BYTES = 1024 * 1024;
+const MAX_SCRIPT_PURPOSE_CHARS = 120;
 const NO_MATCH_STAGES = new Set(["grep", "egrep", "fgrep", "rg", "test", "["]);
+
+/** Loud degradation flags propagated from the shared matcher/db layer. */
+interface DegradationFlags {
+	regexFallback?: boolean;
+	budgetExceeded?: boolean;
+	inputTruncated?: boolean;
+}
+
+/** Keep only explicitly true degradation flags for details/structuredContent. */
+function degradationFlags(flags: DegradationFlags): DegradationFlags {
+	return {
+		...(flags.regexFallback ? { regexFallback: true } : {}),
+		...(flags.budgetExceeded ? { budgetExceeded: true } : {}),
+		...(flags.inputTruncated ? { inputTruncated: true } : {}),
+	};
+}
+
+function degradationNote(flags: DegradationFlags): string {
+	const notes: string[] = [];
+	if (flags.regexFallback) notes.push("invalid regex treated as literal substring");
+	if (flags.budgetExceeded) notes.push("regex budget exceeded — partial results");
+	if (flags.inputTruncated) notes.push("input truncated");
+	return notes.length ? `; ${notes.join("; ")}` : "";
+}
+
+/** Last-resort check when a caller (e.g. queryLlm) does not report matcher flags itself. */
+function detectedRegexFallback(pattern?: string, regex?: boolean): boolean {
+	if (!pattern || regex === false) return false;
+	try {
+		return asMatcher(makePatternMatcher({ pattern, regex }))?.regexFallback === true;
+	} catch {
+		return false;
+	}
+}
+
+/** Tolerate both function matchers and object matchers with a test/matches method. */
+function asMatcher(value: unknown): ((text: string) => boolean) & DegradationFlags | undefined {
+	if (!value) return undefined;
+	if (typeof value === "function") {
+		return value as (text: string) => boolean & DegradationFlags;
+	}
+	if (typeof value === "object") {
+		const obj = value as DegradationFlags & {
+			test?: (text: string) => boolean;
+			matches?: (text: string) => boolean;
+		};
+		const fn = obj.test ?? obj.matches;
+		if (typeof fn === "function") {
+			const bound = (text: string) => fn.call(obj, text);
+			return Object.assign(bound, degradationFlags(obj));
+		}
+	}
+	return undefined;
+}
+
+function isLineRecord(value: unknown): value is LineRecord {
+	return Boolean(value && typeof value === "object" && "text" in value && "line_no" in value);
+}
 
 /** Conservatively detect a final pipeline stage whose nonzero EC often means "no match". */
 function noMatchPipelineStage(command: string): string | undefined {
@@ -384,19 +444,20 @@ function displaySelectionLine(opts: {
 }): string {
 	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta, summaryMeta } = opts;
 	const shown = rendered.shown;
+	const suffix = degradationNote(result);
 	const clipChars = mode === "summary" && summaryMeta ? summaryMeta.charBudget : MAX_CONTEXT_LINE_CHARS;
 	const lineClipNote = rendered.lineClipped && !basePolicy.includes("line text clipped")
 		? `; line text clipped to ${clipChars} chars`
 		: "";
 	if (!(mode === "around" && aroundMeta) && !(mode === "summary" && summaryMeta) && rendered.omitted === 0 && shown.length === result.lines.length) {
-		return `${basePolicy}${lineClipNote}`;
+		return `${basePolicy}${lineClipNote}${suffix}`;
 	}
 	if (mode === "summary" && summaryMeta) {
 		const omitNote = rendered.omitted > 0
 			? `; display clipped: showing first ${shown.length} of ${result.lines.length} selected lines; ` +
 				`tail omitted (${rendered.omitted} lines)${basePolicy.includes("; truncated") ? "" : "; truncated"}`
 			: "";
-		return `${basePolicy}${omitNote}${lineClipNote}`;
+		return `${basePolicy}${omitNote}${lineClipNote}${suffix}`;
 	}
 	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
 	const shownStdout = shown.length - shownStderr;
@@ -411,7 +472,7 @@ function displaySelectionLine(opts: {
 		return (
 			`showing ${shown.length} lines (${matchedShown} of ${aroundMeta.matchedTotal} matched + ${contextShown} context lines; ` +
 			`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}`
+			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}${suffix}`
 		);
 	}
 	if (mode === "errors" && errorMeta) {
@@ -444,14 +505,14 @@ function displaySelectionLine(opts: {
 			`showing ${shown.length} lines (${policyParts.join("; ")}) of ${result.matched_count} matched (${result.total_lines} total); ` +
 			`display clipped: showing ${shown.length} of ${result.lines.length} selected lines ` +
 			`(head stderr ${headErr.shown}/${headErr.total}, tail stderr ${tailErr.shown}/${tailErr.total}); ` +
-			`${caveats.join("; ")}${truncated ? "; truncated" : ""}`
+			`${caveats.join("; ")}${truncated ? "; truncated" : ""}${suffix}`
 		);
 	}
 	const keepTail = mode === "tail";
 	return (
 		`showing ${shown.length} lines (${shown.length} displayed of ${result.matched_count} matched; ` +
 		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-		`${omittedNote(keepTail)}${lineClipNote}`
+		`${omittedNote(keepTail)}${lineClipNote}${suffix}`
 	);
 }
 
@@ -470,7 +531,7 @@ const executeParameters = Type.Object({
 	),
 	script_path: Type.Optional(
 		Type.String({
-			description: "Path to a shell script file to run with sh (relative to cwd or absolute); use instead of command to avoid shell quoting",
+			description: "Path to a shell script file to run with sh (relative to cwd or absolute; must resolve inside cwd after symlinks and be <= 1 MiB); use instead of command to avoid shell quoting",
 		}),
 	),
 	expected_ec: Type.Optional(
@@ -510,7 +571,7 @@ const queryParameters = Type.Object({
 	regex: Type.Optional(
 		Type.Boolean({
 			description:
-				"Regex match (linear-time Thompson NFA with no backtracking, a 2048-char per-line input cap, and a wall-clock scan budget; falls back to literal substring if invalid or unsupported); false forces literal substring",
+				"Regex match (hybrid: native RegExp for screened-safe patterns, linear-time Thompson NFA fallback for risky patterns, full-line testing with a shared wall-clock scan budget; falls back to literal substring with loud disclosure if invalid or unsupported, and returns partial results on budget expiry); false forces literal substring without a regex deadline",
 		}),
 	),
 	stream: Type.Optional(
@@ -542,6 +603,10 @@ const queryOutputSchema = Type.Object({
 	total: Type.Integer({ description: "Total stored lines" }),
 	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
+	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
+	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
+	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
+	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
 });
 
 const listParameters = Type.Object({
@@ -555,7 +620,7 @@ const listParameters = Type.Object({
 	output_regex: Type.Optional(
 		Type.Boolean({
 			description:
-				"Regex match for output_pattern (default true; linear-time Thompson NFA with no backtracking, a 2048-char per-line input cap, and a wall-clock scan budget; invalid or unsupported regex falls back to literal substring); false forces literal substring",
+				"Regex match for output_pattern (default true; hybrid native RegExp / linear-time Thompson NFA over full lines with a shared wall-clock scan budget; invalid or unsupported regex falls back to literal substring with loud disclosure, and budget expiry returns partial results); false forces literal substring without a regex deadline",
 		}),
 	),
 	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id (ignored when current_session_only is true)" })),
@@ -731,6 +796,7 @@ function deterministicQuery(
 			matched_count: all.matched_count,
 			total_lines: all.total_lines,
 			truncated: lines.length < all.matched_count,
+			...degradationFlags(all),
 		};
 	} else if (mode === "summary") {
 		const all = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex });
@@ -753,12 +819,28 @@ function deterministicQuery(
 		const context = Math.max(0, Math.min(params.around ?? 2, Math.floor(maxLines / 2)));
 		// Fetch all lines of the call ONCE instead of one query per match.
 		const all = db.getLines(call.id);
-		const matcher = makePatternMatcher({ pattern: params.pattern, regex: params.regex });
-		const matches = all.lines.filter(
-			(line) =>
-				(stream === undefined || stream === "both" || line.stream === stream) &&
-				(!matcher || matcher(line.text)),
-		);
+		const matcher = asMatcher(makePatternMatcher({ pattern: params.pattern, regex: params.regex }));
+		const aroundFlags: DegradationFlags = degradationFlags({
+			regexFallback: matcher?.regexFallback ?? detectedRegexFallback(params.pattern, params.regex),
+			budgetExceeded: matcher?.budgetExceeded,
+			inputTruncated: matcher?.inputTruncated,
+		});
+		const matches: LineRecord[] = [];
+		for (const line of all.lines) {
+			if (stream !== undefined && stream !== "both" && line.stream !== stream) continue;
+			if (matcher) {
+				try {
+					if (!matcher(line.text)) continue;
+				} catch (err) {
+					if (/budget/i.test(String(err))) {
+						aroundFlags.budgetExceeded = true;
+						break;
+					}
+					throw err;
+				}
+			}
+			matches.push(line);
+		}
 		const matchSlice = matches.slice(0, maxLines);
 		const byStreamLine = new Map<string, LineRecord>();
 		for (const line of all.lines) byStreamLine.set(`${line.stream}:${line.line_no}`, line);
@@ -777,6 +859,7 @@ function deterministicQuery(
 			matched_count: matches.length,
 			total_lines: all.total_lines,
 			truncated: collected.size >= maxLines || matchSlice.length < matches.length,
+			...aroundFlags,
 		};
 		aroundMeta = {
 			matchedIds: new Set(matchSlice.map((match) => match.id)),
@@ -812,12 +895,12 @@ export default function (pi: ExtensionAPI) {
 		name: "execute",
 		label: "execute (stored output)",
 		description:
-			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
+			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
 		promptSnippet:
 			"Run command (or script_path via write for multi-line scripts) with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
-			"For multi-line scripts, use write to create a script file and pass script_path to execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; provide exactly one of command or script_path.",
+			"For multi-line scripts, use write to create a script file and pass script_path to execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
 			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
 			"Include a short purpose with execute so the call is easy to find later with list.",
 			"Use query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
@@ -842,15 +925,48 @@ export default function (pi: ExtensionAPI) {
 				let resolvedScript: string | undefined;
 				if (hasScript) {
 					resolvedScript = resolve(runCwd, params.script_path!);
+					let scriptStat;
 					try {
-						const stat = statSync(resolvedScript);
-						if (!stat.isFile()) throw new Error("not a regular file");
+						scriptStat = statSync(resolvedScript);
+						if (!scriptStat.isFile()) throw new Error("not a regular file");
+						if (scriptStat.size > MAX_SCRIPT_FILE_BYTES) {
+							return errorResult(
+								bounder.boundContext(
+									`script_path exceeds 1 MiB (${MAX_SCRIPT_FILE_BYTES} bytes): ${resolvedScript} (${scriptStat.size} bytes)`,
+								),
+								{ scriptPath: params.script_path, reason: "too_large", sizeBytes: scriptStat.size, maxBytes: MAX_SCRIPT_FILE_BYTES },
+							);
+						}
 						accessSync(resolvedScript, fsConstants.R_OK);
 					} catch (err) {
 						return errorResult(
 							bounder.boundContext(
 								`script_path not found or not readable: ${resolvedScript} (${err instanceof Error ? err.message : String(err)})`,
 							),
+							{ scriptPath: params.script_path, reason: "unreadable" },
+						);
+					}
+					// Resolve symlinks on both sides and require the script to be strictly inside cwd.
+					let realCwd: string;
+					let realScript: string;
+					try {
+						realCwd = realpathSync(runCwd);
+						realScript = realpathSync(resolvedScript);
+					} catch (err) {
+						return errorResult(
+							bounder.boundContext(
+								`script_path realpath failed: ${resolvedScript} (${err instanceof Error ? err.message : String(err)})`,
+							),
+							{ scriptPath: params.script_path, reason: "realpath_failed" },
+						);
+					}
+					const cwdPrefix = realCwd.endsWith(sep) ? realCwd : `${realCwd}${sep}`;
+					if (!realScript.startsWith(cwdPrefix)) {
+						return errorResult(
+							bounder.boundContext(
+								`script_path must resolve inside cwd (symlinks escaping cwd are rejected): ${resolvedScript} -> ${realScript} outside ${realCwd}`,
+							),
+							{ scriptPath: params.script_path, reason: "outside_cwd", realScript, realCwd },
 						);
 					}
 				}
@@ -863,7 +979,10 @@ export default function (pi: ExtensionAPI) {
 					cwd: runCwd,
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
-					purpose: params.purpose ?? (hasScript ? `script: ${params.script_path}` : truncate(commandText, 120)),
+					purpose: params.purpose ??
+						(hasScript
+							? truncate(`script: ${params.script_path}`, MAX_SCRIPT_PURPOSE_CHARS)
+							: truncate(commandText, 120)),
 					timeoutMs: Math.min(params.timeout_ms ?? config.timeoutMs, MAX_TIMEOUT_MS),
 					maxBytesPerStream: config.maxBytesPerStream,
 					maxLinesPerStream: config.maxLinesPerStream,
@@ -1040,10 +1159,17 @@ export default function (pi: ExtensionAPI) {
 						config,
 						signal: signal ?? ctx.signal,
 					});
+					const answerFlags = answer as typeof answer & DegradationFlags;
+					const llmFlags = degradationFlags({
+						regexFallback: answerFlags.regexFallback ?? detectedRegexFallback(params.pattern, params.regex),
+						budgetExceeded: answerFlags.budgetExceeded,
+						inputTruncated: answerFlags.inputTruncated,
+					});
+					const llmDegradation = degradationNote(llmFlags);
 					return textResult(
 						bounder.boundContext(
 							[
-								`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)`,
+								`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)${llmDegradation}`,
 								answer.selectionNote,
 								answer.text || "(empty answer)",
 							].join("\n"),
@@ -1054,6 +1180,7 @@ export default function (pi: ExtensionAPI) {
 							linesProvided: answer.linesProvided,
 							selectionNote: answer.selectionNote,
 							ephemeral: true,
+							...llmFlags,
 						},
 						{
 							id: resolved.id,
@@ -1064,6 +1191,8 @@ export default function (pi: ExtensionAPI) {
 							total: resolved.stdout_lines + resolved.stderr_lines,
 							truncated: answer.linesProvided < resolved.stdout_lines + resolved.stderr_lines,
 							ephemeral: true,
+							answer: answer.text,
+							...llmFlags,
 						},
 					);
 				}
@@ -1114,6 +1243,7 @@ export default function (pi: ExtensionAPI) {
 						? out.aroundMeta.matchedLineNos
 						: result.lines.map((line) => line.line_no),
 				);
+				const resultFlags = degradationFlags(result);
 				return textResult(
 					bounder.boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")),
 					{
@@ -1124,6 +1254,7 @@ export default function (pi: ExtensionAPI) {
 						total: result.total_lines,
 						truncated,
 						displayClipped,
+						...resultFlags,
 					},
 					{
 						id: call.id,
@@ -1133,6 +1264,7 @@ export default function (pi: ExtensionAPI) {
 						matched: result.matched_count,
 						total: result.total_lines,
 						truncated,
+						...resultFlags,
 					},
 				);
 			} catch (err) {
@@ -1183,6 +1315,11 @@ export default function (pi: ExtensionAPI) {
 					: undefined;
 				const calls = matchResult ? matchResult.calls : db.listCalls(opts);
 				const withOutput = matchResult !== undefined;
+				const listFlags: DegradationFlags = degradationFlags({
+					regexFallback: matchResult?.regexFallback ?? detectedRegexFallback(params.output_pattern, params.output_regex),
+					budgetExceeded: matchResult?.budgetExceeded,
+					inputTruncated: matchResult?.inputTruncated,
+				});
 				const rows = calls.map((call) => {
 					const row = [
 						call.id,
@@ -1192,19 +1329,30 @@ export default function (pi: ExtensionAPI) {
 					].join(" | ");
 					if (!withOutput) return row;
 					// Bounded per-call stream: stop at the first match instead of scanning all lines.
-					const first = db.findFirstMatch(
+					const rawFirst = db.findFirstMatch(
 						call.id,
 						{
 							pattern: params.output_pattern,
 							regex: params.output_regex,
 						},
 						regexBudget,
-					);
+					) as unknown;
+					const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
+					const snippetFlags = !isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object"
+						? (rawFirst as DegradationFlags)
+						: undefined;
+					if (snippetFlags) {
+						if (snippetFlags.regexFallback) listFlags.regexFallback = true;
+						if (snippetFlags.budgetExceeded) listFlags.budgetExceeded = true;
+						if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
+					}
 					if (!first) return row;
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
 				});
-				const header = `id | ec | lines (out/err) | purpose${matchResult?.scanCapped ? " [scan capped]" : ""}`;
+				const header =
+					`id | ec | lines (out/err) | purpose` +
+					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}`;
 				return textResult(bounder.boundContext([header, ...rows].join("\n")), {
 					count: calls.length,
 					...(matchResult
@@ -1214,6 +1362,7 @@ export default function (pi: ExtensionAPI) {
 								scannedLines: matchResult.scannedLines,
 							}
 						: {}),
+					...listFlags,
 				});
 			} catch (err) {
 				return errorResult(bounder.boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));

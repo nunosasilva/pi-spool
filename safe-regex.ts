@@ -59,7 +59,7 @@ const CONTROL_ESCAPES: Record<string, string> = {
 const anyChar: CharPred = (ch) => !LINE_TERMINATORS.has(ch);
 const isDigit: CharPred = (ch) => ch >= "0" && ch <= "9";
 const isWordChar: CharPred = (ch) =>
-	(ch >= "a" && ch <= "z") || isDigit(ch) || ch === "_";
+	(ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || isDigit(ch) || ch === "_";
 
 const SHORTHAND: Record<string, CharPred> = {
 	d: isDigit,
@@ -70,22 +70,36 @@ const SHORTHAND: Record<string, CharPred> = {
 	S: (ch) => !WHITESPACE.has(ch),
 };
 
+/** ECMA-262 non-unicode Canonicalize used by RegExp's /i flag. */
+function canonicalize(ch: string): string {
+	const upper = ch.toUpperCase();
+	if (upper.length !== 1) return ch;
+	// Non-ASCII chars whose uppercase is ASCII (e.g. ſ) are not folded in /i.
+	if (ch.charCodeAt(0) >= 128 && upper.charCodeAt(0) < 128) return ch;
+	return upper;
+}
+
 function literalPred(ch: string): CharPred {
-	const folded = ch.toLowerCase();
+	const folded = canonicalize(ch);
 	return (c) => c === folded;
 }
 
 function rangePred(lo: string, hi: string): CharPred {
-	const loFold = lo.toLowerCase();
-	const hiFold = hi.toLowerCase();
-	const loUpper = lo.toUpperCase();
-	const hiUpper = hi.toUpperCase();
-	// Input is lowercased; checking folded, original, and upper bounds reproduces
-	// JS /i case-insensitivity (including odd ranges like [A-z]) without expansions.
-	return (ch) =>
-		(loFold <= ch && ch <= hiFold) ||
-		(lo <= ch && ch <= hi) ||
-		(loUpper <= ch && ch <= hiUpper);
+	// Class ranges keep raw code-unit endpoints; /i tests the canonicalized input
+	// and its lowercase variant (excluding non-ASCII -> ASCII folds like K).
+	return (ch) => {
+		if (lo <= ch && ch <= hi) return true;
+		const lower = ch.toLowerCase();
+		if (
+			lower.length === 1 &&
+			(ch.charCodeAt(0) < 128 || lower.charCodeAt(0) >= 128) &&
+			lo <= lower &&
+			lower <= hi
+		) {
+			return true;
+		}
+		return false;
+	};
 }
 
 function isWordAt(text: string, pos: number): boolean {
@@ -198,7 +212,7 @@ class Parser {
 			throw new SyntaxError("nothing to repeat");
 		}
 		this.pos++;
-		return { kind: "char", pred: literalPred(ch.toLowerCase()) };
+		return { kind: "char", pred: literalPred(ch) };
 	}
 
 	private parseGroup(): Node {
@@ -259,7 +273,7 @@ class Parser {
 			throw new SyntaxError(`unsupported escape \\${ch}`);
 		}
 		this.pos += 2;
-		return { kind: "char", pred: literalPred(ch.toLowerCase()) };
+		return { kind: "char", pred: literalPred(ch) };
 	}
 
 	private readHexEscape(): { value: string; length: number } {
@@ -280,19 +294,14 @@ class Parser {
 			this.pos++;
 		}
 		const preds: CharPred[] = [];
-		let first = true;
 		let closed = false;
 		while (this.pos < this.src.length) {
 			if (this.src[this.pos] === "]") {
-				// A leading `]` is literal only when a later `]` closes the class (JS Annex B).
-				// `[]` and `[^]` are empty classes.
-				if (!first || this.src.indexOf("]", this.pos + 1) === -1) {
-					this.pos++;
-					closed = true;
-					break;
-				}
+				// `]` immediately after `[` or `[^` closes an empty class in JS (non-unicode).
+				this.pos++;
+				closed = true;
+				break;
 			}
-			first = false;
 			const left = this.parseClassAtom();
 			if (
 				this.src[this.pos] === "-" &&
@@ -309,8 +318,10 @@ class Parser {
 				} else {
 					// A shorthand escape next to '-' makes '-' a literal in non-unicode JS.
 					if (left.pred) preds.push(left.pred);
+					else if (left.char !== undefined) preds.push(literalPred(left.char));
 					preds.push(literalPred("-"));
 					if (right.pred) preds.push(right.pred);
+					else if (right.char !== undefined) preds.push(literalPred(right.char));
 				}
 			} else if (left.pred) {
 				preds.push(left.pred);
@@ -368,7 +379,8 @@ class Nfa implements SafeRegex {
 		if (deadlineMs !== undefined && Date.now() > deadlineMs) {
 			throw new Error(REGEX_BUDGET_ERROR);
 		}
-		const input = text.toLowerCase();
+		const folded = new Array<string>(text.length);
+		for (let i = 0; i < text.length; i++) folded[i] = canonicalize(text[i]);
 		const visited = new Uint32Array(this.states.length);
 		const stack: number[] = [];
 		let stamp = 0;
@@ -395,7 +407,7 @@ class Nfa implements SafeRegex {
 					}
 				}
 				for (const edge of state.asserts) {
-					if (edge.check(input, pos) && visited[edge.to] !== stamp) {
+					if (edge.check(text, pos) && visited[edge.to] !== stamp) {
 						visited[edge.to] = stamp;
 						stack.push(edge.to);
 					}
@@ -406,11 +418,11 @@ class Nfa implements SafeRegex {
 
 		let active = closure([this.start], 0);
 		if (visited[this.accept] === stamp) return true;
-		for (let pos = 0; pos < input.length; pos++) {
+		for (let pos = 0; pos < folded.length; pos++) {
 			if ((pos & 255) === 0 && deadlineMs !== undefined && Date.now() > deadlineMs) {
 				throw new Error(REGEX_BUDGET_ERROR);
 			}
-			const ch = input[pos];
+			const ch = folded[pos];
 			// Re-seed start at every position so patterns match anywhere unless anchored by ^.
 			const nextSeeds: number[] = [this.start];
 			for (const id of active) {
@@ -539,4 +551,569 @@ export function compileSafeRegex(pattern: string): SafeRegex {
 		compiledCache.set(pattern, nfa);
 	}
 	return nfa;
+}
+
+// ---------------------------------------------------------------------------
+// Conservative static screen for native RegExp fast path
+// ---------------------------------------------------------------------------
+
+const NATIVE_MAX_HEAVY = 1;
+const NATIVE_MAX_LIGHT_VAR = 6;
+const NATIVE_MAX_LIGHT_SPAN = 32;
+const NATIVE_MAX_LIGHT_MAX = 16;
+const NATIVE_MAX_FIXED_GROUP_REPS = 20;
+const NATIVE_MAX_GROUP_DEPTH = 32;
+
+interface FirstSet {
+	any: boolean;
+	chars: Set<string>;
+}
+
+interface NativeInfo {
+	first: FirstSet;
+	nullable: boolean;
+	fixedLength: number | undefined;
+	isAssert: boolean;
+	isGroup: boolean;
+	hasQuant: boolean;
+	hasHeavy: boolean;
+	lightVar: number;
+	lightSpan: number;
+	heavyHere: boolean;
+	heavyAtomFixed: boolean;
+	variableQuant: boolean;
+}
+
+function emptyFirst(): FirstSet {
+	return { any: false, chars: new Set() };
+}
+
+function anyFirst(): FirstSet {
+	return { any: true, chars: new Set() };
+}
+
+function firstChar(ch: string): FirstSet {
+	return { any: false, chars: new Set([ch.toLowerCase()]) };
+}
+
+function unionFirst(sets: FirstSet[]): FirstSet {
+	const chars = new Set<string>();
+	let any = false;
+	for (const set of sets) {
+		if (set.any) any = true;
+		for (const ch of set.chars) chars.add(ch);
+	}
+	return { any, chars };
+}
+
+function firstOverlap(a: FirstSet, b: FirstSet): boolean {
+	if (a.any || b.any) return true;
+	for (const ch of a.chars) if (b.chars.has(ch)) return true;
+	return false;
+}
+
+function baseInfo(): NativeInfo {
+	return {
+		first: emptyFirst(),
+		nullable: false,
+		fixedLength: 0,
+		isAssert: false,
+		isGroup: false,
+		hasQuant: false,
+		hasHeavy: false,
+		lightVar: 0,
+		lightSpan: 0,
+		heavyHere: false,
+		heavyAtomFixed: false,
+		variableQuant: false,
+	};
+}
+
+function assertInfo(): NativeInfo {
+	return { ...baseInfo(), nullable: true, fixedLength: 0, isAssert: true };
+}
+
+function charInfo(first: FirstSet): NativeInfo {
+	return { ...baseInfo(), first, fixedLength: 1 };
+}
+
+function mergeInfos(infos: NativeInfo[], overrides: Partial<NativeInfo>): NativeInfo {
+	const merged = baseInfo();
+	for (const info of infos) {
+		merged.hasQuant ||= info.hasQuant;
+		merged.hasHeavy ||= info.hasHeavy;
+		merged.lightVar += info.lightVar;
+		merged.lightSpan += info.lightSpan;
+	}
+	return { ...merged, ...overrides };
+}
+
+/**
+ * Walk a pattern well enough to prove a native `RegExp(pattern, "i")` cannot
+ * backtrack catastrophically. Anything unfamiliar returns false so the linear
+ * Thompson NFA (or literal fallback) handles it instead.
+ */
+class NativeScreen {
+	private pos = 0;
+	private depth = 0;
+	private unsafe = false;
+	private heavyCount = 0;
+	private lightVarCount = 0;
+	private topLevelAlt = false;
+	private terminalHeavy = false;
+
+	constructor(private readonly src: string) {}
+
+	parse(): NativeInfo {
+		const info = this.parseAlternation();
+		if (this.pos !== this.src.length) this.unsafe = true;
+		return info;
+	}
+
+	get isUnsafe(): boolean {
+		return this.unsafe;
+	}
+	get heavy(): number {
+		return this.heavyCount;
+	}
+	get lightVar(): number {
+		return this.lightVarCount;
+	}
+	get hasTopLevelAlt(): boolean {
+		return this.topLevelAlt;
+	}
+	get hasTerminalHeavy(): boolean {
+		return this.terminalHeavy;
+	}
+
+	private parseAlternation(): NativeInfo {
+		const branches = [this.parseConcat()];
+		while (this.src[this.pos] === "|") {
+			this.pos++;
+			branches.push(this.parseConcat());
+		}
+		if (this.depth === 0 && branches.length > 1) this.topLevelAlt = true;
+		if (branches.length > 1) {
+			for (let i = 0; i < branches.length; i++) {
+				for (let j = i + 1; j < branches.length; j++) {
+					// Ambiguous alternation (shared possible first char) multiplies paths under repetition.
+					if (firstOverlap(branches[i].first, branches[j].first)) this.unsafe = true;
+				}
+			}
+		}
+		const length = branches[0].fixedLength;
+		const fixedLength =
+			length !== undefined && branches.every((b) => b.fixedLength === length) ? length : undefined;
+		return mergeInfos(branches, {
+			first: unionFirst(branches.map((b) => b.first)),
+			nullable: branches.some((b) => b.nullable),
+			fixedLength,
+		});
+	}
+
+	private parseConcat(): NativeInfo {
+		const items: NativeInfo[] = [];
+		while (this.pos < this.src.length && this.src[this.pos] !== "|" && this.src[this.pos] !== ")") {
+			items.push(this.parseQuantified());
+		}
+		let first = emptyFirst();
+		for (const item of items) {
+			first = unionFirst([first, item.first]);
+			if (!item.nullable) break;
+		}
+		let nullable = true;
+		let fixedLength: number | undefined = 0;
+		for (const item of items) {
+			if (!item.nullable) nullable = false;
+			if (item.fixedLength === undefined) fixedLength = undefined;
+			else if (fixedLength !== undefined) fixedLength += item.fixedLength;
+		}
+		// Adjacent variable quantifiers over overlapping characters allow polynomial backtracking.
+		for (let i = 0; i + 1 < items.length; i++) {
+			if (
+				items[i].variableQuant &&
+				items[i + 1].variableQuant &&
+				firstOverlap(items[i].first, items[i + 1].first)
+			) {
+				this.unsafe = true;
+			}
+		}
+		const last = items[items.length - 1];
+		if (this.depth === 0 && last?.heavyHere && last.heavyAtomFixed) {
+			this.terminalHeavy = true;
+		}
+		return mergeInfos(items, { first, nullable, fixedLength });
+	}
+
+	private parseQuantified(): NativeInfo {
+		const atom = this.parseAtom();
+		const quant = this.readQuantifier();
+		if (!quant) return atom;
+		const { min, max } = quant;
+		if (this.src[this.pos] === "?") this.pos++; // Lazy modifier does not change boolean results.
+		if (this.src[this.pos] === "+") {
+			this.unsafe = true; // Possessive quantifiers are not supported in JS.
+		}
+		const heavy = max === Infinity || max > 100;
+		const lightVar = !heavy && max > min;
+		if (heavy) this.heavyCount++;
+		if (lightVar) this.lightVarCount++;
+		if (atom.isAssert) this.unsafe = true;
+		if (lightVar && max > NATIVE_MAX_LIGHT_MAX) this.unsafe = true;
+		if (atom.hasQuant) {
+			// A quantified group containing quantifiers is unsafe unless the outer count is a
+			// small fixed number and the inner quantifiers are bounded (e.g. (\d{1,3}\.){3}).
+			const fixedOuter = min === max && min <= NATIVE_MAX_FIXED_GROUP_REPS;
+			if (heavy || lightVar || !fixedOuter || atom.hasHeavy) this.unsafe = true;
+		}
+		const fixedOuter = min === max;
+		const childSpan = atom.lightSpan * (fixedOuter ? min : 1);
+		return {
+			first: atom.first,
+			nullable: atom.nullable || min === 0,
+			fixedLength: atom.fixedLength !== undefined && fixedOuter ? atom.fixedLength * min : undefined,
+			isAssert: false,
+			isGroup: false,
+			hasQuant: true,
+			hasHeavy: atom.hasHeavy || heavy,
+			lightVar: atom.lightVar + (lightVar ? 1 : 0),
+			lightSpan: childSpan + (lightVar ? max - min : 0),
+			heavyHere: heavy,
+			heavyAtomFixed: atom.fixedLength !== undefined && !atom.hasQuant,
+			variableQuant: heavy || lightVar,
+		};
+	}
+
+	private readQuantifier(): { min: number; max: number } | undefined {
+		const ch = this.src[this.pos];
+		if (ch === "*") {
+			this.pos++;
+			return { min: 0, max: Infinity };
+		}
+		if (ch === "+") {
+			this.pos++;
+			return { min: 1, max: Infinity };
+		}
+		if (ch === "?") {
+			this.pos++;
+			return { min: 0, max: 1 };
+		}
+		if (ch === "{") {
+			const m = /^\{(\d+)(?:,(\d*))?\}/.exec(this.src.slice(this.pos));
+			if (!m) return undefined;
+			const min = Number(m[1]);
+			const max = m[2] === undefined ? min : m[2] === "" ? Infinity : Number(m[2]);
+			if (max < min) {
+				this.unsafe = true;
+				return undefined;
+			}
+			this.pos += m[0].length;
+			return { min, max };
+		}
+		return undefined;
+	}
+
+	private parseAtom(): NativeInfo {
+		const ch = this.src[this.pos];
+		if (ch === undefined) {
+			this.unsafe = true;
+			return baseInfo();
+		}
+		if (ch === "^" || ch === "$") {
+			this.pos++;
+			return assertInfo();
+		}
+		if (ch === ".") {
+			this.pos++;
+			return charInfo(anyFirst());
+		}
+		if (ch === "\\") return this.parseEscape();
+		if (ch === "[") return this.parseClass();
+		if (ch === "(") return this.parseGroup();
+		if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+			this.unsafe = true;
+			this.pos++;
+			return baseInfo();
+		}
+		this.pos++;
+		return charInfo(firstChar(ch.toLowerCase()));
+	}
+
+	private parseGroup(): NativeInfo {
+		this.pos++; // '('
+		this.depth++;
+		if (this.depth > NATIVE_MAX_GROUP_DEPTH) this.unsafe = true;
+		if (this.src[this.pos] === "?") {
+			if (this.src[this.pos + 1] !== ":") {
+				this.unsafe = true; // Lookaround, named group, or inline flags.
+			} else {
+				this.pos += 2;
+			}
+		}
+		const inner = this.parseAlternation();
+		if (this.src[this.pos] !== ")") this.unsafe = true;
+		else this.pos++;
+		this.depth--;
+		return { ...inner, isAssert: false, isGroup: true, heavyHere: false, variableQuant: false };
+	}
+
+	private readHexEscape(): { value: string; length: number } | undefined {
+		const rest = this.src.slice(this.pos + 2);
+		const hex = this.src[this.pos + 1] === "x"
+			? /^([0-9a-fA-F]{2})/.exec(rest)
+			: /^(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/.exec(rest);
+		if (!hex) {
+			this.unsafe = true;
+			return undefined;
+		}
+		return { value: String.fromCharCode(parseInt(hex[1] ?? hex[2], 16)), length: 2 + hex[0].length };
+	}
+
+	private parseEscape(): NativeInfo {
+		this.pos++; // '\'
+		const ch = this.src[this.pos];
+		if (ch === undefined) {
+			this.unsafe = true;
+			return baseInfo();
+		}
+		if (ch >= "1" && ch <= "9") {
+			this.unsafe = true; // Backreference.
+			this.pos++;
+			return baseInfo();
+		}
+		if (ch === "b" || ch === "B") {
+			this.pos++;
+			return assertInfo();
+		}
+		if (ch === "k" || ch === "p" || ch === "P") {
+			this.unsafe = true; // Named backreference or property escape.
+			this.pos++;
+			return baseInfo();
+		}
+		if (SHORTHAND[ch]) {
+			this.pos++;
+			return charInfo(anyFirst());
+		}
+		if (CONTROL_ESCAPES[ch] !== undefined) {
+			this.pos++;
+			return charInfo(firstChar(CONTROL_ESCAPES[ch].toLowerCase()));
+		}
+		if (ch === "0") {
+			const next = this.src[this.pos + 1];
+			if (next >= "0" && next <= "9") {
+				this.unsafe = true;
+				return baseInfo();
+			}
+			this.pos++;
+			return charInfo(firstChar("\0"));
+		}
+		if (ch === "x" || ch === "u") {
+			const escaped = this.readHexEscape();
+			if (!escaped) return baseInfo();
+			this.pos += escaped.length;
+			return charInfo(firstChar(escaped.value.toLowerCase()));
+		}
+		if (/[A-Za-z0-9]/.test(ch)) {
+			this.unsafe = true;
+			this.pos++;
+			return baseInfo();
+		}
+		this.pos++;
+		return charInfo(firstChar(ch.toLowerCase()));
+	}
+
+	private parseClass(): NativeInfo {
+		this.pos++; // '['
+		let negated = false;
+		if (this.src[this.pos] === "^") {
+			negated = true;
+			this.pos++;
+		}
+		const chars = new Set<string>();
+		let any = false;
+		let closed = false;
+		while (this.pos < this.src.length) {
+			if (this.src[this.pos] === "]") {
+				// `]` immediately after `[` or `[^` closes an empty class in JS (non-unicode).
+				this.pos++;
+				closed = true;
+				break;
+			}
+			const left = this.parseClassAtom();
+			if (left.any) any = true;
+			if (left.char !== undefined) chars.add(left.char.toLowerCase());
+			if (
+				this.src[this.pos] === "-" &&
+				this.src[this.pos + 1] !== "]" &&
+				this.src[this.pos + 1] !== undefined
+			) {
+				this.pos++; // '-'
+				const right = this.parseClassAtom();
+				if (right.any) any = true;
+				if (left.char !== undefined && right.char !== undefined) {
+					if (left.char > right.char) {
+						this.unsafe = true;
+					} else {
+						const lo = left.char.toLowerCase().charCodeAt(0);
+						const hi = right.char.toLowerCase().charCodeAt(0);
+						if (hi - lo > 64 || hi > 127) any = true;
+						else for (let c = lo; c <= hi; c++) chars.add(String.fromCharCode(c));
+					}
+				} else {
+					chars.add("-");
+					if (right.char !== undefined) chars.add(right.char.toLowerCase());
+				}
+			} else if (left.char !== undefined) {
+				chars.add(left.char.toLowerCase());
+			}
+		}
+		if (!closed) this.unsafe = true;
+		return charInfo(negated || any ? anyFirst() : { any: false, chars });
+	}
+
+	private parseClassAtom(): { char?: string; any: boolean } {
+		const ch = this.src[this.pos];
+		if (ch === "\\") {
+			const next = this.src[this.pos + 1];
+			if (next === undefined) {
+				this.unsafe = true;
+				return { any: false };
+			}
+			if (SHORTHAND[next]) {
+				this.pos += 2;
+				return { any: true };
+			}
+			if (CONTROL_ESCAPES[next] !== undefined) {
+				this.pos += 2;
+				return { char: CONTROL_ESCAPES[next], any: false };
+			}
+			if (next === "x" || next === "u") {
+				const escaped = this.readHexEscape();
+				if (!escaped) return { any: false };
+				this.pos += escaped.length;
+				return { char: escaped.value, any: false };
+			}
+			if (/[A-Za-z0-9]/.test(next)) {
+				this.unsafe = true;
+				this.pos += 2;
+				return { any: false };
+			}
+			this.pos += 2;
+			return { char: next, any: false };
+		}
+		this.pos++;
+		return { char: ch, any: false };
+	}
+}
+
+/**
+ * Conservative static screen approving native `RegExp(pattern, "i")` only when
+ * catastrophic backtracking is impossible. Patterns that do not pass go to the
+ * linear-time Thompson NFA in `compileSafeRegex` (or literal fallback).
+ */
+export function isNativeSafeRegex(pattern: string): boolean {
+	if (pattern.length === 0) return true;
+	try {
+		new RegExp(pattern, "i");
+	} catch {
+		return false;
+	}
+	const screen = new NativeScreen(pattern);
+	const info = screen.parse();
+	if (
+		screen.isUnsafe ||
+		screen.heavy > NATIVE_MAX_HEAVY ||
+		screen.lightVar > NATIVE_MAX_LIGHT_VAR ||
+		info.lightSpan > NATIVE_MAX_LIGHT_SPAN
+	) {
+		return false;
+	}
+	if (screen.heavy > 0 && !screen.hasTopLevelAlt) {
+		const anchored = pattern.startsWith("^");
+		if (!anchored && !screen.hasTerminalHeavy) return false;
+	}
+	return true;
+}
+
+function isPrintableAscii(ch: string): boolean {
+	const cp = ch.charCodeAt(0);
+	return cp >= 0x20 && cp <= 0x7e;
+}
+
+/**
+ * Extract a mandatory ASCII literal substring for SQL prefiltering. Only the
+ * top-level literal runs outside groups/classes and before any quantifier are
+ * considered, so a match of `pattern` always contains this substring (ignoring
+ * ASCII case) — never a false negative.
+ */
+export function requiredLiteral(pattern: string): string | undefined {
+	if (!isNativeSafeRegex(pattern)) return undefined;
+	let best = "";
+	let run = "";
+	const flush = (): void => {
+		if (run.length > best.length) best = run;
+		run = "";
+	};
+	let depth = 0;
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i];
+		if (ch === ")") {
+			flush();
+			if (depth > 0) depth--;
+			continue;
+		}
+		if (depth > 0) continue;
+		if (ch === "\\") {
+			const next = pattern[i + 1];
+			if (next !== undefined && !/[A-Za-z0-9]/.test(next) && isPrintableAscii(next)) {
+				run += next.toLowerCase();
+			} else {
+				flush();
+			}
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			flush();
+			// Skip the whole character class (including escaped `]`).
+			i++;
+			while (i < pattern.length && pattern[i] !== "]") {
+				if (pattern[i] === "\\") i++;
+				i++;
+			}
+			continue;
+		}
+		if (ch === "|") {
+			// Alternatives may match disjoint literals; no single substring is mandatory.
+			return undefined;
+		}
+		if (ch === "(") {
+			flush();
+			depth++;
+			continue;
+		}
+		if (ch === "{") {
+			const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
+			if (m) {
+				// The preceding literal atom is quantified and therefore not mandatory.
+				if (run.length > 0) run = run.slice(0, -1);
+				flush();
+				i += m[0].length - 1;
+				continue;
+			}
+		}
+		if (ch === "*" || ch === "+" || ch === "?") {
+			// The preceding literal atom is quantified and therefore not mandatory.
+			if (run.length > 0) run = run.slice(0, -1);
+			flush();
+			continue;
+		}
+		if (isPrintableAscii(ch) && !/[\\^$.|[\]{}]/.test(ch)) {
+			run += ch.toLowerCase();
+		} else {
+			flush();
+		}
+	}
+	flush();
+	return best.length >= 3 ? best : undefined;
 }

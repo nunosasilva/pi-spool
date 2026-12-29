@@ -23,36 +23,36 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Config file may set any of the same keys (camelCase).
 
 ## db.ts
-`export const MAX_PATTERN_CHARS = 500`, `export const MAX_REGEX_INPUT_CHARS = 2048`,
+`export const MAX_PATTERN_CHARS = 500`,
 `export const REGEX_SCAN_BUDGET_MS = 300`, `export const LIST_REGEX_SCAN_BUDGET_MS = 500`,
 `export const REGEX_BUDGET_ERROR = "Regex scan time budget exceeded; simplify pattern or use regex: false"`.
 `export interface RegexBudget { deadlineMs: number; calls: number }`,
 `export function createRegexBudget(timeoutMs: number): RegexBudget`.
 `export function makePatternMatcher(filter?: Pick<LineFilter, "pattern" | "regex">, budget?: RegexBudget): ((text: string) => boolean) | undefined`
-- Shared case-insensitive regex/substring matcher (unsupported or invalid regex falls back to
-  literal substring); throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to
-  `MAX_REGEX_INPUT_CHARS` (2048 chars per line for regex tests only; literal substring mode scans
-  full lines).
-- Regex patterns are compiled by `compileSafeRegex` (`./safe-regex.ts`) into a Thompson NFA and
-  simulated with active-state sets plus epsilon-closure per position: O(text.length × states) with
-  no V8 backtracking, so nested/overlapping quantifiers such as `(a+)+b`, `.*.*.*b`, and `(a|aa)+`
-  are evaluated safely and never rejected as "catastrophic". Unsupported syntax (backreferences,
-  lookaround, named groups, invalid escapes/syntax, nesting depth > 32, `{n,m}` with m > 1000, or
-  more than 4000 compiled states) throws `SyntaxError`, and `makePatternMatcher` falls back to
-  literal substring matching. Compiled NFAs are cached in a bounded Map (max 32 patterns); NFAs
-  with more than 500 states are not cached to bound memory use.
-- Wall-clock safety: each regex matcher checks `Date.now()` on EVERY `matcher(text)` call against a
-  shared `RegexBudget.deadlineMs` and passes that deadline into `nfa.test(text, deadlineMs)`, which
-  checks it before starting and every 256 characters inside the NFA simulation loop, throwing
-  `REGEX_BUDGET_ERROR` (exported from `./safe-regex.ts` and re-exported by `./db.ts`) when exceeded.
-  Defaults: 300ms for a single `getLines`/`findFirstMatch`/around scan, 500ms shared across an
-  entire `list` operation (`listCallsWithMatches` scan + all `findFirstMatch` snippets via one
-  `regex_budget`, also accepted by `listCallsWithMatches` as `opts.regex_budget`). Safety comes
-  from linear-time NFA evaluation, the 2048-char per-line regex input cap, the cumulative
-  wall-clock budget checked both per matcher call and inside long simulations, and bounded line
-  scans (5000 per call for `findFirstMatch`/`listCallsWithMatches`, 100000 for `getLines` and global
-  `listCallsWithMatches`). `regex: false` forces linear literal substring matching over full lines
-  as the escape hatch.
+- Shared case-insensitive hybrid regex/substring matcher; throws if `pattern.length > MAX_PATTERN_CHARS`.
+  Regex modes test **full lines** (no per-line regex input cap). `regex: false` forces native
+  `String.includes` literal substring matching over full lines with **no regex deadline** (still
+  bounded by line-scan caps: 5000 per call for `findFirstMatch`/`listCallsWithMatches`, 100000 for
+  `getLines` and global `listCallsWithMatches`).
+- Hybrid regex: native `RegExp` is used for screened-safe patterns (fast path); risky patterns
+  (nested/overlapping quantifiers such as `(a+)+b`, `.*.*.*b`, `(a|aa)+`) are compiled by
+  `compileSafeRegex` (`./safe-regex.ts`) into a Thompson NFA and simulated with active-state sets
+  plus epsilon-closure per position: O(text.length × states) with no V8 backtracking, so they are
+  evaluated safely and never rejected as "catastrophic". Invalid or unsupported syntax
+  (backreferences, lookaround, named groups, invalid escapes/syntax, nesting depth > 32, or more
+  than 4000 compiled states) falls back to case-insensitive literal substring matching and sets
+  `regexFallback: true` on `LineQueryResult`/`CallListResult`. Compiled NFAs are cached in a
+  bounded Map (max 32 patterns); NFAs with more than 500 states are not cached to bound memory use.
+- Wall-clock safety: regex modes share a `RegexBudget.deadlineMs` checked on every `matcher(text)`
+  call and inside long NFA simulations (before starting and every 256 characters). Defaults: 300ms
+  for a single `getLines`/`findFirstMatch`/around scan, 500ms shared across an entire `list`
+  operation (`listCallsWithMatches` scan + all `findFirstMatch` snippets via one `regex_budget`,
+  also accepted by `listCallsWithMatches` as `opts.regex_budget`). Budget expiry is **not** a hard
+  error: `getLines`, `findFirstMatch`, and `listCallsWithMatches` stop scanning and return partial
+  results with `budgetExceeded: true` (and propagate `regexFallback` / `inputTruncated` when set).
+- `LineQueryResult` and `CallListResult` gain optional `regexFallback?: boolean`,
+  `budgetExceeded?: boolean`, `inputTruncated?: boolean` so `index.ts` can loudly disclose
+  degradation in tool text, `details`, and `structuredContent`.
 - Used by `ToolCallsDB.getLines`, `ToolCallsDB.findFirstMatch`, `ToolCallsDB.listCallsWithMatches`,
   and `index.ts` around mode so limits and semantics stay identical.
 
@@ -68,15 +68,16 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   - `getCall(idOrPrefix: string): CallRecord | undefined` (exact match first; else unique prefix; throws on ambiguous prefix)
   - `listCalls(opts: ListOptions): CallRecord[]` (newest first, case-insensitive literal substring `filter` matches purpose OR command OR id via LIKE; `current_session_only` takes precedence over `session_id` in `index.ts`; delegates to `listCallsWithMatches`)
   - `listCallsWithMatches(opts: ListOptions = {}): CallListResult` where
-    `CallListResult = { calls: CallRecord[]; scanCapped: boolean; scannedCalls: number; scannedLines: number }`.
+    `CallListResult = { calls: CallRecord[]; scanCapped: boolean; scannedCalls: number; scannedLines: number; regexFallback?: boolean; budgetExceeded?: boolean; inputTruncated?: boolean }`.
     `ListOptions` also accepts `output_pattern`, `output_regex`, `output_max_lines`,
     `output_max_lines_per_call`, and `regex_budget` (optional shared `RegexBudget`; defaults to a
     fresh 500ms budget when `output_pattern` is set).
     When `output_pattern` is non-empty, scans stored `lines.text` newest-call-first using the shared
-    `makePatternMatcher` (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`
-    or if the shared 500ms regex scan budget is exceeded) and returns calls with at least one matching
-    line under bounded line budgets (defaults: 100000 lines globally, 5000 lines per call; overridable via
-    `output_max_lines` / `output_max_lines_per_call`).
+    hybrid matcher (same regex/substring semantics as `getLines`; throws if `output_pattern.length > 500`)
+    and returns calls with at least one matching line under bounded line budgets (defaults: 100000 lines
+    globally, 5000 lines per call; overridable via `output_max_lines` / `output_max_lines_per_call`).
+    Budget expiry returns partial results with `budgetExceeded: true` rather than throwing, and
+    literal-substring fallback sets `regexFallback: true`.
     `scanCapped` is true when a budget stopped the scan before satisfying `limit` or exhausting candidates;
     `scannedCalls` / `scannedLines` report the work done. Without `output_pattern` there is no line scan
     (`scanCapped: false`, `scannedLines: 0`). FTS5 is deliberately not used: output is arbitrary ANSI/UTF-8
@@ -85,16 +86,19 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   - `findFirstMatch(idOrPrefix: string, filter?: LineFilter, budget?: RegexBudget): LineRecord | undefined`
     - Streams lines via `stmt.iterate` pushed down by call/stream/line_no and returns on the FIRST match,
       scanning at most 5000 lines per call (`DEFAULT_OUTPUT_MAX_LINES_PER_CALL`); returns `undefined` when
-      there is no pattern or no match within the cap. Honors `stream`, `start_line`, `end_line`, `pattern`,
-      and `regex`; ignores `limit`, `offset`, and `tail`. Uses `budget` when supplied (otherwise a fresh
-      300ms budget). Used for `list` snippets so each returned call costs O(1) lines in the common case.
+      there is no pattern, no match within the cap, or the shared regex budget expired (never throws on
+      budget expiry). Honors `stream`, `start_line`, `end_line`, `pattern`, and `regex`; ignores `limit`,
+      `offset`, and `tail`. Uses `budget` when supplied (otherwise a fresh 300ms budget). Used for `list`
+      snippets so each returned call costs O(1) lines in the common case.
   - `getLines(id: string, filter?: LineFilter): LineQueryResult`
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
-    - Regex uses the linear-time Thompson NFA matcher (unsupported/invalid regex falls back to
-      literal substring); the matcher branch stops after `offset + limit + 1` matches when
-      `tail === undefined` and caps its scan at 100000 lines.
-    - Exceeding the 300ms regex scan budget throws `REGEX_BUDGET_ERROR`.
+    - Regex uses the hybrid matcher over full lines (native screened-safe RegExp or linear-time Thompson
+      NFA; invalid/unsupported regex falls back to literal substring with `regexFallback: true`); the
+      matcher branch stops after `offset + limit + 1` matches when `tail === undefined` and caps its scan
+      at 100000 lines.
+    - Exceeding the 300ms regex scan budget returns partial results with `budgetExceeded: true` instead of
+      throwing `REGEX_BUDGET_ERROR`.
   - `previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult` (dry-run using the same selection logic, no mutation)
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
     - Requires `opts.confirm === true`, else throws.
@@ -122,7 +126,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   256 characters in the simulation loop, throwing `REGEX_BUDGET_ERROR` on expiry so a single heavy
   NFA cannot run past the caller's wall-clock budget.
 - Throws `SyntaxError` for backreferences, lookaround, named groups, invalid syntax, nesting depth
-  > 32, `{n,m}` with m > 1000, or > 4000 compiled states.
+  > 32, or > 4000 compiled states (the 4000-state cap fires before any `{n,m}` repeat bound).
 
 ## runner.ts
 `export function generateCallId(now?: Date): string`
@@ -179,18 +183,20 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Returns `selectionNote` stating the exact selection policy and counts: `all N stored lines provided` when complete and unclipped, or `ephemeral selection: X of N lines (stderr and error-like lines prioritized, plus stdout head/tail)` plus pattern/stream filter, character-clipping, and runner-cap caveats when applicable.
 - Calls `pi.appendUsage({ kind: "ephemeral", provider, model, usage, note: "tool-calls-db query" })` when usage is available,
   and `db.recordEphemeralQuery(...)` including `header_sent`.
+- Propagates `regexFallback`, `budgetExceeded`, and `inputTruncated` from `db.getLines` on its result when present, so `index.ts` can disclose degradation in LLM mode.
 - Does NOT mutate main session history/messages.
 
 ## index.ts
 - Default export `function (pi: ExtensionAPI)`.
 - `loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd ... })` lazily on `session_start` / first tool call; keep one DB handle per Pi process. `ensureState` returns `{ config, db, bounder }` where `bounder` is a `ContextBounder` built from `config.maxContextChars` (clamped to a minimum of 2048 chars). Every tool result, preview, and error/catch message goes through `bounder`: `boundContextDetailed` / `boundContext` clip individual formatted lines at `MAX_CONTEXT_LINE_CHARS = 8192` and the total assembled text at `bounder.maxChars` (`maxContextChars`, default 10 KiB); `boundFormattedLines` / `boundFormattedLinesDetailed` apply that to `formatLines` output; `bodyBudgetFor(header, hint)` reserves header + hint + margin from the cap. 10 KiB (not 8 KiB) is the default because the 8 KiB raw inline byte budget plus `[stream:line_no]` prefixes, header, and hint push a single-line inline result past 8 KiB; this cuts worst-case main-context output from ~24 KiB (~6k tokens) to ~2.5k tokens while keeping the 8 KiB single-line inline case working.
 - Register tools: `execute`, `query`, `list`, `delete` (TypeBox schemas).
-- `execute`: accepts exactly one of `command` or `script_path` (plus optional `expected_ec` (default 0), `purpose`, `cwd` (absolute or relative to session cwd), and `timeout_ms`); `script_path` is resolved relative to the effective cwd, validated as an existing readable regular file, passed as `scriptPath` to `runCommand` (which runs `sh [scriptPath]`), stored in the DB as `[script:<resolved path>]`, and defaults `purpose` to `script: <params.script_path>`. Composes with `write` for multi-line scripts without shell quoting gymnastics; returns stub: ID, EC vs expected, line/byte counts. Byte budget is the primary inline cost measure (default 8 KiB) with `inlineLineThreshold` as a loose secondary guard (default 1000) against thousands of tiny lines whose `[stream:line_no]` prefixes would inflate context; the `maxContextChars` bound (default 10 KiB) plus the truthful clip gate provide the hard safety net. Single lines are clipped at 8192 formatted chars (matching the byte budget), so an ~8 KiB base64 line (e.g. 8000 raw bytes plus the `[stdout:1] ` prefix) inlines intact. When `0 < stdout_lines + stderr_lines <= inlineLineThreshold` AND `stdout_bytes + stderr_bytes <= inlineByteThreshold` AND not truncated (and no DB write error), builds the inline body from `boundFormattedLinesDetailed` and includes the full `[stream:line_no]` output inline with the note `(full output included inline; also stored in SQLite as ID ...)` ONLY when neither the body nor the assembled final stub was clipped; otherwise returns the compact stub with bounded preview (first `previewLines` of stdout/stderr) and query hint. On EC mismatch, also includes up to the last 10 stderr lines and last 5 stdout lines not already in the preview (deduped by line `id`, or `stderr: (empty)`), plus a note when the final pipeline stage is a likely "no match" filter (`grep`, `egrep`, `fgrep`, `rg`, `test`, `[`), ignoring unquoted shell comments and respecting `;`/`&&`/`||` command boundaries; suppressed when `timedOut` or `killed` (capture truncation alone does not suppress it, since it does not change the exit code). When `run.binaryDetected` or `run.ansiStripped` is true, appends a concise `Note:` (`binary/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines.` and/or `ANSI escape sequences were stripped from stored lines.`) before the final `bounder.boundContext` so the notes cannot bypass the cap; the same flags are exposed in `details` when true.
+- `execute`: accepts exactly one of `command` or `script_path` (plus optional `expected_ec` (default 0), `purpose`, `cwd` (absolute or relative to session cwd), and `timeout_ms`); `script_path` is resolved relative to the effective cwd, validated as an existing readable regular file <= 1 MiB (`1048576` bytes), and confinement-checked using `realpathSync` on both the script and `runCwd`: the resolved script realpath must be strictly inside the resolved cwd tree (`startsWith(realCwd + sep)`), so symlinks escaping cwd are rejected with a structured `errorResult` (`details.reason = "outside_cwd"`). It is passed as `scriptPath` to `runCommand` (which runs `sh [scriptPath]`), stored in the DB as `[script:<resolved path>]`, and defaults `purpose` to `truncate("script: " + params.script_path, 120)`. Composes with `write` for multi-line scripts without shell quoting gymnastics; returns stub: ID, EC vs expected, line/byte counts. Byte budget is the primary inline cost measure (default 8 KiB) with `inlineLineThreshold` as a loose secondary guard (default 1000) against thousands of tiny lines whose `[stream:line_no]` prefixes would inflate context; the `maxContextChars` bound (default 10 KiB) plus the truthful clip gate provide the hard safety net. Single lines are clipped at 8192 formatted chars (matching the byte budget), so an ~8 KiB base64 line (e.g. 8000 raw bytes plus the `[stdout:1] ` prefix) inlines intact. When `0 < stdout_lines + stderr_lines <= inlineLineThreshold` AND `stdout_bytes + stderr_bytes <= inlineByteThreshold` AND not truncated (and no DB write error), builds the inline body from `boundFormattedLinesDetailed` and includes the full `[stream:line_no]` output inline with the note `(full output included inline; also stored in SQLite as ID ...)` ONLY when neither the body nor the assembled final stub was clipped; otherwise returns the compact stub with bounded preview (first `previewLines` of stdout/stderr) and query hint. On EC mismatch, also includes up to the last 10 stderr lines and last 5 stdout lines not already in the preview (deduped by line `id`, or `stderr: (empty)`), plus a note when the final pipeline stage is a likely "no match" filter (`grep`, `egrep`, `fgrep`, `rg`, `test`, `[`), ignoring unquoted shell comments and respecting `;`/`&&`/`||` command boundaries; suppressed when `timedOut` or `killed` (capture truncation alone does not suppress it, since it does not change the exit code). When `run.binaryDetected` or `run.ansiStripped` is true, appends a concise `Note:` (`binary/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines.` and/or `ANSI escape sequences were stripped from stored lines.`) before the final `bounder.boundContext` so the notes cannot bypass the cap; the same flags are exposed in `details` when true.
 - `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `errors`, `summary`) with exact `[stream:line_no]` lines; `errors` prioritizes stderr (first half / last half of the stderr cap when stderr overflows, reserving room for stdout head/tail where possible) plus head/tail of stdout, with a policy header built from the actual shown/total counts. `summary` uses `selectLlmWindowDetailed` with `llmInputLines = min(config.maxQueryLines, params.limit ?? config.maxQueryLines, max(config.previewLines * 2, 10))` and `llmInputChars = min(config.llmInputChars, 8192)`: stderr and error-like lines prioritized plus stdout head/tail, preserving `seq` order; its policy header states that selection and its line/char budgets, appends `; line text clipped to <charBudget> chars` when `clipped`, and `; truncated` when fewer lines were selected than matched (with display-clip disclosure added if rendering drops lines). LLM mode when `mode: "llm"` or `question` given. LLM mode rejects `start_line`, `end_line`, `limit`, `offset`, `around` (use deterministic mode for slices or `pattern`/`stream` to prefilter LLM input). Always bounded by `maxQueryLines` with "showing X of Y" note in deterministic modes, and `bounder.boundContext` on every result/error. In deterministic results the `Hint:` line is placed immediately after the header (before the body), and the body is rendered within `bounder.bodyBudgetFor(header, hint)` (`maxContextChars - header.length - hint.length - margin`) with 8192-char per-line clipping; `errors` splits the body budget between head and tail halves so recent tail stderr gets room. The header policy and `details.showing` / `details.truncated` / `details.displayClipped` reflect the actually rendered lines (with `display clipped` disclosure when rendering drops lines), never the DB-selected count alone. `details.displayClipped` covers both dropped lines and per-line char clipping, while `details.truncated` is true only when selected/displayed lines were omitted (DB capture truncation is disclosed separately by the `; truncated` flag in the `execute` stub and call details).
 - `query` declares `outputSchema` (TypeBox) and always returns `structuredContent` on success for codemode scripts:
-  `{ id: string, mode: string, matched_line_nos: number[], shown_line_nos: number[], matched: number, total: number, truncated: boolean, ephemeral?: boolean }`.
-  In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the deduped line numbers of actually rendered lines (`rendered.shown`), also capped at 200; `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated` = `answer.linesProvided < (stdout_lines + stderr_lines)`, `ephemeral: true`. Text results remain bounded by `bounder.boundContext`.
-- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars or regex scan budget exceeded with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex }, regexBudget)` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. A single 500ms `regexBudget` is created for the `list` call and shared by the scan and every snippet lookup. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
+  `{ id: string, mode: string, matched_line_nos: number[], shown_line_nos: number[], matched: number, total: number, truncated: boolean, ephemeral?: boolean, answer?: string, regexFallback?: boolean, budgetExceeded?: boolean, inputTruncated?: boolean }`.
+  In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the deduped line numbers of actually rendered lines (`rendered.shown`), also capped at 200; `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated` = `answer.linesProvided < (stdout_lines + stderr_lines)`, `ephemeral: true`, `answer` = `answer.text` (so codemode scripts receive the ephemeral answer text). Text results remain bounded by `bounder.boundContext`.
+  Loud degradation: whenever `regexFallback`, `budgetExceeded`, or `inputTruncated` is true (from `db.getLines`, `queryLlm`, or around mode), `query` appends `; invalid regex treated as literal substring`, `; regex budget exceeded — partial results`, and/or `; input truncated` to the header/LLM stub and sets the matching boolean flags in `details` and `structuredContent`. Regex modes do not hard-fail on budget expiry; partial results are returned.
+- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex }, regexBudget)` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. A single 500ms `regexBudget` is created for the `list` call and shared by the scan and every snippet lookup; budget expiry returns partial results with `budgetExceeded: true` rather than an error. Degradation flags (`regexFallback`, `budgetExceeded`, `inputTruncated`) are disclosed in the header alongside `[scan capped]` and set in `details`. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
 - `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - `on("session_shutdown")`: calls `loadedDb?.close()` inside `try/catch`, logs `tool-calls-db: close failed: ...` if `close()` throws, and clears cached `loadedDb`, `loadedConfig`, and `loadedBounder` in `finally` so the next call recovers with a fresh state.
