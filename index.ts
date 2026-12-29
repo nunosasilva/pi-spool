@@ -1140,11 +1140,23 @@ export default function (pi: ExtensionAPI) {
 					);
 				} else if (sub === "prune") {
 					const tokens = rest.filter(Boolean);
-					const confirmed = tokens.some((token) => token === "--yes" || token === "-y");
-					const dayToken = tokens.find((token) => /^\d+(\.\d+)?$/.test(token));
-					const days = dayToken !== undefined ? Number(dayToken) : 7;
-					if (!Number.isFinite(days) || days < 0) {
-						ctx.ui.notify(`Invalid days: ${rest[0]}`, "error");
+					let days = 7;
+					let hasDays = false;
+					let confirmed = false;
+					let invalid: string | undefined;
+					for (const token of tokens) {
+						if (token === "--yes" || token === "-y") {
+							confirmed = true;
+						} else if (/^\d+(\.\d+)?$/.test(token) && !hasDays) {
+							days = Number(token);
+							hasDays = true;
+						} else {
+							invalid = token;
+							break;
+						}
+					}
+					if (invalid !== undefined || !Number.isFinite(days) || days < 0) {
+						ctx.ui.notify(`Invalid prune argument: ${invalid ?? rest[0]}; expected prune [days] [--yes]`, "error");
 						return;
 					}
 					if (!config.deleteEnabled) {

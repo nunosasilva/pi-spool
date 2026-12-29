@@ -710,6 +710,21 @@ test("/toolcalls prune previews affected calls and requires --yes", async () => 
 	assert.ok(check1.getCall(current));
 	check1.close();
 
+	for (const badArgs of [
+		"prune -1 --yes",
+		"prune abc --yes",
+		"prune 30d --yes",
+		"prune --days=30 --yes",
+		"prune 3 5 --yes",
+	]) {
+		const badCtx = makeCtx(env.pi);
+		await command.handler(badArgs, badCtx.ctx);
+		assert.ok(badCtx.notifications.some((n) => n.level === "error" && n.message.includes("Invalid prune argument")), badArgs);
+	}
+	const checkMalformed = new dbModule.ToolCallsDB(pruneDbPath);
+	assert.ok(checkMalformed.getCall(old), "malformed prune args must never delete calls");
+	checkMalformed.close();
+
 	const confirmCtx = makeCtx(env.pi);
 	await command.handler("prune 0 --yes", confirmCtx.ctx);
 	assert.ok(confirmCtx.notifications.some((n) => n.message.includes("pruned 1 calls")));
