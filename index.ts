@@ -342,7 +342,7 @@ function displaySelectionLine(opts: {
 		return (
 			`showing ${shown.length} lines (${matchedShown} of ${aroundMeta.matchedTotal} matched + ${contextShown} context lines; ` +
 			`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-			`${result.truncated ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}`
+			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}`
 		);
 	}
 	if (mode === "errors" && errorMeta) {
