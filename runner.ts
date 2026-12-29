@@ -38,9 +38,15 @@ function stripCr(text: string, terminated: boolean): string {
 }
 
 function escapeControlText(text: string, state: { binaryDetected: boolean }): string {
-	if (!text.includes("\0") && !text.includes("\uFFFD")) return text;
-	state.binaryDetected = true;
-	return text.replace(/\0/g, "\\0").replace(/\uFFFD/g, "\\uFFFD");
+	let out = text;
+	if (out.includes("\0") || out.includes("\uFFFD")) {
+		state.binaryDetected = true;
+		out = out.replace(/\0/g, "\\0").replace(/\uFFFD/g, "\\uFFFD");
+	}
+	if (out.includes("\x1b") || out.includes("\x07")) {
+		out = out.replace(/\x1b/g, "\\x1b").replace(/\x07/g, "\\x07");
+	}
+	return out;
 }
 
 function isTwoByteEscape(ch: string): boolean {
@@ -106,6 +112,7 @@ class OutputSanitizer {
 				let j = i + 2;
 				let terminatedAt = -1;
 				let nextIndex = -1;
+				let hitLineBreak = false;
 				while (j < text.length) {
 					const ch = text[j];
 					if (ch === "\x07") {
@@ -126,7 +133,10 @@ class OutputSanitizer {
 						}
 					}
 					// Never swallow a line break inside an unterminated OSC sequence.
-					if (ch === "\n" || ch === "\r") break;
+					if (ch === "\n" || ch === "\r") {
+						hitLineBreak = true;
+						break;
+					}
 					j++;
 				}
 				if (terminatedAt === -2) break;
@@ -134,6 +144,11 @@ class OutputSanitizer {
 					this.ansiStripped = true;
 					i = nextIndex;
 					continue;
+				}
+				if (!hitLineBreak) {
+					// OSC continues in the next chunk; carry the whole escape instead of leaking ESC.
+					out += this.hold(text.slice(i));
+					break;
 				}
 				out += escapeControlText("\x1b", this);
 				i++;

@@ -219,4 +219,22 @@ test("runner: ANSI CSI, OSC, and 2-byte escapes are stripped and set ansiStrippe
 	assert.equal(split.actualEc, 0);
 	assert.equal(split.ansiStripped, true);
 	assert.deepEqual(database.getLines(split.id).lines.map((l) => l.text), ["green"]);
+
+	// OSC split right after ESC across 1-byte chunks must not leak raw ESC/BEL.
+	const oscSplit = "\x1b]0;title\x07ok\n";
+	const oscScript = `const b=Buffer.from(${JSON.stringify(oscSplit)},"utf8"); let i=0; const t=setInterval(()=>{process.stdout.write(b.subarray(i,i+1)); if(++i>=b.length) clearInterval(t);},1);`;
+	const osc = await runCommand(runOpts(database, dir, {
+		command: `node -e '${oscScript}'`,
+	}));
+	assert.equal(osc.actualEc, 0);
+	assert.equal(osc.ansiStripped, true);
+	assert.deepEqual(database.getLines(osc.id).lines.map((l) => l.text), ["ok"]);
+
+	// Unterminated OSC at EOF must never leave raw ESC/BEL in stored lines.
+	const dangling = await runCommand(runOpts(database, dir, {
+		command: `node -e 'process.stdout.write("\\x1b]0;unterminated")'`,
+	}));
+	const danglingLine = database.getLines(dangling.id).lines[0]?.text ?? "";
+	assert.equal(danglingLine.includes("\x1b"), false);
+	assert.equal(danglingLine.includes("\x07"), false);
 });

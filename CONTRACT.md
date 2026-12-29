@@ -69,10 +69,14 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Output sanitization happens on decoded chunks BEFORE line splitting, byte/line cap accounting, and `clipUtf8`:
   - CRLF is normalized: a trailing `\r` on a `\n`-terminated line is stripped.
   - ANSI/OSC control sequences are stripped: CSI (`ESC [ ... @-~`), OSC (`ESC ] ... BEL` or `ESC \`), and
-    2-byte `ESC @-Z\ -_` sequences, with incomplete escapes carried across chunk boundaries. `ansiStripped: true`
+    2-byte `ESC @-Z\ -_` sequences, with incomplete escapes (including OSC split right after `ESC`) carried across
+    chunk boundaries up to a 4096-char pending bound; pathological longer fragments are emitted literally as
+    escaped control text. At stream end, any remaining incomplete escape plus `StringDecoder.end()` bytes is flushed
+    as escaped control text so raw `ESC`/`BEL` never reach stored lines. `ansiStripped: true`
     is set on the result when any sequence was removed.
   - NUL (`\0`) and invalid UTF-8 (`U+FFFD` from `StringDecoder`, including trailing bytes at stream end) are escaped
     as `\\0` and `\\uFFFD` in stored lines; `binaryDetected: true` is set on the result when either occurred.
+    Any surviving raw `ESC`/`BEL` control characters are escaped as `\\x1b`/`\\x07` without setting `binaryDetected`.
   - `clipUtf8` keeps stored lines valid UTF-8 at the 64 KiB per-line cap (no replacement character at the clip point).
 - Enforce `maxBytesPerStream` and `maxLinesPerStream`: after cap, keep draining stream (discard data) and set `truncated`.
 - Enforce `timeoutMs` and `opts.signal`: kill entire process group (SIGTERM, then SIGKILL after 2s); set `killed`, `timedOut`.
