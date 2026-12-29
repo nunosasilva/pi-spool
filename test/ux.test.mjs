@@ -741,6 +741,36 @@ test("execute no-match note ignores # comments and respects ;/&&/|| boundaries",
 	}
 });
 
+test("bug: grep no-match note is suppressed on timed-out or killed pipelines", async () => {
+	const timedOut = await callTool("execute", {
+		command: '(sleep 4; echo "match-me") | grep match-me',
+		expected_ec: 0,
+		timeout_ms: 300,
+		purpose: "ux-timeout-grep",
+	});
+	const text = textOf(timedOut);
+	assert.equal(timedOut.details.matched, false);
+	assert.equal(timedOut.details.timedOut, true);
+	assert.equal(timedOut.details.killed, true);
+	assert.match(text, /; timed out/);
+	assert.equal(text.includes("final pipeline stage"), false, "timeout must not suggest a mere no-match");
+
+	// Capture truncation alone does not change grep's exit code, so the note still applies.
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
+	try {
+		const capped = await callTool("execute", {
+			command: "seq 1 20 | grep nomatch",
+			expected_ec: 0,
+		});
+		assert.equal(capped.details.timedOut, false);
+		assert.equal(capped.details.killed, false);
+		assert.match(textOf(capped), /Note: final pipeline stage is grep;/);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_MAX_LINES;
+	}
+});
+
 test("bug: line-text-only clipping does not claim omitted lines or truncated", async () => {
 	const seeded = await callTool("execute", {
 		command: "node -e 'process.stdout.write(\"a\".repeat(9000) + \"\\n\")'",

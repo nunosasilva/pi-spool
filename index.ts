@@ -842,7 +842,9 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (!run.matched) {
 					if (run.stderrLines === 0) parts.push("stderr: (empty)");
-					const stage = noMatchPipelineStage(params.command);
+					// A timeout or abort kills the pipeline before grep/test can report a real "no match".
+					// Capture truncation does not affect the exit code, so it does not suppress the note.
+					const stage = !run.timedOut && !run.killed ? noMatchPipelineStage(params.command) : undefined;
 					if (stage) {
 						parts.push(
 							`Note: final pipeline stage is ${stage}; a nonzero EC can mean "no match" rather than an error.`,
