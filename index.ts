@@ -1,4 +1,5 @@
 /** Pi extension entry: compact SQLite-backed shell tools and ephemeral querying. */
+import { resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
@@ -383,6 +384,9 @@ const executeParameters = Type.Object({
 		}),
 	),
 	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in list" })),
+	cwd: Type.Optional(
+		Type.String({ description: "Working directory for the command (absolute, or relative to the session cwd)" }),
+	),
 	timeout_ms: Type.Optional(
 		Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Override timeout in milliseconds (max 600000)" }),
 	),
@@ -658,7 +662,7 @@ export default function (pi: ExtensionAPI) {
 		name: "execute",
 		label: "execute (stored output)",
 		description:
-			"Run a shell command and store every stdout/stderr line in SQLite. Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
+			"Run a shell command and store every stdout/stderr line in SQLite. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
 		promptSnippet:
 			"Run command with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
@@ -676,11 +680,12 @@ export default function (pi: ExtensionAPI) {
 			const expectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
 			try {
+				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 				const run = await runCommand({
 					db,
 					id,
 					command: params.command,
-					cwd: ctx.cwd,
+					cwd: runCwd,
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
 					purpose: params.purpose ?? truncate(params.command, 120),

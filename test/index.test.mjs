@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -636,4 +637,32 @@ test("execute no-match hint does not treat a # comment as a pipeline", async () 
 	assert.equal(result.details.matched, false);
 	assert.equal(textOf(result).includes("final pipeline stage"), false);
 	assert.match(textOf(result), /stderr: \(empty\)/);
+});
+
+test("execute accepts absolute and relative cwd and stores the resolved path", async () => {
+	const sub = join(dir, "sub", "nested");
+	mkdirSync(sub, { recursive: true });
+
+	const abs = await callTool("execute", { command: "pwd", cwd: sub, purpose: "cwd-abs" });
+	assert.equal(abs.details.matched, true);
+	assert.match(textOf(abs), new RegExp(`\\[stdout:1\\] ${sub.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+	const rel = await callTool("execute", { command: "pwd", cwd: "sub/nested", purpose: "cwd-rel" });
+	assert.equal(rel.details.matched, true);
+	assert.match(textOf(rel), new RegExp(`\\[stdout:1\\] ${sub.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+	const missing = await callTool("execute", { command: "pwd", cwd: join(dir, "does-not-exist") });
+	assert.equal(missing.details.actualEc, -1);
+	assert.match(textOf(missing), /spawn error/);
+
+	await fire("session_shutdown");
+	const check = new DatabaseSync(dbPath);
+	try {
+		for (const id of [abs.details.id, rel.details.id]) {
+			const row = check.prepare("SELECT cwd FROM calls WHERE id = ?").get(id);
+			assert.equal(row.cwd, sub);
+		}
+	} finally {
+		check.close();
+	}
 });
