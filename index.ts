@@ -118,11 +118,13 @@ function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+const QUERY_MENU =
+	'mode=lines|errors|head|tail|around|summary; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer';
 const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
-const inlineHint = (id: string): string =>
-	`Hint: full output is already shown above (also stored in SQLite as ${id}); call query with this id later only for filtered views or an ephemeral LLM answer.`;
+const inlineHint = (): string =>
+	`Hint: output is already shown above; call query with this id later only if you need: ${QUERY_MENU}.`;
 const stubHint = (id: string): string =>
-	`Hint: full output is stored in SQLite as ${id}; call query with this id for exact lines (pattern/errors/head/tail/around) or an ephemeral LLM answer.`;
+	`Hint: stored output is in SQLite as ${id}; call query with this id using: ${QUERY_MENU}.`;
 
 function clipFormattedLine(line: string): { text: string; clipped: boolean } {
 	if (line.length <= MAX_CONTEXT_LINE_CHARS) return { text: line, clipped: false };
@@ -705,7 +707,7 @@ export default function (pi: ExtensionAPI) {
 							...parts,
 							inlineNote(run.id),
 							...(inlineBody.text ? [inlineBody.text] : []),
-							inlineHint(run.id),
+							inlineHint(),
 						].join("\n")
 					: "";
 				const inlineBound = rawInlineEligible ? boundContextDetailed(inlineStub) : undefined;
@@ -715,7 +717,7 @@ export default function (pi: ExtensionAPI) {
 				if (inlineOutput) {
 					parts.push(inlineNote(run.id));
 					if (inlineBody.text) parts.push(inlineBody.text);
-					parts.push(inlineHint(run.id));
+					parts.push(inlineHint());
 				} else {
 					const outPreviewLines = preview > 0 ? db.getLines(id, { stream: "stdout", limit: preview }).lines : [];
 					const errPreviewLines = preview > 0 ? db.getLines(id, { stream: "stderr", limit: preview }).lines : [];
@@ -860,7 +862,7 @@ export default function (pi: ExtensionAPI) {
 				const { call, result } = out;
 				if (!call) return errorResult(`Call not found: ${params.id}`);
 				const mode = params.mode ?? "lines";
-				const hint = `Hint: refine with pattern/stream/around/limit on id "${call.id}", or call query with question "..." for an ephemeral LLM answer.`;
+				const hint = `Hint: on id "${call.id}", query also supports: ${QUERY_MENU}.`;
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;

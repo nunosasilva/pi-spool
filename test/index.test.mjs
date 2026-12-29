@@ -194,7 +194,7 @@ test("execute returns a compact stub with ID and EC mismatch hint", async () => 
 	assert.match(textOf(ok), /id: \d{8}_\d{6}_\d{3}_[0-9a-f]{8}/);
 	assert.match(textOf(ok), /ec: 0 \(expected 0\) OK/);
 	assert.match(textOf(ok), /\[stdout:1\] alpha/);
-	assert.match(textOf(ok), /Hint: full output is already shown above/);
+	assert.match(textOf(ok), /Hint: output is already shown above/);
 	assert.equal(ok.details.matched, true);
 
 	const mismatch = await callTool("execute", {
@@ -584,7 +584,7 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 		assert.match(longText, /… \[clip\]/);
 		assert.equal(longText.includes("full output included inline"), false);
 		assert.equal(longText.includes("no query needed"), false);
-		assert.match(longText, /Hint: full output is stored in SQLite as .*; call query with this id/);
+		assert.match(longText, /Hint: stored output is in SQLite as .*; call query with this id/);
 	} finally {
 		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
 	}
@@ -603,7 +603,7 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 		assert.match(clipText, /preview stdout \(first 5\):/);
 		assert.equal(clipText.includes("full output included inline"), false);
 		assert.equal(clipText.includes("no query needed"), false);
-		assert.match(clipText, /Hint: full output is stored in SQLite as .*; call query with this id/);
+		assert.match(clipText, /Hint: stored output is in SQLite as .*; call query with this id/);
 	} finally {
 		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
 		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
