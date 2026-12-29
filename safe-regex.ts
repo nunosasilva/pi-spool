@@ -659,7 +659,6 @@ class NativeScreen {
 	private unsafe = false;
 	private heavyCount = 0;
 	private lightVarCount = 0;
-	private topLevelAlt = false;
 	private terminalHeavy = false;
 
 	constructor(private readonly src: string) {}
@@ -679,9 +678,6 @@ class NativeScreen {
 	get lightVar(): number {
 		return this.lightVarCount;
 	}
-	get hasTopLevelAlt(): boolean {
-		return this.topLevelAlt;
-	}
 	get hasTerminalHeavy(): boolean {
 		return this.terminalHeavy;
 	}
@@ -692,7 +688,6 @@ class NativeScreen {
 			this.pos++;
 			branches.push(this.parseConcat());
 		}
-		if (this.depth === 0 && branches.length > 1) this.topLevelAlt = true;
 		if (branches.length > 1) {
 			for (let i = 0; i < branches.length; i++) {
 				for (let j = i + 1; j < branches.length; j++) {
@@ -931,6 +926,8 @@ class NativeScreen {
 		}
 		const chars = new Set<string>();
 		let any = false;
+		let hasRange = false;
+		let hasNonAscii = false;
 		let closed = false;
 		while (this.pos < this.src.length) {
 			if (this.src[this.pos] === "]") {
@@ -941,24 +938,22 @@ class NativeScreen {
 			}
 			const left = this.parseClassAtom();
 			if (left.any) any = true;
-			if (left.char !== undefined) chars.add(left.char.toLowerCase());
+			if (left.char !== undefined) {
+				if (left.char.charCodeAt(0) > 127) hasNonAscii = true;
+				chars.add(left.char.toLowerCase());
+			}
 			if (
 				this.src[this.pos] === "-" &&
 				this.src[this.pos + 1] !== "]" &&
 				this.src[this.pos + 1] !== undefined
 			) {
+				hasRange = true;
 				this.pos++; // '-'
 				const right = this.parseClassAtom();
 				if (right.any) any = true;
+				if (right.char !== undefined && right.char.charCodeAt(0) > 127) hasNonAscii = true;
 				if (left.char !== undefined && right.char !== undefined) {
-					if (left.char > right.char) {
-						this.unsafe = true;
-					} else {
-						const lo = left.char.toLowerCase().charCodeAt(0);
-						const hi = right.char.toLowerCase().charCodeAt(0);
-						if (hi - lo > 64 || hi > 127) any = true;
-						else for (let c = lo; c <= hi; c++) chars.add(String.fromCharCode(c));
-					}
+					if (left.char > right.char) this.unsafe = true;
 				} else {
 					chars.add("-");
 					if (right.char !== undefined) chars.add(right.char.toLowerCase());
@@ -968,7 +963,10 @@ class NativeScreen {
 			}
 		}
 		if (!closed) this.unsafe = true;
-		return charInfo(negated || any ? anyFirst() : { any: false, chars });
+		// JS non-unicode /i canonicalization (and Annex B range quirks) make exact first
+		// sets for ranges and non-ASCII atoms unsound: over-approximate to `any` so overlap
+		// detection can never falsely conclude two classes are disjoint.
+		return charInfo(negated || any || hasRange || hasNonAscii ? anyFirst() : { any: false, chars });
 	}
 
 	private parseClassAtom(): { char?: string; any: boolean } {
@@ -1028,7 +1026,9 @@ export function isNativeSafeRegex(pattern: string): boolean {
 	) {
 		return false;
 	}
-	if (screen.heavy > 0 && !screen.hasTopLevelAlt) {
+	if (screen.heavy > 0) {
+		// Every alternative containing a heavy quantifier must be anchored or have a
+		// proven linear terminal-heavy suffix; top-level alternation is no exemption.
 		const anchored = pattern.startsWith("^");
 		if (!anchored && !screen.hasTerminalHeavy) return false;
 	}

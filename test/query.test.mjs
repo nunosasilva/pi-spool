@@ -656,3 +656,59 @@ test("queryLlm selectionNote reports char-level clipping for oversized line text
 	assert.ok(outputBody.length <= 120);
 	assert.match(content, /selection_policy: ephemeral selection: 1 of 1 lines.*line text was clipped/);
 });
+
+test("queryLlm propagates getLines degradation flags into result, selectionNote, and prompt metadata", async () => {
+	let content;
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (_model, context) => {
+				content = context.messages[0].content;
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const flags = { regexFallback: true, budgetExceeded: true, inputTruncated: true };
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 3, truncated: true, ...flags }),
+		recordEphemeralQuery: () => {},
+	};
+	const answer = await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Summarize",
+		pattern: "foo[",
+		config: makeConfig(),
+	});
+	assert.equal(answer.regexFallback, true);
+	assert.equal(answer.budgetExceeded, true);
+	assert.equal(answer.inputTruncated, true);
+	assert.match(answer.selectionNote, /; invalid regex treated as literal substring; regex budget exceeded — partial results; input truncated$/);
+	assert.match(content, /selection_policy: .*invalid regex treated as literal substring; regex budget exceeded — partial results; input truncated/);
+	assert.match(content, /regex_fallback: true/);
+	assert.match(content, /regex_budget_exceeded: true/);
+	assert.match(content, /input_truncated: true/);
+
+	// Clean getLines results must not set spurious true flags.
+	const cleanDb = {
+		getLines: () => ({
+			lines: [line(1, "stdout", 1, "one")],
+			matched_count: 1,
+			total_lines: 1,
+			truncated: false,
+			regexFallback: false,
+			budgetExceeded: false,
+			inputTruncated: false,
+		}),
+		recordEphemeralQuery: () => {},
+	};
+	const clean = await queryLlm(ctx, cleanDb, {
+		call: makeCall(),
+		question: "Summarize",
+		config: makeConfig(),
+	});
+	assert.equal(clean.regexFallback, undefined);
+	assert.equal(clean.budgetExceeded, undefined);
+	assert.equal(clean.inputTruncated, undefined);
+	assert.equal(clean.selectionNote, "all 1 stored lines provided");
+});

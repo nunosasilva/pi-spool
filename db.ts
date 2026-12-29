@@ -154,6 +154,9 @@ export function makePatternMatcher(
 	}
 	let test: ((text: string, deadlineMs?: number) => boolean) | undefined;
 	let engine: "native" | "nfa" | undefined;
+	// The native fast path relies on isNativeSafeRegex proving catastrophic/quadratic
+	// backtracking is impossible: the deadline is checked before re.test(text), but V8
+	// cannot be interrupted mid-test, so only screened-safe patterns run natively.
 	if (isNativeSafeRegex(pattern)) {
 		try {
 			const re = new RegExp(pattern, "i");
@@ -434,11 +437,17 @@ export class ToolCallsDB {
 		callIdOrPrefix: string,
 		filter?: LineFilter,
 		budget?: RegexBudget,
+		out?: { regexFallback?: boolean; budgetExceeded?: boolean },
 	): LineRecord | undefined {
+		if (out) {
+			out.regexFallback = false;
+			out.budgetExceeded = false;
+		}
 		const call = this.getCall(callIdOrPrefix);
 		if (!call) return undefined;
 		const matcher = makePatternMatcher(filter, budget);
 		if (!matcher) return undefined;
+		if (out) out.regexFallback = matcher.regexFallback;
 		const { sql: where, params } = this.lineWhere(call.id, filter);
 		const stmt = this.db.prepare(
 			`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
@@ -448,6 +457,7 @@ export class ToolCallsDB {
 				if (matcher(line.text)) return line;
 			} catch (error) {
 				if (!isBudgetError(error)) throw error;
+				if (out) out.budgetExceeded = true;
 				return undefined; // Budget expired: no match found within the time budget.
 			}
 		}

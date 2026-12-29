@@ -62,7 +62,7 @@ function degradationNote(flags: DegradationFlags): string {
 	return notes.length ? `; ${notes.join("; ")}` : "";
 }
 
-/** Last-resort check when a caller (e.g. queryLlm) does not report matcher flags itself. */
+/** Last-resort matcher check for around mode and list calls without a content-scan result. */
 function detectedRegexFallback(pattern?: string, regex?: boolean): boolean {
 	if (!pattern || regex === false) return false;
 	try {
@@ -923,6 +923,8 @@ export default function (pi: ExtensionAPI) {
 			try {
 				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 				let resolvedScript: string | undefined;
+				let realCwd: string | undefined;
+				let realScript: string | undefined;
 				if (hasScript) {
 					resolvedScript = resolve(runCwd, params.script_path!);
 					let scriptStat;
@@ -947,11 +949,11 @@ export default function (pi: ExtensionAPI) {
 						);
 					}
 					// Resolve symlinks on both sides and require the script to be strictly inside cwd.
-					let realCwd: string;
-					let realScript: string;
+					let canonicalCwd: string;
+					let canonicalScript: string;
 					try {
-						realCwd = realpathSync(runCwd);
-						realScript = realpathSync(resolvedScript);
+						canonicalCwd = realpathSync(runCwd);
+						canonicalScript = realpathSync(resolvedScript);
 					} catch (err) {
 						return errorResult(
 							bounder.boundContext(
@@ -960,23 +962,27 @@ export default function (pi: ExtensionAPI) {
 							{ scriptPath: params.script_path, reason: "realpath_failed" },
 						);
 					}
-					const cwdPrefix = realCwd.endsWith(sep) ? realCwd : `${realCwd}${sep}`;
-					if (!realScript.startsWith(cwdPrefix)) {
+					const cwdPrefix = canonicalCwd.endsWith(sep) ? canonicalCwd : `${canonicalCwd}${sep}`;
+					// realCwd === "/" makes startsWith(cwdPrefix) vacuous, so reject it conservatively.
+					if (canonicalCwd === sep || !canonicalScript.startsWith(cwdPrefix)) {
 						return errorResult(
 							bounder.boundContext(
-								`script_path must resolve inside cwd (symlinks escaping cwd are rejected): ${resolvedScript} -> ${realScript} outside ${realCwd}`,
+								`script_path must resolve inside cwd (symlinks escaping cwd are rejected): ${resolvedScript} -> ${canonicalScript} outside ${canonicalCwd}`,
 							),
-							{ scriptPath: params.script_path, reason: "outside_cwd", realScript, realCwd },
+							{ scriptPath: params.script_path, reason: "outside_cwd", realScript: canonicalScript, realCwd: canonicalCwd },
 						);
 					}
+					// Spawn the canonical realpaths so a symlink cannot be rebound between validation and spawn.
+					realCwd = canonicalCwd;
+					realScript = canonicalScript;
 				}
 				const commandText = hasScript ? `[script:${resolvedScript}]` : params.command!;
 				const run = await runCommand({
 					db,
 					id,
 					command: commandText,
-					...(resolvedScript !== undefined ? { scriptPath: resolvedScript } : {}),
-					cwd: runCwd,
+					...(realScript !== undefined ? { scriptPath: realScript } : {}),
+					cwd: realCwd ?? runCwd,
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
 					purpose: params.purpose ??
@@ -1159,12 +1165,7 @@ export default function (pi: ExtensionAPI) {
 						config,
 						signal: signal ?? ctx.signal,
 					});
-					const answerFlags = answer as typeof answer & DegradationFlags;
-					const llmFlags = degradationFlags({
-						regexFallback: answerFlags.regexFallback ?? detectedRegexFallback(params.pattern, params.regex),
-						budgetExceeded: answerFlags.budgetExceeded,
-						inputTruncated: answerFlags.inputTruncated,
-					});
+					const llmFlags = degradationFlags(answer);
 					const llmDegradation = degradationNote(llmFlags);
 					return textResult(
 						bounder.boundContext(
@@ -1320,6 +1321,7 @@ export default function (pi: ExtensionAPI) {
 					budgetExceeded: matchResult?.budgetExceeded,
 					inputTruncated: matchResult?.inputTruncated,
 				});
+				let snippetBudgetExceeded = false;
 				const rows = calls.map((call) => {
 					const row = [
 						call.id,
@@ -1329,30 +1331,39 @@ export default function (pi: ExtensionAPI) {
 					].join(" | ");
 					if (!withOutput) return row;
 					// Bounded per-call stream: stop at the first match instead of scanning all lines.
-					const rawFirst = db.findFirstMatch(
+					const snippetFlags: DegradationFlags = {};
+					const rawFirst: unknown = db.findFirstMatch(
 						call.id,
 						{
 							pattern: params.output_pattern,
 							regex: params.output_regex,
 						},
 						regexBudget,
-					) as unknown;
+						snippetFlags,
+					);
 					const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
-					const snippetFlags = !isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object"
-						? (rawFirst as DegradationFlags)
-						: undefined;
-					if (snippetFlags) {
-						if (snippetFlags.regexFallback) listFlags.regexFallback = true;
-						if (snippetFlags.budgetExceeded) listFlags.budgetExceeded = true;
-						if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
+					if (!isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object") {
+						Object.assign(snippetFlags, rawFirst as DegradationFlags);
 					}
+					if (snippetFlags.regexFallback) listFlags.regexFallback = true;
+					if (snippetFlags.budgetExceeded) {
+						listFlags.budgetExceeded = true;
+						snippetBudgetExceeded = true;
+					}
+					if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
 					if (!first) return row;
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
 				});
+				// Belt-and-suspenders: the shared deadline may expire without the matcher setting out flags.
+				if (withOutput && Date.now() > regexBudget.deadlineMs) {
+					listFlags.budgetExceeded = true;
+					snippetBudgetExceeded = true;
+				}
 				const header =
 					`id | ec | lines (out/err) | purpose` +
-					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}`;
+					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
+					`${snippetBudgetExceeded ? "; partial snippets" : ""}`;
 				return textResult(bounder.boundContext([header, ...rows].join("\n")), {
 					count: calls.length,
 					...(matchResult

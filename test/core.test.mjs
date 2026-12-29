@@ -844,6 +844,8 @@ test("db: isNativeSafeRegex screens common patterns and rejects catastrophic one
 	const rejected = [
 		"(a+)+b", ".*.*.*b", "a+a+a+a+a+a+a+a+b", "a{1,100}a{1,100}.*b",
 		"(?:(a|aa))+b", "(a|aa)+b",
+		"^([A-z]|[\\-`])+b", "^([A-\u0130]|[j-z])+b",
+		"a.*b|c", "$|(?:a|b)[^b].*\\s",
 	];
 	for (const pattern of approved) {
 		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
@@ -853,6 +855,56 @@ test("db: isNativeSafeRegex screens common patterns and rejects catastrophic one
 		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
 		assert.equal(makePatternMatcher({ pattern }).engine, "nfa", pattern);
 	}
+});
+
+test("db: native screen over-approximates class first sets for ranges and non-ASCII atoms", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_class_first";
+	database.createCall(callRec(id));
+	const line = "_".repeat(65000);
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: line }]);
+	const patterns = ["^([A-z]|[\\-`])+b", "^([A-\u0130]|[j-z])+b"];
+	for (const pattern of patterns) {
+		assert.equal(isNativeSafeRegex(pattern), false, pattern);
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), false, pattern);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 300, `${pattern} on a 65k adversarial line took ${elapsed}ms`);
+		assert.deepEqual(database.getLines(id, { pattern }).lines, [], pattern);
+		assert.equal(matcher("___b"), true, pattern);
+	}
+	// Common ASCII range classes that are not ambiguous still stay on the native fast path.
+	assert.equal(makePatternMatcher({ pattern: "CANARY-[0-9]{3}" }).engine, "native");
+	assert.equal(makePatternMatcher({ pattern: "[A-z]" }).engine, "native");
+});
+
+test("db: heavy quantifiers in any top-level alternative cannot bypass the native screen", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_alt_heavy";
+	database.createCall(callRec(id));
+	const cases = [
+		["a.*b|c", "a".repeat(60000), false],
+		["$|(?:a|b)[^b].*\\s", "a".repeat(60000), true],
+	];
+	cases.forEach(([pattern, line], i) => {
+		database.appendLines(id, [{ seq: i + 1, stream: "stdout", line_no: i + 1, text: line }]);
+	});
+	for (const [pattern, line, expected] of cases) {
+		assert.equal(isNativeSafeRegex(pattern), false, pattern);
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), expected, pattern);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 300, `${pattern} on a 60k adversarial line took ${elapsed}ms`);
+	}
+	assert.deepEqual(database.getLines(id, { pattern: "a.*b|c" }).lines, []);
+	// `$` alone matches the end of every line, so both lines match (NFA agrees with JS RegExp).
+	assert.equal(database.getLines(id, { pattern: "$|(?:a|b)[^b].*\\s" }).matched_count, 2);
 });
 
 test("db: native fast path scans 50k absent-pattern lines quickly with exact JS semantics", (t) => {
@@ -946,6 +998,34 @@ test("db: findFirstMatch streams with a bounded per-call scan and returns the fi
 	assert.equal(database.findFirstMatch(late, { pattern: "LATE-MATCH" }), undefined);
 	assert.equal(database.findFirstMatch(early), undefined);
 	assert.equal(database.findFirstMatch("missing-call", { pattern: "FIRST-MATCH" }), undefined);
+});
+
+test("db: findFirstMatch optional out reports regexFallback and budgetExceeded", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
+	const id = "20260110_100000_000_firstmatch_out";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "needle in line" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "needle[ literal" },
+	]);
+
+	const normalOut = {};
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" }, undefined, normalOut)?.line_no, 1);
+	assert.deepEqual(normalOut, { regexFallback: false, budgetExceeded: false });
+
+	const fallbackOut = {};
+	assert.equal(database.findFirstMatch(id, { pattern: "needle[" }, undefined, fallbackOut)?.line_no, 2);
+	assert.deepEqual(fallbackOut, { regexFallback: true, budgetExceeded: false });
+
+	const expired = createRegexBudget(0);
+	expired.deadlineMs = Date.now() - 1;
+	const expiredOut = {};
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" }, expired, expiredOut), undefined);
+	assert.deepEqual(expiredOut, { regexFallback: false, budgetExceeded: true });
+	// Existing 3-arg callers remain unaffected.
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" }, expired), undefined);
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" })?.line_no, 1);
 });
 
 test("db: nested-quantifier regex patterns evaluate quickly across matcher and DB APIs", (t) => {
@@ -1107,6 +1187,7 @@ test("db: NFA matcher parity with JS RegExp on representative patterns", () => {
 		"\\.", "a\\+b", "a\\[b", "a\\]b", "a{1,3}?a{1,3}?b", "((a|b)+c)+d",
 		"^[A-Za-z0-9_]+$", "[\\d\\s]+", "a\\0b", "\u00e9+", "a$", "[]", "[^]",
 		"[A-z]", "a\\x62", "a\\u0062", "[]]", "[^]]", "[\\d-a]", "i", "\\u0130",
+		"^([A-z]|[\\-`])+b", "^([A-\u0130]|[j-z])+b", "a.*b|c", "$|(?:a|b)[^b].*\\s",
 	];
 	for (const pattern of patterns) {
 		const re = new RegExp(pattern, "i");

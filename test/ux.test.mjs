@@ -1058,3 +1058,36 @@ test("list header discloses degradation flags alongside [scan capped]", async ()
 		dbModule.ToolCallsDB.prototype.listCallsWithMatches = original;
 	}
 });
+
+test("LLM budget expiry and list degradation stay loudly disclosed within the context cap", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
+		purpose: "ux-budget-disclosure",
+	});
+	assert.equal(seeded.isError, undefined);
+	const realNow = Date.now;
+	let ticks = 0;
+	Date.now = () => realNow() + ++ticks * 1000;
+	try {
+		const llmCtx = makeCtx(env.pi);
+		const answered = await callTool(
+			"query",
+			{ id: seeded.details.id, question: "What happened?", pattern: "(?:a|aa){400}b" },
+			llmCtx.ctx,
+		);
+		assert.equal(answered.isError, undefined);
+		assert.equal(answered.details.budgetExceeded, true);
+		assert.equal(answered.structuredContent.budgetExceeded, true);
+		assert.match(textOf(answered).split("\n")[0], /regex budget exceeded — partial results/);
+		assert.match(llmCtx.completeCalls[0].context.messages[0].content, /regex_budget_exceeded: true/);
+		assertBoundedResult(textOf(answered));
+
+		const listed = await callTool("list", { output_pattern: "a+", filter: "ux-budget-disclosure" });
+		assert.equal(listed.isError, undefined);
+		assert.equal(listed.details.budgetExceeded, true);
+		assert.match(textOf(listed).split("\n")[0], /regex budget exceeded — partial results/);
+		assertBoundedResult(textOf(listed));
+	} finally {
+		Date.now = realNow;
+	}
+});

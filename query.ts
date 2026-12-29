@@ -106,6 +106,12 @@ export interface QueryLlmResult {
 	model: string;
 	selectionNote: string;
 	usage?: unknown;
+	/** True when an invalid/unsupported regex fell back to literal substring matching. */
+	regexFallback?: boolean;
+	/** True when the regex scan budget expired and only partial lines were provided. */
+	budgetExceeded?: boolean;
+	/** True when input was truncated before matching. */
+	inputTruncated?: boolean;
 }
 
 /** Concise, accurate statement of which lines reached the ephemeral model and why. */
@@ -116,6 +122,9 @@ export function buildSelectionNote(opts: {
 	callTruncated: boolean;
 	filtered: boolean;
 	charClipped?: boolean;
+	regexFallback?: boolean;
+	budgetExceeded?: boolean;
+	inputTruncated?: boolean;
 }): string {
 	const { selectedLines, matchedCount, totalLines, callTruncated, filtered, charClipped = false } = opts;
 	let note: string;
@@ -132,6 +141,9 @@ export function buildSelectionNote(opts: {
 	}
 	if (charClipped) note += "; line text was clipped to fit the character budget";
 	if (callTruncated) note += "; stored output was capped during capture (incomplete)";
+	if (opts.regexFallback) note += "; invalid regex treated as literal substring";
+	if (opts.budgetExceeded) note += "; regex budget exceeded — partial results";
+	if (opts.inputTruncated) note += "; input truncated";
 	return note;
 }
 
@@ -281,6 +293,11 @@ export async function queryLlm(
 	if (pattern) lineFilter.pattern = pattern;
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
+	const flags = {
+		...(lineResult.regexFallback ? { regexFallback: true } : {}),
+		...(lineResult.budgetExceeded ? { budgetExceeded: true } : {}),
+		...(lineResult.inputTruncated ? { inputTruncated: true } : {}),
+	};
 	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
 	const selected = window.lines;
 	const filtered = Boolean(pattern || (stream && stream !== "both"));
@@ -291,6 +308,7 @@ export async function queryLlm(
 		callTruncated: Boolean(call.truncated),
 		filtered,
 		charClipped: window.clipped,
+		...flags,
 	});
 
 	const metadata = [
@@ -305,6 +323,9 @@ export async function queryLlm(
 	if (pattern) metadata.push(`pattern: ${clipText(pattern, 200)}`);
 	if (stream) metadata.push(`stream: ${stream}`);
 	if (call.truncated) metadata.push("output_capped: true");
+	if (flags.regexFallback) metadata.push("regex_fallback: true (invalid regex treated as literal substring)");
+	if (flags.budgetExceeded) metadata.push("regex_budget_exceeded: true (partial results)");
+	if (flags.inputTruncated) metadata.push("input_truncated: true");
 	const content = [
 		metadata.join("\n"),
 		"--- output ---",
@@ -374,5 +395,5 @@ export async function queryLlm(
 		});
 	}
 	record(text, response?.errorMessage);
-	return { text, linesProvided: selected.length, model: modelLabel, selectionNote, usage };
+	return { text, linesProvided: selected.length, model: modelLabel, selectionNote, usage, ...flags };
 }

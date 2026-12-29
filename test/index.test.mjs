@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readdirSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -1321,4 +1322,160 @@ test("query around mode reports up to 200 matched_line_nos", async () => {
 	assert.equal(res.structuredContent.matched_line_nos.length, 120);
 	assert.deepEqual(res.structuredContent.matched_line_nos.slice(0, 3), [1, 2, 3]);
 	assert.equal(res.structuredContent.shown_line_nos.length, 120);
+});
+
+test("query LLM mode discloses budget expiry from a heavy NFA pattern in text, details, and structuredContent", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
+		purpose: "llm-budget-seed",
+	});
+	const id = seeded.details.id;
+	// Force the getLines regex budget to expire deterministically on the heavy NFA pattern.
+	const realNow = Date.now;
+	let ticks = 0;
+	Date.now = () => realNow() + ++ticks * 1000;
+	try {
+		const local = makeCtx(env.pi);
+		const res = await callTool(
+			"query",
+			{ id, question: "What failed?", pattern: "(?:a|aa){400}b" },
+			local.ctx,
+		);
+		assert.equal(res.isError, undefined);
+		assert.equal(res.details.budgetExceeded, true);
+		assert.equal(res.structuredContent.budgetExceeded, true);
+		assert.match(textOf(res), /regex budget exceeded — partial results/);
+		assert.match(res.details.selectionNote, /regex budget exceeded — partial results/);
+		assert.match(local.completeCalls[0].context.messages[0].content, /regex_budget_exceeded: true/);
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test("list discloses shared budget expiry during the snippet phase instead of silently dropping matches", async () => {
+	await callTool("execute", {
+		command: "printf 'SNIPPET-CANARY\\n'",
+		purpose: "snippet-budget-seed",
+	});
+	const realNow = Date.now;
+	let extraMs = 0;
+	Date.now = () => realNow() + extraMs;
+	const originalList = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
+	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
+		const result = originalList.call(this, opts);
+		// Scan phase succeeded within budget; expire the shared deadline before snippets run.
+		assert.equal(result.budgetExceeded, false);
+		assert.equal(result.calls.length, 1);
+		extraMs = 1000;
+		return result;
+	};
+	try {
+		const listed = await callTool("list", {
+			output_pattern: "SNIPPET-CANARY",
+			filter: "snippet-budget-seed",
+		});
+		assert.equal(listed.isError, undefined);
+		assert.equal(listed.details.count, 1);
+		assert.equal(listed.details.budgetExceeded, true);
+		const header = textOf(listed).split("\n")[0];
+		assert.match(header, /regex budget exceeded — partial results/);
+		assert.match(header, /partial snippets/);
+	} finally {
+		dbModule.ToolCallsDB.prototype.listCallsWithMatches = originalList;
+		Date.now = realNow;
+	}
+});
+
+test("list merges snippetFlags passed as findFirstMatch's 4th argument", async () => {
+	await callTool("execute", {
+		command: "printf 'FLAG-CANARY\\n'",
+		purpose: "snippet-flags-seed",
+	});
+	const originalFindFirstMatch = dbModule.ToolCallsDB.prototype.findFirstMatch;
+	let passedOut;
+	dbModule.ToolCallsDB.prototype.findFirstMatch = function (_callId, _filter, _budget, out) {
+		passedOut = out;
+		if (out) {
+			out.regexFallback = true;
+			out.budgetExceeded = true;
+		}
+		return undefined;
+	};
+	try {
+		const listed = await callTool("list", {
+			output_pattern: "FLAG-CANARY",
+			filter: "snippet-flags-seed",
+		});
+		assert.ok(passedOut && typeof passedOut === "object", "findFirstMatch must receive out as 4th arg");
+		assert.equal(listed.details.count, 1);
+		assert.equal(listed.details.regexFallback, true);
+		assert.equal(listed.details.budgetExceeded, true);
+		const header = textOf(listed).split("\n")[0];
+		assert.match(header, /invalid regex treated as literal substring/);
+		assert.match(header, /regex budget exceeded — partial results/);
+		assert.match(header, /partial snippets/);
+	} finally {
+		dbModule.ToolCallsDB.prototype.findFirstMatch = originalFindFirstMatch;
+	}
+});
+
+test("execute script_path passes canonical realpaths to runCommand to close the TOCTOU gap", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	const linkDir = join(dir, "toctou-scripts");
+	mkdirSync(linkDir, { recursive: true });
+	const target = join(linkDir, "target.sh");
+	const link = join(linkDir, "link.sh");
+	writeFileSync(target, "echo canonical-script-ok\n");
+	symlinkSync(target, link);
+
+	let captured;
+	const jitiWithCapture = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				generateCallId: runnerModule.generateCallId,
+				runCommand: async (opts) => {
+					captured = { scriptPath: opts.scriptPath, cwd: opts.cwd, command: opts.command };
+					return runnerModule.runCommand(opts);
+				},
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithCapture = (await jitiWithCapture.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithCapture(isolated.pi);
+	try {
+		const res = await isolated.tools.get("execute").execute(
+			"call-toctou",
+			{ script_path: link, purpose: "toctou-canonical" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		assert.equal(res.isError, undefined);
+		assert.match(textOf(res), /canonical-script-ok/);
+		assert.equal(captured.scriptPath, realpathSync(link), "runner must receive the canonical script path");
+		assert.equal(captured.cwd, realpathSync(dir), "runner must receive the canonical cwd");
+		assert.equal(captured.command, `[script:${link}]`, "stored display command keeps the resolved path");
+		await fire("session_shutdown");
+		const check = new DatabaseSync(dbPath);
+		try {
+			const row = check.prepare("SELECT command FROM calls WHERE id = ?").get(res.details.id);
+			assert.equal(row.command, `[script:${link}]`);
+		} finally {
+			check.close();
+		}
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+	// realCwd === "/" makes containment vacuous, so reject conservatively.
+	const fromRoot = await callTool("execute", { cwd: "/", script_path: link });
+	assert.equal(fromRoot.isError, true);
+	assert.equal(fromRoot.details.reason, "outside_cwd");
+	assert.match(textOf(fromRoot), /script_path must resolve inside cwd/);
 });
