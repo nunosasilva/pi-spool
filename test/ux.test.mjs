@@ -245,8 +245,8 @@ test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipel
 	assert.equal(bigFailure.details.inline, false);
 	const bigText = textOf(bigFailure);
 	assert.match(bigText, /preview stderr \(first 5\):/);
-	assert.match(bigText, /preview stderr \(last 10\):/);
-	assert.match(bigText, /preview stdout \(last 5\):/);
+	assert.match(bigText, /preview stderr \(additional last 10\):/);
+	assert.match(bigText, /preview stdout \(additional last 5\):/);
 	assert.match(bigText, /\[stderr:1\] err1/);
 	assert.match(bigText, /\[stderr:30\] err30/);
 	assert.match(bigText, /\[stdout:20\] out20/);
@@ -295,8 +295,9 @@ test("query mode errors returns all stderr plus stdout head/tail with explicit p
 	assert.equal(errors.details.mode, "errors");
 	assert.match(
 		textOf(errors),
-		/showing \d+ lines \(all stderr \+ first 10\/last 10 stdout\) of \d+ matched \(42 total\)/,
+		/showing 32 lines \(12 of 12 stderr; 20 of 20 stdout head\/tail\) of 42 matched \(42 total\); truncated/,
 	);
+	assert.equal(textOf(errors).includes("all stderr +"), false);
 	const lines = numberedLines(textOf(errors));
 	assert.equal(lines.filter((line) => line.startsWith("[stderr:")).length, 12);
 	assert.equal(lines.some((line) => line === "[stderr:1] err1"), true);
@@ -367,7 +368,7 @@ test("query LLM mode reports accurate selection policy for all lines, subsets, f
 	assert.ok(subset.details.linesProvided < 300);
 	assert.match(
 		subset.details.selectionNote,
-		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown$/,
+		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown; line text was clipped to fit the character budget$/,
 	);
 	assert.match(textOf(subset), /not all stored lines were shown/);
 	assert.match(
@@ -397,4 +398,140 @@ test("query LLM mode reports accurate selection policy for all lines, subsets, f
 		cappedAnswer.details.selectionNote,
 		"all 3 stored lines provided; stored output was capped during capture (incomplete)",
 	);
+});
+
+test("execute EC mismatch deduplicates tail lines by id and omits fully covered tails", async () => {
+	// Compact stub (30 stdout lines) with only 4 stderr lines (<= preview 5):
+	// the stderr tail is fully covered by the preview, so no tail section is emitted.
+	const covered = await callTool("execute", {
+		command:
+			'i=1; while [ "$i" -le 30 ]; do echo "o$i"; i=$((i+1)); done; ' +
+			"printf 'e1\\ne2\\ne3\\ne4\\n' >&2; exit 1",
+		purpose: "ux-tail-dedup-covered",
+	});
+	assert.equal(covered.details.matched, false);
+	assert.equal(covered.details.inline, false);
+	const coveredText = textOf(covered);
+	assert.match(coveredText, /preview stderr \(first 5\):/);
+	assert.match(coveredText, /preview stdout \(additional last 5\):/);
+	assert.equal(coveredText.includes("preview stderr (additional last"), false);
+	assert.equal(coveredText.includes("preview stderr (last "), false);
+	for (const line of numberedLines(coveredText)) {
+		const key = line.split("]")[0] + "]";
+		assert.equal(
+			coveredText.split(key).length - 1,
+			1,
+			`${key} should appear exactly once in ${coveredText}`,
+		);
+	}
+
+	// Partial overlap: preview 5, 8 stderr lines (tail 8 -> 3 additional),
+	// and 6 stdout lines (tail 5 -> 1 additional).
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+	await fire("session_shutdown");
+	try {
+		const partial = await callTool("execute", {
+			command:
+				'i=1; while [ "$i" -le 6 ]; do echo "o$i"; i=$((i+1)); done; ' +
+				'i=1; while [ "$i" -le 8 ]; do echo "e$i" >&2; i=$((i+1)); done; exit 1',
+			purpose: "ux-tail-dedup-partial",
+		});
+		assert.equal(partial.details.matched, false);
+		assert.equal(partial.details.inline, false);
+		const partialText = textOf(partial);
+		assert.match(partialText, /preview stderr \(additional last 3\):/);
+		assert.match(partialText, /preview stdout \(additional last 1\):/);
+		assert.match(partialText, /\[stderr:6\] e6\n\[stderr:7\] e7\n\[stderr:8\] e8/);
+		assert.match(partialText, /\[stdout:6\] o6/);
+		const seen = new Set(numberedLines(partialText));
+		assert.equal(seen.size, numberedLines(partialText).length, "no duplicate numbered lines");
+		assert.equal(partialText.split("[stderr:5] e5").length - 1, 1, "overlapping tail line must not repeat");
+		assert.equal(partialText.split("[stdout:5] o5").length - 1, 1, "overlapping tail line must not repeat");
+	} finally {
+		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+	}
+});
+
+test("query mode errors states actual policy for huge stderr, limits, and stream/pattern filters", async () => {
+	const seeded = await callTool("execute", {
+		command:
+			'i=1; while [ "$i" -le 300 ]; do echo "err$i" >&2; i=$((i+1)); done; ' +
+			'i=1; while [ "$i" -le 40 ]; do echo "out$i"; i=$((i+1)); done; exit 1',
+		expected_ec: 1,
+		purpose: "ux-errors-huge-stderr",
+	});
+	const id = seeded.details.id;
+	assert.equal(seeded.details.matched, true);
+
+	const errors = await callTool("query", { id, mode: "errors" });
+	const errText = textOf(errors);
+	assert.equal(errors.details.showing, 200);
+	assert.match(
+		errText,
+		/showing 200 lines \(180 of 300 stderr; 20 of 20 stdout head\/tail\) of 340 matched \(340 total\); stderr capped \(first 90 and last 90 of 300 shown; middle omitted\); truncated/,
+	);
+	assert.equal(errText.includes("all stderr +"), false);
+	const errLines = numberedLines(errText);
+	assert.ok(errLines.includes("[stderr:1] err1"), "first stderr line must be preserved");
+	assert.ok(errLines.includes("[stderr:90] err90"), "first half of stderr cap ends at 90");
+	assert.ok(errLines.includes("[stderr:211] err211"), "last half of stderr cap starts at 211");
+	assert.ok(errLines.includes("[stderr:300] err300"), "last stderr line must be preserved");
+	assert.equal(errLines.includes("[stderr:150] err150"), false, "middle stderr must be omitted");
+	assert.ok(errLines.includes("[stdout:1] out1"));
+	assert.ok(errLines.includes("[stdout:40] out40"));
+
+	const limited = await callTool("query", { id, mode: "errors", limit: 10 });
+	const limitedText = textOf(limited);
+	assert.equal(limited.details.showing, 10);
+	assert.match(
+		limitedText,
+		/showing 10 lines \(5 of 300 stderr; 5 of 20 stdout head\/tail\) of 340 matched \(340 total\); stderr capped \(first 2 and last 3 of 300 shown; middle omitted\); stdout head\/tail partly omitted due to line cap; truncated/,
+	);
+	assert.ok(numberedLines(limitedText).includes("[stderr:1] err1"));
+	assert.ok(numberedLines(limitedText).includes("[stderr:300] err300"));
+
+	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	const stderrOnlyText = textOf(stderrOnly);
+	assert.equal(stderrOnly.details.showing, 200);
+	assert.match(
+		stderrOnlyText,
+		/showing 200 lines \(200 of 300 stderr\) of 300 matched \(340 total\); stderr capped \(first 100 and last 100 of 300 shown; middle omitted\); truncated/,
+	);
+	assert.equal(stderrOnlyText.includes("stdout head/tail"), false);
+
+	const filtered = await callTool("query", { id, mode: "errors", stream: "stderr", pattern: "^err(1|300)$" });
+	assert.equal(filtered.details.showing, 2);
+	assert.match(
+		textOf(filtered),
+		/showing 2 lines \(2 of 2 stderr\) of 2 matched \(340 total\)/,
+	);
+});
+
+test("execute no-match note ignores # comments and respects ;/&&/|| boundaries", async () => {
+	const noNote = [
+		"false # | grep",
+		"false #grep | grep nomatch",
+		"grep nomatch; echo done; exit 3",
+		"echo 'a # | grep'; exit 2",
+	];
+	for (const command of noNote) {
+		const res = await callTool("execute", { command });
+		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
+		assert.equal(textOf(res).includes("final pipeline stage"), false, `false note for ${command}`);
+	}
+
+	const withNote = [
+		["false; echo hi | grep nomatch", "grep"],
+		["false && grep nomatch", "grep"],
+		["false || grep nomatch", "grep"],
+		["echo foo#bar | grep nomatch", "grep"],
+	];
+	for (const [command, stage] of withNote) {
+		const res = await callTool("execute", { command });
+		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
+		assert.match(
+			textOf(res),
+			new RegExp(`Note: final pipeline stage is ${stage}; a nonzero EC can mean "no match" rather than an error\\.`),
+		);
+	}
 });

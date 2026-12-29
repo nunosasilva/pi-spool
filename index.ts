@@ -29,7 +29,8 @@ const NO_MATCH_STAGES = new Set(["grep", "egrep", "fgrep", "rg", "test", "["]);
 function noMatchPipelineStage(command: string): string | undefined {
 	let quote: string | undefined;
 	let escaped = false;
-	let start = 0;
+	let stageStart = 0;
+	let end = command.length;
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
 		if (escaped) {
@@ -48,15 +49,30 @@ function noMatchPipelineStage(command: string): string | undefined {
 			quote = ch;
 			continue;
 		}
+		// Unquoted # at the start of a word begins a shell comment: nothing after it runs.
+		if (ch === "#" && (i === 0 || /[\s;|&()]/.test(command[i - 1]))) {
+			end = i;
+			break;
+		}
+		if (ch === ";") {
+			stageStart = i + 1;
+			continue;
+		}
+		if (ch === "&" && command[i + 1] === "&") {
+			i++;
+			stageStart = i + 1;
+			continue;
+		}
 		if (ch === "|") {
 			if (command[i + 1] === "|") {
 				i++;
+				stageStart = i + 1;
 				continue;
 			}
-			start = i + 1;
+			stageStart = i + 1;
 		}
 	}
-	let tokens = command.slice(start).trim().split(/\s+/).filter(Boolean);
+	let tokens = command.slice(stageStart, end).trim().split(/\s+/).filter(Boolean);
 	while (tokens.length > 0) {
 		const head = tokens[0].replace(/^!/, "");
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || ["command", "env", "nohup", "exec"].includes(head)) {
@@ -102,25 +118,36 @@ function truncate(text: string, max: number): string {
 }
 
 /** Clip individual formatted lines and the total text so results never flood main context. */
-function boundContext(text: string): string {
-	const clipLine = (line: string): string =>
-		line.length <= MAX_CONTEXT_LINE_CHARS
-			? line
-			: `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
+function boundContextDetailed(text: string): { text: string; clipped: boolean } {
+	let clipped = false;
+	const clipLine = (line: string): string => {
+		if (line.length <= MAX_CONTEXT_LINE_CHARS) return line;
+		clipped = true;
+		return `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
+	};
 	let acc = "";
 	for (const line of text.split("\n").map(clipLine)) {
 		const candidate = acc ? `${acc}\n${line}` : line;
 		if (candidate.length + RESULT_CLIP_NOTE.length + 1 > MAX_CONTEXT_CHARS) {
-			return acc ? `${acc}\n${RESULT_CLIP_NOTE}` : RESULT_CLIP_NOTE;
+			clipped = true;
+			return { text: acc ? `${acc}\n${RESULT_CLIP_NOTE}` : RESULT_CLIP_NOTE, clipped };
 		}
 		acc = candidate;
 	}
-	return acc;
+	return { text: acc, clipped };
+}
+
+function boundContext(text: string): string {
+	return boundContextDetailed(text).text;
 }
 
 /** Bound formatted line output using the shared formatLines output. */
 function boundFormattedLines(lines: LineRecord[]): string {
 	return boundContext(formatLines(lines));
+}
+
+function boundFormattedLinesDetailed(lines: LineRecord[]): { text: string; clipped: boolean } {
+	return boundContextDetailed(formatLines(lines));
 }
 
 function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
@@ -154,7 +181,7 @@ const queryParameters = Type.Object({
 				Type.Literal("summary"),
 				Type.Literal("llm"),
 			],
-			{ description: "Deterministic mode (default lines; errors = all stderr + stdout head/tail), or llm for an ephemeral model answer" },
+			{ description: "Deterministic mode (default lines; errors = stderr head/tail and stdout head/tail), or llm for an ephemeral model answer" },
 		),
 	),
 	pattern: Type.Optional(
@@ -221,7 +248,7 @@ function deterministicQuery(
 		limit?: number;
 		offset?: number;
 	},
-): { call: ReturnType<ToolCallsDB["getCall"]>; result: LineQueryResult } | { error: string } {
+): { call: ReturnType<ToolCallsDB["getCall"]>; result: LineQueryResult; policy?: string } | { error: string } {
 	const call = db.getCall(params.id);
 	if (!call) return { error: `Call not found: ${params.id}` };
 	const maxLines = Math.max(1, Math.min(params.limit ?? config.maxQueryLines, config.maxQueryLines));
@@ -251,6 +278,7 @@ function deterministicQuery(
 	}
 
 	let result: LineQueryResult;
+	let errorPolicy: string | undefined;
 
 	if (mode === "tail") {
 		result = db.getLines(call.id, {
@@ -270,18 +298,45 @@ function deterministicQuery(
 		});
 	} else if (mode === "errors") {
 		const all = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex });
-		const collected = new Map<number, LineRecord>();
-		// All stderr first (up to maxLines), then head/tail of stdout if budget remains.
-		for (const line of all.lines) {
-			if (collected.size >= maxLines) break;
-			if (line.stream === "stderr") collected.set(line.id, line);
-		}
+		const stderr = all.lines.filter((line) => line.stream === "stderr");
 		const stdout = stream === "stderr" ? [] : all.lines.filter((line) => line.stream === "stdout");
-		for (const line of [...stdout.slice(0, ERROR_MODE_HEAD), ...stdout.slice(-ERROR_MODE_TAIL)]) {
+		const stdoutCandidates = [
+			...new Map(
+				[...stdout.slice(0, ERROR_MODE_HEAD), ...stdout.slice(-ERROR_MODE_TAIL)].map((line) => [line.id, line]),
+			).values(),
+		];
+		// Reserve room for stdout head/tail (up to half the budget) so huge stderr never hides both ends.
+		const stdoutReserve = Math.min(stdoutCandidates.length, Math.floor(maxLines / 2), ERROR_MODE_HEAD + ERROR_MODE_TAIL);
+		const stderrCap = maxLines - stdoutReserve;
+		const errHeadCount = Math.min(stderr.length, Math.floor(stderrCap / 2));
+		const errTailCount = Math.min(stderr.length - errHeadCount, stderrCap - errHeadCount);
+		const selectedStderr = stderr.length <= stderrCap
+			? stderr
+			: [...stderr.slice(0, errHeadCount), ...stderr.slice(stderr.length - errTailCount)];
+		const collected = new Map<number, LineRecord>(selectedStderr.map((line) => [line.id, line]));
+		for (const line of stdoutCandidates) {
 			if (collected.size >= maxLines) break;
 			collected.set(line.id, line);
 		}
 		const lines = [...collected.values()].sort((a, b) => a.seq - b.seq || a.id - b.id);
+		const selectedIds = new Set(lines.map((line) => line.id));
+		const stderrShown = selectedStderr.filter((line) => selectedIds.has(line.id)).length;
+		const stdoutShown = stdoutCandidates.filter((line) => selectedIds.has(line.id)).length;
+		const caveats: string[] = [];
+		if (stderr.length > stderrCap) {
+			caveats.push(
+				`stderr capped (first ${errHeadCount} and last ${errTailCount} of ${stderr.length} shown; middle omitted)`,
+			);
+		}
+		if (stdoutCandidates.length > stdoutShown) {
+			caveats.push("stdout head/tail partly omitted due to line cap");
+		}
+		const policyParts = [`${stderrShown} of ${stderr.length} stderr`];
+		if (stream !== "stderr") policyParts.push(`${stdoutShown} of ${stdoutCandidates.length} stdout head/tail`);
+		errorPolicy =
+			`showing ${lines.length} lines (${policyParts.join("; ")}) of ${all.matched_count} matched (${all.total_lines} total)` +
+			(caveats.length ? `; ${caveats.join("; ")}` : "") +
+			(lines.length < all.matched_count ? "; truncated" : "");
 		result = {
 			lines,
 			matched_count: all.matched_count,
@@ -336,7 +391,7 @@ function deterministicQuery(
 			offset: params.offset,
 		});
 	}
-	return { call, result };
+	return { call, result, ...(errorPolicy !== undefined ? { policy: errorPolicy } : {}) };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -379,7 +434,7 @@ export default function (pi: ExtensionAPI) {
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
 				const preview = Math.min(Math.max(0, config.previewLines), 50);
-				const inlineOutput =
+				const rawInlineEligible =
 					dbErrorMessage === undefined &&
 					!run.truncated &&
 					run.stdoutLines + run.stderrLines <= config.inlineLineThreshold &&
@@ -390,30 +445,56 @@ export default function (pi: ExtensionAPI) {
 					`lines: stdout ${run.stdoutLines}, stderr ${run.stderrLines}; bytes: stdout ${run.stdoutBytes}, stderr ${run.stderrBytes}`,
 					`duration: ${run.durationMs}ms${run.truncated ? "; truncated" : ""}${run.killed ? "; killed" : ""}${run.timedOut ? "; timed out" : ""}`,
 				];
+				const inlineBody = rawInlineEligible
+					? boundFormattedLinesDetailed(db.getLines(id).lines)
+					: { text: "", clipped: true };
+				const inlineStub = rawInlineEligible
+					? [
+							...parts,
+							`(full output included inline; also stored in SQLite as ID ${run.id})`,
+							...(inlineBody.text ? [inlineBody.text] : []),
+							`Hint: full output is in SQLite (no query needed here); use query with id "${run.id}" for filtered views or question "..." for an ephemeral LLM answer.`,
+						].join("\n")
+					: "";
+				const inlineBound = rawInlineEligible ? boundContextDetailed(inlineStub) : undefined;
+				const inlineOutput = Boolean(
+					rawInlineEligible && inlineBound && !inlineBody.clipped && !inlineBound.clipped,
+				);
 				if (inlineOutput) {
-					const full = boundFormattedLines(db.getLines(id).lines);
 					parts.push(`(full output included inline; also stored in SQLite as ID ${run.id})`);
-					if (full) parts.push(full);
+					if (inlineBody.text) parts.push(inlineBody.text);
 					parts.push(
 						`Hint: full output is in SQLite (no query needed here); use query with id "${run.id}" for filtered views or question "..." for an ephemeral LLM answer.`,
 					);
 				} else {
-					const outPreview = preview > 0
-						? boundFormattedLines(db.getLines(id, { stream: "stdout", limit: preview }).lines)
-						: "";
-					const errPreview = preview > 0
-						? boundFormattedLines(db.getLines(id, { stream: "stderr", limit: preview }).lines)
-						: "";
-					const errTail = !run.matched
-						? boundFormattedLines(db.getLines(id, { stream: "stderr", tail: MISMATCH_STDERR_TAIL }).lines)
-						: "";
-					const outTail = !run.matched
-						? boundFormattedLines(db.getLines(id, { stream: "stdout", tail: MISMATCH_STDOUT_TAIL }).lines)
-						: "";
+					const outPreviewLines = preview > 0 ? db.getLines(id, { stream: "stdout", limit: preview }).lines : [];
+					const errPreviewLines = preview > 0 ? db.getLines(id, { stream: "stderr", limit: preview }).lines : [];
+					const outPreviewIds = new Set(outPreviewLines.map((line) => line.id));
+					const errPreviewIds = new Set(errPreviewLines.map((line) => line.id));
+					const errAdditionalLines = !run.matched
+						? db.getLines(id, { stream: "stderr", tail: MISMATCH_STDERR_TAIL }).lines.filter(
+								(line) => !errPreviewIds.has(line.id),
+							)
+						: [];
+					const outAdditionalLines = !run.matched
+						? db.getLines(id, { stream: "stdout", tail: MISMATCH_STDOUT_TAIL }).lines.filter(
+								(line) => !outPreviewIds.has(line.id),
+							)
+						: [];
+					const outPreview = boundFormattedLines(outPreviewLines);
+					const errPreview = boundFormattedLines(errPreviewLines);
 					if (outPreview) parts.push(`preview stdout (first ${preview}):\n${outPreview}`);
 					if (errPreview) parts.push(`preview stderr (first ${preview}):\n${errPreview}`);
-					if (errTail && errTail !== errPreview) parts.push(`preview stderr (last ${MISMATCH_STDERR_TAIL}):\n${errTail}`);
-					if (outTail && outTail !== outPreview) parts.push(`preview stdout (last ${MISMATCH_STDOUT_TAIL}):\n${outTail}`);
+					if (errAdditionalLines.length > 0) {
+						parts.push(
+							`preview stderr (additional last ${errAdditionalLines.length}):\n${boundFormattedLines(errAdditionalLines)}`,
+						);
+					}
+					if (outAdditionalLines.length > 0) {
+						parts.push(
+							`preview stdout (additional last ${outAdditionalLines.length}):\n${boundFormattedLines(outAdditionalLines)}`,
+						);
+					}
 					parts.push(
 						`Hint: full output is in SQLite. Use query with id "${run.id}" for exact lines (pattern/errors/head/tail/around) or question "..." for an ephemeral LLM answer.`,
 					);
@@ -462,7 +543,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Inspect stored command output by ID: exact line filters or ephemeral LLM question",
 		promptGuidelines: [
 			"Use query with an ID from execute or list to inspect stored output without loading full command output into context.",
-			"Prefer deterministic query modes (errors, pattern, stream, head, tail, around, lines) for exact lines; use mode errors for all stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
+			"Prefer deterministic query modes (errors, pattern, stream, head, tail, around, lines) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
@@ -530,9 +611,8 @@ export default function (pi: ExtensionAPI) {
 				if ("error" in out) return errorResult(boundContext(out.error));
 				const { call, result } = out;
 				if (!call) return errorResult(`Call not found: ${params.id}`);
-				const selectionLine = (params.mode ?? "lines") === "errors"
-					? `showing ${result.lines.length} lines (all stderr + first ${ERROR_MODE_HEAD}/last ${ERROR_MODE_TAIL} stdout) of ${result.matched_count} matched (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`
-					: `showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
+				const selectionLine = out.policy ??
+					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
 				const header = [
 					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 					selectionLine,

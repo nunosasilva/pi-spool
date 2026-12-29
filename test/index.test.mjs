@@ -125,12 +125,17 @@ function textOf(result) {
 	return result.content.map((part) => part.text).join("\n");
 }
 
+const numberedLines = (text) => text.split("\n").filter((line) => /^\[(stdout|stderr):\d+\] /.test(line));
+
 async function fire(event, eventData = {}, eventCtx = ctx) {
 	for (const handler of handlers.get(event) ?? []) await handler(eventData, eventCtx);
 }
 
 beforeEach(async () => {
 	await fire("session_shutdown");
+	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+	delete process.env.PI_TOOL_CALLS_MAX_LINES;
 });
 
 after(async () => {
@@ -563,4 +568,63 @@ test("main-context output clips long lines and total characters", async () => {
 	assert.match(body, /… \[clip\]/);
 	assert.match(body, /… \[result clipped\]/);
 	assert.ok(body.length <= 24 * 1024, `query result too large: ${body.length}`);
+});
+
+test("execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
+	// Within raw inline thresholds (1 line, 900 bytes), but the formatted line exceeds 800 chars.
+	const longLine = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"x\".repeat(900) + \"\\n\")'",
+		purpose: "inline-line-clip",
+	});
+	assert.equal(longLine.details.inline, false);
+	const longText = textOf(longLine);
+	assert.match(longText, /preview stdout \(first 5\):/);
+	assert.match(longText, /… \[clip\]/);
+	assert.equal(longText.includes("full output included inline"), false);
+	assert.equal(longText.includes("no query needed here"), false);
+	assert.match(longText, /Hint: full output is in SQLite\. Use query with id/);
+
+	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds MAX_CONTEXT_CHARS.
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "500";
+	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
+	try {
+		const totalClip = await callTool("execute", {
+			command: "node -e 'for (let i = 0; i < 100; i++) console.log(\"row\" + i + \" \" + \"a\".repeat(300))'",
+			purpose: "inline-total-clip",
+		});
+		// The inline body would hit "… [result clipped]", so the compact stub is emitted instead.
+		assert.equal(totalClip.details.inline, false);
+		const clipText = textOf(totalClip);
+		assert.match(clipText, /preview stdout \(first 5\):/);
+		assert.equal(clipText.includes("full output included inline"), false);
+		assert.equal(clipText.includes("no query needed here"), false);
+		assert.match(clipText, /Hint: full output is in SQLite\. Use query with id/);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+	}
+});
+
+test("query mode errors header reflects explicit limit and stderr/stdout omissions", async () => {
+	const seeded = await callTool("execute", {
+		command:
+			'i=1; while [ "$i" -le 50 ]; do echo "err$i" >&2; i=$((i+1)); done; ' +
+			'i=1; while [ "$i" -le 5 ]; do echo "out$i"; i=$((i+1)); done; exit 1',
+		expected_ec: 1,
+	});
+	const result = await callTool("query", { id: seeded.details.id, mode: "errors", limit: 3 });
+	assert.equal(result.details.showing, 3);
+	assert.match(
+		textOf(result),
+		/showing 3 lines \(2 of 50 stderr; 1 of 5 stdout head\/tail\) of 55 matched \(55 total\); stderr capped \(first 1 and last 1 of 50 shown; middle omitted\); stdout head\/tail partly omitted due to line cap; truncated/,
+	);
+	assert.ok(numberedLines(textOf(result)).includes("[stderr:1] err1"));
+	assert.ok(numberedLines(textOf(result)).includes("[stderr:50] err50"));
+});
+
+test("execute no-match hint does not treat a # comment as a pipeline", async () => {
+	const result = await callTool("execute", { command: "false # | grep" });
+	assert.equal(result.details.matched, false);
+	assert.equal(textOf(result).includes("final pipeline stage"), false);
+	assert.match(textOf(result), /stderr: \(empty\)/);
 });

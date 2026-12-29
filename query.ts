@@ -115,19 +115,22 @@ export function buildSelectionNote(opts: {
 	totalLines: number;
 	callTruncated: boolean;
 	filtered: boolean;
+	charClipped?: boolean;
 }): string {
-	const { selectedLines, matchedCount, totalLines, callTruncated, filtered } = opts;
-	if (selectedLines >= totalLines) {
-		return callTruncated
-			? `all ${totalLines} stored lines provided; stored output was capped during capture (incomplete)`
-			: `all ${totalLines} stored lines provided`;
+	const { selectedLines, matchedCount, totalLines, callTruncated, filtered, charClipped = false } = opts;
+	let note: string;
+	if (!charClipped && selectedLines >= totalLines) {
+		note = `all ${totalLines} stored lines provided`;
+	} else {
+		note =
+			`ephemeral selection: ${selectedLines} of ${totalLines} lines ` +
+			`(stderr and error-like lines prioritized, plus stdout head/tail)`;
+		if (selectedLines < totalLines) note += "; not all stored lines were shown";
 	}
-	let note =
-		`ephemeral selection: ${selectedLines} of ${totalLines} lines ` +
-		`(stderr and error-like lines prioritized, plus stdout head/tail); not all stored lines were shown`;
 	if (filtered || matchedCount < totalLines) {
 		note += `; pattern/stream filter matched ${matchedCount} of ${totalLines} stored lines`;
 	}
+	if (charClipped) note += "; line text was clipped to fit the character budget";
 	if (callTruncated) note += "; stored output was capped during capture (incomplete)";
 	return note;
 }
@@ -144,15 +147,18 @@ export function formatLines(lines: LineRecord[]): string {
 /**
  * Deterministic prefilter bounding LLM input: prioritize stderr and error/warning-ish lines,
  * plus head/tail of stdout, then fill remaining slots in seq order. Output preserves seq order
- * and respects hard caps on both line count and character count.
+ * and respects hard caps on both line count and character count. `clipped` reports whether any
+ * line text was cut or lines were skipped because of the character budget.
  */
-export function selectLlmWindow(
+export function selectLlmWindowDetailed(
 	result: LineQueryResult,
 	opts: { llmInputLines: number; llmInputChars: number },
-): LineRecord[] {
+): { lines: LineRecord[]; clipped: boolean } {
 	const maxLines = Math.max(0, Math.floor(opts.llmInputLines || 0));
 	const maxChars = Math.max(0, Math.floor(opts.llmInputChars || 0));
-	if (maxLines === 0 || maxChars === 0 || result.lines.length === 0) return [];
+	if (maxLines === 0 || maxChars === 0 || result.lines.length === 0) {
+		return { lines: [], clipped: result.lines.length > 0 };
+	}
 
 	const entries = result.lines
 		.map((line, index) => ({ line, index }))
@@ -195,12 +201,17 @@ export function selectLlmWindow(
 	for (const entry of entries) push(entry, maxLines);
 
 	const selected: LineRecord[] = [];
+	let clipped = false;
 	let chars = 0;
 	for (const { line } of chosen.slice(0, maxLines)) {
 		const cost = formatLine(line).length + 1;
-		if (selected.length > 0 && chars + cost > maxChars) continue;
+		if (selected.length > 0 && chars + cost > maxChars) {
+			clipped = true;
+			continue;
+		}
 		if (cost > maxChars) {
 			// A single oversized line: clip it rather than returning no context at all.
+			clipped = true;
 			const prefix = `[${line.stream}:${line.line_no}] `;
 			selected.push({ ...line, text: line.text.slice(0, Math.max(0, maxChars - prefix.length)) });
 			break;
@@ -208,7 +219,15 @@ export function selectLlmWindow(
 		selected.push(line);
 		chars += cost;
 	}
-	return selected.sort((a, b) => a.seq - b.seq || a.id - b.id);
+	return { lines: selected.sort((a, b) => a.seq - b.seq || a.id - b.id), clipped };
+}
+
+/** Array-returning wrapper around selectLlmWindowDetailed (keeps the documented contract). */
+export function selectLlmWindow(
+	result: LineQueryResult,
+	opts: { llmInputLines: number; llmInputChars: number },
+): LineRecord[] {
+	return selectLlmWindowDetailed(result, opts).lines;
 }
 
 function resolveModel(
@@ -262,7 +281,8 @@ export async function queryLlm(
 	if (pattern) lineFilter.pattern = pattern;
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
-	const selected = selectLlmWindow(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
+	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
+	const selected = window.lines;
 	const filtered = Boolean(pattern || (stream && stream !== "both"));
 	const selectionNote = buildSelectionNote({
 		selectedLines: selected.length,
@@ -270,6 +290,7 @@ export async function queryLlm(
 		totalLines: lineResult.total_lines,
 		callTruncated: Boolean(call.truncated),
 		filtered,
+		charClipped: window.clipped,
 	});
 
 	const metadata = [

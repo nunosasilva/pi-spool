@@ -25,7 +25,7 @@ function findJiti() {
 
 const { createJiti } = require(findJiti());
 const jiti = createJiti(import.meta.url, { interopDefault: true });
-const { EPHEMERAL_SYSTEM_PROMPT, effectiveLlmBudget, formatLines, queryLlm, selectLlmWindow } = await jiti.import("../query.ts");
+const { EPHEMERAL_SYSTEM_PROMPT, buildSelectionNote, effectiveLlmBudget, formatLines, queryLlm, selectLlmWindow, selectLlmWindowDetailed } = await jiti.import("../query.ts");
 
 const CALL_ID = "20260101_000000_000_deadbeef";
 
@@ -568,4 +568,91 @@ test("queryLlm treats stopReason aborted with partial text as an error", async (
 	assert.equal(queryRecords.length, 1);
 	assert.match(queryRecords[0].error, /aborted/);
 	assert.equal(queryRecords[0].response_chars, 0);
+});
+
+test("selectLlmWindowDetailed reports char clipping and buildSelectionNote suppresses all-provided", () => {
+	const huge = [line(1, "stderr", 1, "E".repeat(1000))];
+	const result = { lines: huge, matched_count: 1, total_lines: 1, truncated: false };
+	const clipped = selectLlmWindowDetailed(result, { llmInputLines: 10, llmInputChars: 30 });
+	assert.equal(clipped.lines.length, 1);
+	assert.equal(clipped.clipped, true);
+	assert.ok(formatLines(clipped.lines).length <= 30);
+	const clippedNote = buildSelectionNote({
+		selectedLines: clipped.lines.length,
+		matchedCount: 1,
+		totalLines: 1,
+		callTruncated: false,
+		filtered: false,
+		charClipped: clipped.clipped,
+	});
+	assert.equal(clippedNote.includes("all 1 stored lines provided"), false);
+	assert.equal(clippedNote.includes("not all stored lines were shown"), false);
+	assert.match(clippedNote, /; line text was clipped to fit the character budget$/);
+
+	// Stopping at the char cap (skipping later lines) also counts as clipping.
+	const several = [1, 2, 3, 4].map((n) => line(n, "stdout", n, `${"a".repeat(30)}${n}`));
+	const charCapped = selectLlmWindowDetailed(
+		{ lines: several, matched_count: 4, total_lines: 4, truncated: false },
+		{ llmInputLines: 10, llmInputChars: 50 },
+	);
+	assert.equal(charCapped.clipped, true);
+	assert.ok(charCapped.lines.length < 4);
+	const cappedNote = buildSelectionNote({
+		selectedLines: charCapped.lines.length,
+		matchedCount: 4,
+		totalLines: 4,
+		callTruncated: true,
+		filtered: false,
+		charClipped: charCapped.clipped,
+	});
+	assert.equal(cappedNote.includes("all 4 stored lines provided"), false);
+	assert.match(cappedNote, /; line text was clipped to fit the character budget; stored output was capped during capture \(incomplete\)$/);
+
+	const clean = [line(1, "stdout", 1, "one"), line(2, "stderr", 1, "two")];
+	const unclipped = selectLlmWindowDetailed(
+		{ lines: clean, matched_count: 2, total_lines: 2, truncated: false },
+		{ llmInputLines: 10, llmInputChars: 1000 },
+	);
+	assert.equal(unclipped.clipped, false);
+	assert.equal(
+		buildSelectionNote({
+			selectedLines: unclipped.lines.length,
+			matchedCount: 2,
+			totalLines: 2,
+			callTruncated: false,
+			filtered: false,
+			charClipped: unclipped.clipped,
+		}),
+		"all 2 stored lines provided",
+	);
+});
+
+test("queryLlm selectionNote reports char-level clipping for oversized line text", async () => {
+	let content;
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (_model, context) => {
+				content = context.messages[0].content;
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const storedLines = [line(1, "stderr", 1, "E".repeat(1000))];
+	const db = {
+		getLines: () => ({ lines: storedLines, matched_count: 1, total_lines: 1, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	const answer = await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "What happened?",
+		config: makeConfig({ llmInputChars: 120 }),
+	});
+	assert.equal(answer.linesProvided, 1);
+	assert.equal(answer.selectionNote.includes("all 1 stored lines provided"), false);
+	assert.match(answer.selectionNote, /; line text was clipped to fit the character budget$/);
+	const outputBody = content.split("--- output ---\n")[1].split("\n--- end output ---")[0];
+	assert.ok(outputBody.length <= 120);
+	assert.match(content, /selection_policy: ephemeral selection: 1 of 1 lines.*line text was clipped/);
 });
