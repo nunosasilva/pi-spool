@@ -573,18 +573,21 @@ test("main-context output clips long lines and total characters", async () => {
 test("execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
 	// Raw inline byte budget raised for this check, but the 8192-char per-line clip still fires.
 	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
-	const longLine = await callTool("execute", {
-		command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
-		purpose: "inline-line-clip",
-	});
-	assert.equal(longLine.details.inline, false);
-	const longText = textOf(longLine);
-	assert.match(longText, /preview stdout \(first 5\):/);
-	assert.match(longText, /… \[clip\]/);
-	assert.equal(longText.includes("full output included inline"), false);
-	assert.equal(longText.includes("no query needed here"), false);
-	assert.match(longText, /Hint: full output is in SQLite\. Use query with id/);
-	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+	try {
+		const longLine = await callTool("execute", {
+			command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
+			purpose: "inline-line-clip",
+		});
+		assert.equal(longLine.details.inline, false);
+		const longText = textOf(longLine);
+		assert.match(longText, /preview stdout \(first 5\):/);
+		assert.match(longText, /… \[clip\]/);
+		assert.equal(longText.includes("full output included inline"), false);
+		assert.equal(longText.includes("no query needed here"), false);
+		assert.match(longText, /Hint: full output is in SQLite\. Use query with id/);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+	}
 
 	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds MAX_CONTEXT_CHARS.
 	process.env.PI_TOOL_CALLS_INLINE_LINES = "500";
