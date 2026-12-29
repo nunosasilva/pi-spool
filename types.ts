@@ -125,6 +125,7 @@ export interface ToolCallsConfig {
   previewLines: number;
   inlineLineThreshold: number;
   inlineByteThreshold: number;
+  maxContextChars: number;
   maxQueryLines: number;
   llmInputLines: number;
   llmInputChars: number;

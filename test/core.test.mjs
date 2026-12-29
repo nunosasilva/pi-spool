@@ -64,6 +64,9 @@ test("config: defaults with isolated agentDir and cwd", () => {
 		assert.equal(cfg.maxBytesPerStream, 5 * 1024 * 1024);
 		assert.equal(cfg.maxLinesPerStream, 50000);
 		assert.equal(cfg.previewLines, 5);
+		assert.equal(cfg.inlineLineThreshold, 1000);
+		assert.equal(cfg.inlineByteThreshold, 8192);
+		assert.equal(cfg.maxContextChars, 10 * 1024);
 		assert.equal(cfg.maxQueryLines, 200);
 		assert.equal(cfg.llmInputLines, 160);
 		assert.equal(cfg.llmInputChars, 16000);
@@ -86,7 +89,7 @@ test("config: global < project < env precedence and value parsing", (t) => {
 	mkdirSync(join(cwd, ".pi"), { recursive: true });
 	writeFileSync(
 		join(agentDir, "tool-calls-db.json"),
-		JSON.stringify({ timeoutMs: 1000, previewLines: 9, ephemeralModel: "global/model" }),
+		JSON.stringify({ timeoutMs: 1000, previewLines: 9, maxContextChars: 6000, ephemeralModel: "global/model" }),
 	);
 	writeFileSync(
 		join(cwd, ".pi", "tool-calls-db.json"),
@@ -96,6 +99,7 @@ test("config: global < project < env precedence and value parsing", (t) => {
 	const fromFiles = loadConfig({ agentDir, cwd, env: {} });
 	assert.equal(fromFiles.timeoutMs, 2000);
 	assert.equal(fromFiles.previewLines, 9);
+	assert.equal(fromFiles.maxContextChars, 6000);
 	assert.equal(fromFiles.ephemeralModel, "global/model");
 	assert.equal(fromFiles.deleteEnabled, false);
 	assert.equal(fromFiles.dbPath, join(dir, "project.sqlite"));
@@ -105,6 +109,7 @@ test("config: global < project < env precedence and value parsing", (t) => {
 		PI_TOOL_CALLS_TIMEOUT_MS: "4500",
 		PI_TOOL_CALLS_MAX_BYTES: "1234",
 		PI_TOOL_CALLS_MAX_LINES: "77",
+		PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "4096",
 		PI_TOOL_CALLS_MODEL: "env/model",
 		PI_TOOL_CALLS_EPHEMERAL_HEADER: '{"x-session-ephemeral":"1","x-local":"yes"}',
 		PI_TOOL_CALLS_DELETE_ENABLED: "true",
@@ -114,6 +119,7 @@ test("config: global < project < env precedence and value parsing", (t) => {
 	assert.equal(fromEnv.timeoutMs, 4500);
 	assert.equal(fromEnv.maxBytesPerStream, 1234);
 	assert.equal(fromEnv.maxLinesPerStream, 77);
+	assert.equal(fromEnv.maxContextChars, 4096);
 	assert.equal(fromEnv.ephemeralModel, "env/model");
 	assert.deepEqual(fromEnv.ephemeralHeader, { "x-session-ephemeral": "1", "x-local": "yes" });
 	assert.equal(fromEnv.deleteEnabled, true);

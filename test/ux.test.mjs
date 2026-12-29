@@ -133,6 +133,7 @@ beforeEach(async () => {
 	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
 	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
 	delete process.env.PI_TOOL_CALLS_MAX_LINES;
+	delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
 });
 
 after(async () => {
@@ -149,7 +150,7 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 		writeFileSync(
 			join(agentDir, "tool-calls-db.json"),
-			JSON.stringify({ inlineLineThreshold: 7, inlineByteThreshold: 200 }),
+			JSON.stringify({ inlineLineThreshold: 7, inlineByteThreshold: 200, maxContextChars: 6000 }),
 		);
 		writeFileSync(
 			join(cwd, ".pi", "tool-calls-db.json"),
@@ -159,24 +160,30 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		const defaults = configMod.loadConfig({ agentDir: join(root, "empty-agent"), cwd: join(root, "empty-cwd"), env: {} });
 		assert.equal(defaults.inlineLineThreshold, 1000);
 		assert.equal(defaults.inlineByteThreshold, 8192);
+		assert.equal(defaults.maxContextChars, 10 * 1024);
 
 		const fromFile = configMod.loadConfig({ agentDir, cwd, env: {} });
 		assert.equal(fromFile.inlineLineThreshold, 11);
 		assert.equal(fromFile.inlineByteThreshold, 200);
+		assert.equal(fromFile.maxContextChars, 6000);
 
 		const fromEnv = configMod.loadConfig({ agentDir, cwd, env: {
 			PI_TOOL_CALLS_INLINE_LINES: "3",
 			PI_TOOL_CALLS_INLINE_BYTES: "100",
+			PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "4096",
 		} });
 		assert.equal(fromEnv.inlineLineThreshold, 3);
 		assert.equal(fromEnv.inlineByteThreshold, 100);
+		assert.equal(fromEnv.maxContextChars, 4096);
 
 		const malformed = configMod.loadConfig({ agentDir, cwd, env: {
 			PI_TOOL_CALLS_INLINE_LINES: "-1",
 			PI_TOOL_CALLS_INLINE_BYTES: "garbage",
+			PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "nope",
 		} });
 		assert.equal(malformed.inlineLineThreshold, 11);
 		assert.equal(malformed.inlineByteThreshold, 200);
+		assert.equal(malformed.maxContextChars, 6000);
 	} finally {
 		cleanupDir(root);
 	}
@@ -575,7 +582,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 });
 
 function assertBoundedResult(text) {
-	assert.ok(text.length <= 24 * 1024, `result exceeds MAX_CONTEXT_CHARS: ${text.length}`);
+	assert.ok(text.length <= 10 * 1024, `result exceeds maxContextChars: ${text.length}`);
 	for (const line of text.split("\n")) {
 		assert.ok(line.length <= 8 * 1024, `line exceeds 8192 chars: ${line.length}`);
 	}
@@ -774,4 +781,74 @@ test("bug: around header counts matched vs context lines without a broken ratio"
 	assert.equal(res.details.showing, 5);
 	assert.equal(res.details.matched, 1);
 	assert.equal(res.details.total, 301);
+});
+
+test("PI_TOOL_CALLS_MAX_CONTEXT_CHARS clamps execute and query results", async () => {
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
+	process.env.PI_TOOL_CALLS_INLINE_LINES = "20";
+	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
+	try {
+		const seeded = await callTool("execute", {
+			command: "node -e 'for (let i=1;i<=20;i++) console.log(\"row\"+i+\" \"+\"x\".repeat(1000))'",
+			purpose: "ux-max-context-chars",
+		});
+		const stub = textOf(seeded);
+		assert.ok(stub.length <= 4096, `execute result exceeds 4096: ${stub.length}`);
+		assert.match(stub, /… \[result clipped\]/);
+		assert.equal(seeded.details.inline, false);
+
+		const query = await callTool("query", { id: seeded.details.id, limit: 20 });
+		const body = textOf(query);
+		assert.ok(body.length <= 4096, `query result exceeds 4096: ${body.length}`);
+		assert.match(body, /… \[result clipped\]/);
+		assert.ok(query.details.displayClipped, true);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+		await fire("session_shutdown");
+	}
+});
+
+test("query mode summary states its selection policy and char-clipped disclosure", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'console.log(\"FATAL startup\"); for (let i=1;i<=30;i++) console.log(\"row\"+i+\" \"+\"x\".repeat(9000))'",
+		purpose: "ux-summary-policy",
+	});
+	const summary = await callTool("query", { id: seeded.details.id, mode: "summary" });
+	const text = textOf(summary);
+	assertBoundedResult(text);
+	const header = text.split("\n")[1];
+	assert.match(
+		header,
+		/^showing \d+ of 31 matched lines \(31 total\); summary selection: stderr\/error-like lines prioritized plus stdout head\/tail, bounded by \d+ lines \/ 8192 chars; line text clipped to 8192 chars; truncated$/,
+	);
+	assert.equal((text.match(/line text clipped to \d+ chars/g) ?? []).length, 1, "clip disclosure must not repeat");
+	assert.ok(text.includes("FATAL startup"), "error-like lines must be prioritized");
+	assert.equal(summary.details.truncated, true);
+	assert.equal(summary.details.displayClipped, false, "char clipping happened in selection, not display");
+
+	// Under a tighter cap the summary header also discloses display clipping without duplicating notes.
+	const mediumSeed = await callTool("execute", {
+		command: "node -e 'for (let i=1;i<=10;i++) console.log(\"row\"+i+\" \"+\"y\".repeat(1500))'",
+		purpose: "ux-summary-display-clip",
+	});
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
+	try {
+		const tighter = await callTool("query", { id: mediumSeed.details.id, mode: "summary" });
+		const tighterText = textOf(tighter);
+		assert.ok(tighterText.length <= 4096);
+		assert.match(
+			tighterText.split("\n")[1],
+			/display clipped: showing first \d+ of \d+ selected lines; tail omitted/,
+		);
+		assert.equal((tighterText.match(/line text clipped to \d+ chars/g) ?? []).length, 1);
+		assert.equal((tighterText.match(/; truncated/g) ?? []).length, 1);
+		assert.equal(tighter.details.displayClipped, true);
+	} finally {
+		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
 });

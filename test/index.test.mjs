@@ -137,6 +137,7 @@ beforeEach(async () => {
 	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
 	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
 	delete process.env.PI_TOOL_CALLS_MAX_LINES;
+	delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
 });
 
 after(async () => {
@@ -526,7 +527,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 		);
 		const text = textOf(dbErrorRes);
 		assert.equal(dbErrorRes.isError, true);
-		assert.ok(text.length <= 24 * 1024, `dbError result too large: ${text.length}`);
+		assert.ok(text.length <= 10 * 1024, `dbError result too large: ${text.length}`);
 		for (const line of text.split("\n")) assert.ok(line.length <= 800, `dbError line too long: ${line.length}`);
 		assert.match(text, /dbError: dbError line 0/);
 		assert.match(text, /… \[result clipped\]/);
@@ -544,7 +545,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 		const catchText = textOf(catchRes);
 		assert.equal(catchRes.isError, true);
 		assert.match(catchText, /execute failed:/);
-		assert.ok(catchText.length <= 24 * 1024, `catch result too large: ${catchText.length}`);
+		assert.ok(catchText.length <= 10 * 1024, `catch result too large: ${catchText.length}`);
 		for (const line of catchText.split("\n")) assert.ok(line.length <= 8 * 1024, `catch line too long: ${line.length}`);
 	} finally {
 		console.error = origError;
@@ -562,7 +563,7 @@ test("main-context output clips long lines and total characters", async () => {
 	assert.ok(stubLines.length <= 50);
 	for (const line of stubLines) assert.ok(line.length <= 8 * 1024, "execute line exceeds 8192 chars");
 	assert.match(stub, /… \[clip\]/);
-	assert.ok(stub.length <= 24 * 1024);
+	assert.ok(stub.length <= 10 * 1024);
 	assert.equal(run.isError, undefined);
 
 	const query = await callTool("query", { id: run.details.id, limit: 60 });
@@ -572,7 +573,7 @@ test("main-context output clips long lines and total characters", async () => {
 	}
 	assert.match(body, /… \[clip\]/);
 	assert.match(body, /… \[result clipped\]/);
-	assert.ok(body.length <= 24 * 1024, `query result too large: ${body.length}`);
+	assert.ok(body.length <= 10 * 1024, `query result too large: ${body.length}`);
 });
 
 test("execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
@@ -594,7 +595,7 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
 	}
 
-	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds MAX_CONTEXT_CHARS.
+	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds maxContextChars.
 	process.env.PI_TOOL_CALLS_INLINE_LINES = "500";
 	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
 	try {

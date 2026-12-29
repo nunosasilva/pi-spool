@@ -7,7 +7,7 @@ import { makePatternMatcher, ToolCallsDB } from "./db.ts";
 import {
 	formatLines,
 	queryLlm,
-	selectLlmWindow,
+	selectLlmWindowDetailed,
 	type ModelRegistryLike,
 	type QueryLlmContext,
 } from "./query.ts";
@@ -17,7 +17,7 @@ import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 const OUR_TOOLS = ["execute", "query", "list", "delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_LINE_CHARS = 8 * 1024;
-const MAX_CONTEXT_CHARS = 24 * 1024;
+const MIN_CONTEXT_CHARS = 2048;
 const CONTEXT_HEADER_MARGIN = 256;
 const LINE_CLIP_SUFFIX = "… [clip]";
 const RESULT_CLIP_NOTE = "… [result clipped]";
@@ -87,13 +87,74 @@ function noMatchPipelineStage(command: string): string | undefined {
 	return NO_MATCH_STAGES.has(stage) ? stage : undefined;
 }
 
+/** Per-config bounder that clips formatted lines and whole results to the main-context budget. */
+class ContextBounder {
+	readonly maxChars: number;
+
+	constructor(maxContextChars: number) {
+		this.maxChars = Math.max(MIN_CONTEXT_CHARS, Math.floor(maxContextChars || 0));
+	}
+
+	clipFormattedLine(line: string): { text: string; clipped: boolean } {
+		if (line.length <= MAX_CONTEXT_LINE_CHARS) return { text: line, clipped: false };
+		return {
+			text: `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`,
+			clipped: true,
+		};
+	}
+
+	/** Clip individual formatted lines and the total text so results never flood main context. */
+	boundContextDetailed(text: string): { text: string; clipped: boolean } {
+		let clipped = false;
+		const clipLine = (line: string): string => {
+			const bounded = this.clipFormattedLine(line);
+			if (bounded.clipped) clipped = true;
+			return bounded.text;
+		};
+		let acc = "";
+		for (const line of text.split("\n").map(clipLine)) {
+			const candidate = acc ? `${acc}\n${line}` : line;
+			if (candidate.length + RESULT_CLIP_NOTE.length + 1 > this.maxChars) {
+				clipped = true;
+				return { text: acc ? `${acc}\n${RESULT_CLIP_NOTE}` : RESULT_CLIP_NOTE, clipped };
+			}
+			acc = candidate;
+		}
+		return { text: acc, clipped };
+	}
+
+	boundContext(text: string): string {
+		return this.boundContextDetailed(text).text;
+	}
+
+	/** Bound formatted line output using the shared formatLines output. */
+	boundFormattedLines(lines: LineRecord[]): string {
+		return this.boundContext(formatLines(lines));
+	}
+
+	boundFormattedLinesDetailed(lines: LineRecord[]): { text: string; clipped: boolean } {
+		return this.boundContextDetailed(formatLines(lines));
+	}
+
+	/** Body budget remaining after header, hint, and safety margin. */
+	bodyBudgetFor(header: string, hint: string): number {
+		return Math.max(0, this.maxChars - header.length - hint.length - CONTEXT_HEADER_MARGIN);
+	}
+}
+
 let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
+let loadedBounder: ContextBounder | undefined;
 
-function ensureState(cwd?: string): { config: ToolCallsConfig; db: ToolCallsDB } {
+function ensureState(cwd?: string): {
+	config: ToolCallsConfig;
+	db: ToolCallsDB;
+	bounder: ContextBounder;
+} {
 	if (!loadedConfig) loadedConfig = loadConfig({ agentDir: getAgentDir(), cwd });
 	if (!loadedDb) loadedDb = new ToolCallsDB(loadedConfig.dbPath);
-	return { config: loadedConfig, db: loadedDb };
+	if (!loadedBounder) loadedBounder = new ContextBounder(loadedConfig.maxContextChars);
+	return { config: loadedConfig, db: loadedDb, bounder: loadedBounder };
 }
 
 function sessionIdOf(ctx: { sessionManager?: { getSessionId?: () => string } }): string {
@@ -126,47 +187,6 @@ const inlineHint = (): string =>
 	`Hint: output is already shown above; call query with this id later only if you need: ${QUERY_MENU}.`;
 const stubHint = (id: string): string =>
 	`Hint: stored output is in SQLite as ${id}; call query with this id using: ${QUERY_MENU}.`;
-
-function clipFormattedLine(line: string): { text: string; clipped: boolean } {
-	if (line.length <= MAX_CONTEXT_LINE_CHARS) return { text: line, clipped: false };
-	return {
-		text: `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`,
-		clipped: true,
-	};
-}
-
-/** Clip individual formatted lines and the total text so results never flood main context. */
-function boundContextDetailed(text: string): { text: string; clipped: boolean } {
-	let clipped = false;
-	const clipLine = (line: string): string => {
-		const bounded = clipFormattedLine(line);
-		if (bounded.clipped) clipped = true;
-		return bounded.text;
-	};
-	let acc = "";
-	for (const line of text.split("\n").map(clipLine)) {
-		const candidate = acc ? `${acc}\n${line}` : line;
-		if (candidate.length + RESULT_CLIP_NOTE.length + 1 > MAX_CONTEXT_CHARS) {
-			clipped = true;
-			return { text: acc ? `${acc}\n${RESULT_CLIP_NOTE}` : RESULT_CLIP_NOTE, clipped };
-		}
-		acc = candidate;
-	}
-	return { text: acc, clipped };
-}
-
-function boundContext(text: string): string {
-	return boundContextDetailed(text).text;
-}
-
-/** Bound formatted line output using the shared formatLines output. */
-function boundFormattedLines(lines: LineRecord[]): string {
-	return boundContext(formatLines(lines));
-}
-
-function boundFormattedLinesDetailed(lines: LineRecord[]): { text: string; clipped: boolean } {
-	return boundContextDetailed(formatLines(lines));
-}
 
 interface ErrorGroups {
 	headStderr: LineRecord[];
@@ -209,7 +229,7 @@ interface BudgetRender {
 }
 
 /** Render selected lines within a strict character budget, honoring per-group head/tail preference. */
-function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number): BudgetRender {
+function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number, bounder: ContextBounder): BudgetRender {
 	const contentBudget = Math.max(0, bodyBudget - RESULT_CLIP_NOTE.length - 1);
 	const chosen = new Map<number, LineRecord>();
 	let lineClipped = false;
@@ -222,7 +242,7 @@ function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number): Budget
 		let used = 0;
 		const groupShown: LineRecord[] = [];
 		for (const line of ordered) {
-			const formatted = clipFormattedLine(formatLines([line]));
+			const formatted = bounder.clipFormattedLine(formatLines([line]));
 			const cost = formatted.text.length + (used > 0 ? 1 : 0);
 			if (used + cost > group.budget || used + cost > contentBudget) continue;
 			used += cost;
@@ -249,7 +269,7 @@ function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number): Budget
 			preferred.keepTail ? b.seq - a.seq || b.id - a.id : a.seq - b.seq || a.id - b.id,
 		);
 		const pick = ordered[0];
-		const raw = clipFormattedLine(formatLines([pick])).text;
+		const raw = bounder.clipFormattedLine(formatLines([pick])).text;
 		const single = raw.length <= contentBudget
 			? raw
 			: `${raw.slice(0, Math.max(0, contentBudget - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
@@ -268,7 +288,7 @@ function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number): Budget
 			groups: groupStats,
 		};
 	}
-	const bodyLines = shown.map((line) => clipFormattedLine(formatLines([line])).text);
+	const bodyLines = shown.map((line) => bounder.clipFormattedLine(formatLines([line])).text);
 	const body = omitted > 0 && bodyLines.length > 0
 		? `${bodyLines.join("\n")}\n${RESULT_CLIP_NOTE}`
 		: bodyLines.join("\n");
@@ -314,6 +334,11 @@ interface AroundMeta {
 	matchedTotal: number;
 }
 
+interface SummaryMeta {
+	clipped: boolean;
+	charBudget: number;
+}
+
 /** Build a header policy that reports exactly the lines and text that survived rendering. */
 function displaySelectionLine(opts: {
 	basePolicy: string;
@@ -322,12 +347,23 @@ function displaySelectionLine(opts: {
 	rendered: BudgetRender;
 	errorMeta?: ErrorMeta;
 	aroundMeta?: AroundMeta;
+	summaryMeta?: SummaryMeta;
 }): string {
-	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta } = opts;
+	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta, summaryMeta } = opts;
 	const shown = rendered.shown;
-	const lineClipNote = rendered.lineClipped ? `; line text clipped to ${MAX_CONTEXT_LINE_CHARS} chars` : "";
-	if (!(mode === "around" && aroundMeta) && rendered.omitted === 0 && shown.length === result.lines.length) {
+	const clipChars = mode === "summary" && summaryMeta ? summaryMeta.charBudget : MAX_CONTEXT_LINE_CHARS;
+	const lineClipNote = rendered.lineClipped && !basePolicy.includes("line text clipped")
+		? `; line text clipped to ${clipChars} chars`
+		: "";
+	if (!(mode === "around" && aroundMeta) && !(mode === "summary" && summaryMeta) && rendered.omitted === 0 && shown.length === result.lines.length) {
 		return `${basePolicy}${lineClipNote}`;
+	}
+	if (mode === "summary" && summaryMeta) {
+		const omitNote = rendered.omitted > 0
+			? `; display clipped: showing first ${shown.length} of ${result.lines.length} selected lines; ` +
+				`tail omitted (${rendered.omitted} lines)${basePolicy.includes("; truncated") ? "" : "; truncated"}`
+			: "";
+		return `${basePolicy}${omitNote}${lineClipNote}`;
 	}
 	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
 	const shownStdout = shown.length - shownStderr;
@@ -499,6 +535,7 @@ function deterministicQuery(
 	errorGroups?: ErrorGroups;
 	errorMeta?: ErrorMeta;
 	aroundMeta?: AroundMeta;
+	summaryMeta?: SummaryMeta;
 } | { error: string } {
 	const call = db.getCall(params.id);
 	if (!call) return { error: `Call not found: ${params.id}` };
@@ -530,9 +567,11 @@ function deterministicQuery(
 
 	let result: LineQueryResult;
 	let errorPolicy: string | undefined;
+	let summaryPolicy: string | undefined;
 	let errorGroups: ErrorGroups | undefined;
 	let errorMeta: ErrorMeta | undefined;
 	let aroundMeta: AroundMeta | undefined;
+	let summaryMeta: SummaryMeta | undefined;
 
 	if (mode === "tail") {
 		result = db.getLines(call.id, {
@@ -625,11 +664,20 @@ function deterministicQuery(
 	} else if (mode === "summary") {
 		const all = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex });
 		const previewLimit = Math.min(maxLines, Math.max(config.previewLines * 2, 10));
-		const selected = selectLlmWindow(all, {
+		const charBudget = Math.min(config.llmInputChars, MAX_CONTEXT_LINE_CHARS);
+		const window = selectLlmWindowDetailed(all, {
 			llmInputLines: previewLimit,
-			llmInputChars: config.llmInputChars,
+			llmInputChars: charBudget,
 		});
+		const selected = window.lines;
 		result = { ...all, lines: selected, truncated: selected.length < all.matched_count };
+		const selectedNote = selected.length < all.matched_count ? "; truncated" : "";
+		const clipNote = window.clipped ? `; line text clipped to ${charBudget} chars` : "";
+		summaryPolicy =
+			`showing ${selected.length} of ${all.matched_count} matched lines (${all.total_lines} total)` +
+			`; summary selection: stderr/error-like lines prioritized plus stdout head/tail, ` +
+			`bounded by ${previewLimit} lines / ${charBudget} chars${clipNote}${selectedNote}`;
+		summaryMeta = { clipped: window.clipped, charBudget };
 	} else if (mode === "around") {
 		const context = Math.max(0, Math.min(params.around ?? 2, Math.floor(maxLines / 2)));
 		// Fetch all lines of the call ONCE instead of one query per match.
@@ -677,10 +725,13 @@ function deterministicQuery(
 	return {
 		call,
 		result,
-		...(errorPolicy !== undefined ? { policy: errorPolicy } : {}),
+		...(errorPolicy !== undefined || summaryPolicy !== undefined
+			? { policy: errorPolicy ?? summaryPolicy }
+			: {}),
 		...(errorGroups !== undefined ? { errorGroups } : {}),
 		...(errorMeta !== undefined ? { errorMeta } : {}),
 		...(aroundMeta !== undefined ? { aroundMeta } : {}),
+		...(summaryMeta !== undefined ? { summaryMeta } : {}),
 	};
 }
 
@@ -700,9 +751,9 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db } = ensureState(ctx.cwd);
+			const { config, db, bounder } = ensureState(ctx.cwd);
 			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
-				return errorResult(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`);
+				return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
 			}
 			const expectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
@@ -740,7 +791,7 @@ export default function (pi: ExtensionAPI) {
 					`duration: ${run.durationMs}ms${run.truncated ? "; truncated" : ""}${run.killed ? "; killed" : ""}${run.timedOut ? "; timed out" : ""}`,
 				];
 				const inlineBody = rawInlineEligible
-					? boundFormattedLinesDetailed(db.getLines(id).lines)
+					? bounder.boundFormattedLinesDetailed(db.getLines(id).lines)
 					: { text: "", clipped: true };
 				const inlineStub = rawInlineEligible
 					? [
@@ -750,7 +801,7 @@ export default function (pi: ExtensionAPI) {
 							inlineHint(),
 						].join("\n")
 					: "";
-				const inlineBound = rawInlineEligible ? boundContextDetailed(inlineStub) : undefined;
+				const inlineBound = rawInlineEligible ? bounder.boundContextDetailed(inlineStub) : undefined;
 				const inlineOutput = Boolean(
 					rawInlineEligible && inlineBound && !inlineBody.clipped && !inlineBound.clipped,
 				);
@@ -773,18 +824,18 @@ export default function (pi: ExtensionAPI) {
 								(line) => !outPreviewIds.has(line.id),
 							)
 						: [];
-					const outPreview = boundFormattedLines(outPreviewLines);
-					const errPreview = boundFormattedLines(errPreviewLines);
+					const outPreview = bounder.boundFormattedLines(outPreviewLines);
+					const errPreview = bounder.boundFormattedLines(errPreviewLines);
 					if (outPreview) parts.push(`preview stdout (first ${preview}):\n${outPreview}`);
 					if (errPreview) parts.push(`preview stderr (first ${preview}):\n${errPreview}`);
 					if (errAdditionalLines.length > 0) {
 						parts.push(
-							`preview stderr (additional last ${errAdditionalLines.length}):\n${boundFormattedLines(errAdditionalLines)}`,
+							`preview stderr (additional last ${errAdditionalLines.length}):\n${bounder.boundFormattedLines(errAdditionalLines)}`,
 						);
 					}
 					if (outAdditionalLines.length > 0) {
 						parts.push(
-							`preview stdout (additional last ${outAdditionalLines.length}):\n${boundFormattedLines(outAdditionalLines)}`,
+							`preview stdout (additional last ${outAdditionalLines.length}):\n${bounder.boundFormattedLines(outAdditionalLines)}`,
 						);
 					}
 					parts.push(stubHint(run.id));
@@ -817,10 +868,10 @@ export default function (pi: ExtensionAPI) {
 					: parts.filter(Boolean).join("\n");
 				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
 				return dbErrorMessage !== undefined
-					? errorResult(boundContext(finalText), { ...details, dbError: dbErrorMessage })
-					: textResult(boundContext(finalText), details);
+					? errorResult(bounder.boundContext(finalText), { ...details, dbError: dbErrorMessage })
+					: textResult(bounder.boundContext(finalText), details);
 			} catch (err) {
-				return errorResult(boundContext(`execute failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`execute failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -837,11 +888,11 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: queryParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db } = ensureState(ctx.cwd);
+			const { config, db, bounder } = ensureState(ctx.cwd);
 			const hasQuestion = Boolean(params.question?.trim());
 			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
 				return errorResult(
-					boundContext(
+					bounder.boundContext(
 						`question cannot be combined with deterministic mode "${params.mode}"; use mode "llm" or omit mode`,
 					),
 				);
@@ -853,7 +904,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				if (sliceKeys.length > 0) {
 					return errorResult(
-						boundContext(
+						bounder.boundContext(
 							`llm mode does not support ${sliceKeys.join(", ")}; use a deterministic mode for line slices, ` +
 								`or pattern/stream to prefilter the LLM input`,
 						),
@@ -863,7 +914,7 @@ export default function (pi: ExtensionAPI) {
 			try {
 				if (isLlm) {
 					const resolved = db.getCall(params.id);
-					if (!resolved) return errorResult(`Call not found: ${params.id}`);
+					if (!resolved) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
 					const question = params.question?.trim() || "Summarize the important output and any errors.";
 					const queryCtx: QueryLlmContext = {
 						model: ctx.model,
@@ -880,7 +931,7 @@ export default function (pi: ExtensionAPI) {
 						signal: signal ?? ctx.signal,
 					});
 					return textResult(
-						boundContext(
+						bounder.boundContext(
 							[
 								`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)`,
 								answer.selectionNote,
@@ -898,19 +949,19 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				const out = deterministicQuery(db, config, params);
-				if ("error" in out) return errorResult(boundContext(out.error));
+				if ("error" in out) return errorResult(bounder.boundContext(out.error));
 				const { call, result } = out;
-				if (!call) return errorResult(`Call not found: ${params.id}`);
+				if (!call) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
 				const mode = params.mode ?? "lines";
 				const hint = `Hint: on id "${call.id}", query also supports: ${QUERY_MENU}.`;
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
 				const headerWith = (policy: string) => [headerId, policy].join("\n");
-				const bodyBudgetFor = (policy: string) =>
-					Math.max(0, MAX_CONTEXT_CHARS - headerWith(policy).length - hint.length - CONTEXT_HEADER_MARGIN);
-				const renderFor = (policy: string) =>
-					renderBudgetedBody(bodyGroupsForMode(mode, result, out.errorGroups, bodyBudgetFor(policy)), bodyBudgetFor(policy));
+				const renderFor = (policy: string) => {
+					const bodyBudget = bounder.bodyBudgetFor(headerWith(policy), hint);
+					return renderBudgetedBody(bodyGroupsForMode(mode, result, out.errorGroups, bodyBudget), bodyBudget, bounder);
+				};
 				let rendered = renderFor(basePolicy);
 				let selectionLine = displaySelectionLine({
 					basePolicy,
@@ -919,6 +970,7 @@ export default function (pi: ExtensionAPI) {
 					rendered,
 					errorMeta: out.errorMeta,
 					aroundMeta: out.aroundMeta,
+					summaryMeta: out.summaryMeta,
 				});
 				// Re-render once against the actual final header length if the disclosure grew.
 				if (headerWith(selectionLine).length > headerWith(basePolicy).length) {
@@ -930,10 +982,11 @@ export default function (pi: ExtensionAPI) {
 						rendered,
 						errorMeta: out.errorMeta,
 						aroundMeta: out.aroundMeta,
+						summaryMeta: out.summaryMeta,
 					});
 				}
 				const displayClipped = rendered.omitted > 0 || rendered.lineClipped;
-				return textResult(boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")), {
+				return textResult(bounder.boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")), {
 					id: call.id,
 					mode,
 					showing: rendered.shown.length,
@@ -943,7 +996,7 @@ export default function (pi: ExtensionAPI) {
 					displayClipped,
 				});
 			} catch (err) {
-				return errorResult(boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -956,7 +1009,7 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: ["Use list to recover a call ID when you need to query earlier command output."],
 		parameters: listParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const { db } = ensureState(ctx.cwd);
+			const { db, bounder } = ensureState(ctx.cwd);
 			try {
 				const limit = Math.min(Math.max(1, params.limit ?? 50), 200);
 				const calls = db.listCalls({
@@ -976,11 +1029,11 @@ export default function (pi: ExtensionAPI) {
 					].join(" | "),
 				);
 				return textResult(
-					boundContext([`id | ec | lines (out/err) | purpose`, ...rows].join("\n")),
+					bounder.boundContext([`id | ec | lines (out/err) | purpose`, ...rows].join("\n")),
 					{ count: calls.length },
 				);
 			} catch (err) {
-				return errorResult(boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -996,11 +1049,11 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: deleteParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db } = ensureState(ctx.cwd);
-			if (!config.deleteEnabled) return errorResult("delete is disabled by configuration");
-			if (params.confirm !== true) return errorResult("delete requires confirm: true");
+			const { config, db, bounder } = ensureState(ctx.cwd);
+			if (!config.deleteEnabled) return errorResult(bounder.boundContext("delete is disabled by configuration"));
+			if (params.confirm !== true) return errorResult(bounder.boundContext("delete requires confirm: true"));
 			if (!params.id && params.older_than_days === undefined && !params.before) {
-				return errorResult("delete requires one of id, older_than_days, or before");
+				return errorResult(bounder.boundContext("delete requires one of id, older_than_days, or before"));
 			}
 			try {
 				const result = db.deleteCalls({
@@ -1012,11 +1065,11 @@ export default function (pi: ExtensionAPI) {
 					include_current: params.include_current === true,
 				});
 				return textResult(
-					`deleted ${result.deleted_calls} calls (${result.deleted_lines} lines)`,
+					bounder.boundContext(`deleted ${result.deleted_calls} calls (${result.deleted_lines} lines)`),
 					result,
 				);
 			} catch (err) {
-				return errorResult(boundContext(`delete refused: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`delete refused: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -1034,6 +1087,7 @@ export default function (pi: ExtensionAPI) {
 		} finally {
 			loadedDb = undefined;
 			loadedConfig = undefined;
+			loadedBounder = undefined;
 		}
 	});
 

@@ -20,6 +20,7 @@ function defaults(agentDir: string): ToolCallsConfig {
 		previewLines: 5,
 		inlineLineThreshold: 1000,
 		inlineByteThreshold: 8192,
+		maxContextChars: 10 * 1024,
 		maxQueryLines: 200,
 		llmInputLines: 160,
 		llmInputChars: 16000,
@@ -78,6 +79,7 @@ const NUMBER_KEYS = [
 	"previewLines",
 	"inlineLineThreshold",
 	"inlineByteThreshold",
+	"maxContextChars",
 	"maxQueryLines",
 	"llmInputLines",
 	"llmInputChars",
@@ -124,6 +126,8 @@ function applyEnv(config: ToolCallsConfig, env: NodeJS.ProcessEnv): void {
 	if (inlineLines !== undefined) config.inlineLineThreshold = inlineLines;
 	const inlineBytes = parseNumber(env.PI_TOOL_CALLS_INLINE_BYTES);
 	if (inlineBytes !== undefined) config.inlineByteThreshold = inlineBytes;
+	const maxContextChars = parseNumber(env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS);
+	if (maxContextChars !== undefined) config.maxContextChars = maxContextChars;
 	const model = parseString(env.PI_TOOL_CALLS_MODEL);
 	if (model !== undefined) config.ephemeralModel = model;
 	const header = parseHeader(env.PI_TOOL_CALLS_EPHEMERAL_HEADER);
