@@ -284,3 +284,141 @@ test("queryLlm records an error and rethrows when the model call fails", async (
 	assert.equal(queryRecords[0].error, "provider unreachable");
 	assert.match(queryRecords[0].header_sent, /x-session-ephemeral/);
 });
+
+test("queryLlm forces x-session-ephemeral: 1 even when config.ephemeralHeader is overridden", async () => {
+	const cases = [
+		{ "x-custom": "abc" },
+		{ "x-session-ephemeral": "0", "x-trace": "t1" },
+		{},
+	];
+	for (const overridden of cases) {
+		let captured;
+		const queryRecords = [];
+		const ctx = {
+			model: { provider: "local", id: "active-model" },
+			modelRegistry: {
+				find: () => undefined,
+				complete: async (model, context, options) => {
+					captured = { options };
+					return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+				},
+			},
+		};
+		const db = {
+			getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+			recordEphemeralQuery: (row) => queryRecords.push(row),
+		};
+		const config = makeConfig({ ephemeralHeader: overridden });
+		await queryLlm(ctx, db, { call: makeCall(), question: "Summarize", config });
+		assert.equal(captured.options.headers["x-session-ephemeral"], "1");
+		for (const [k, v] of Object.entries(overridden)) {
+			if (k !== "x-session-ephemeral") assert.equal(captured.options.headers[k], v);
+		}
+		assert.equal(queryRecords[0].header_sent, JSON.stringify(captured.options.headers));
+		assert.equal(config.ephemeralHeader, overridden, "queryLlm must not mutate config.ephemeralHeader");
+	}
+});
+
+test("queryLlm throws when complete() reports stopReason error or errorMessage", async () => {
+	const responses = [
+		{ content: [{ type: "text", text: "partial" }], stopReason: "error" },
+		{ content: [{ type: "text", text: "" }], stopReason: "error" },
+		{ content: [{ type: "text", text: "bad" }], stopReason: "stop", errorMessage: "HTTP 503" },
+		{ content: [{ type: "text", text: "" }], stopReason: "aborted" },
+	];
+	for (const response of responses) {
+		const queryRecords = [];
+		const ctx = {
+			model: { provider: "local", id: "active-model" },
+			modelRegistry: { find: () => undefined, complete: async () => response },
+		};
+		const db = {
+			getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+			recordEphemeralQuery: (row) => queryRecords.push(row),
+		};
+		await assert.rejects(
+			queryLlm(ctx, db, { call: makeCall(), question: "Why?", config: makeConfig() }),
+			/ephemeral LLM query failed/,
+		);
+		assert.equal(queryRecords.length, 1);
+		assert.ok(queryRecords[0].error);
+	}
+	const errorCtx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => ({ content: [], stopReason: "error", errorMessage: "context overflow" }),
+		},
+	};
+	const errorDb = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	await assert.rejects(
+		queryLlm(errorCtx, errorDb, { call: makeCall(), question: "Why?", config: makeConfig() }),
+		/context overflow/,
+	);
+});
+
+test("queryLlm clips oversized command, purpose, and question in prompt metadata", async () => {
+	let content;
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (_model, context) => {
+				content = context.messages[0].content;
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	await queryLlm(ctx, db, {
+		call: makeCall({ command: "C".repeat(5000), purpose: "P".repeat(2000) }),
+		question: "Q".repeat(4000),
+		config: makeConfig(),
+	});
+	assert.ok(content.length < 3000, "prompt metadata must stay bounded");
+	assert.match(content, /command: C{999}… \[clipped\]/);
+	assert.match(content, /purpose: P{299}… \[clipped\]/);
+	assert.match(content, /question: Q{999}… \[clipped\]/);
+	assert.equal(content.includes("C".repeat(1000)), false);
+	assert.equal(content.includes("Q".repeat(1000)), false);
+});
+
+test("queryLlm threads regex into db.getLines", async () => {
+	const capturedFilters = [];
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => ({ content: [{ type: "text", text: "ok" }], stopReason: "stop" }),
+		},
+	};
+	const db = {
+		getLines: (id, filter) => {
+			capturedFilters.push(filter);
+			return { lines: [], matched_count: 0, total_lines: 0, truncated: false };
+		},
+		recordEphemeralQuery: () => {},
+	};
+	await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Literal dot?",
+		pattern: "a.b",
+		regex: false,
+		config: makeConfig(),
+	});
+	assert.deepEqual(capturedFilters[0], { pattern: "a.b", regex: false });
+	await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Regex dot?",
+		pattern: "a.b",
+		regex: true,
+		config: makeConfig(),
+	});
+	assert.deepEqual(capturedFilters[1], { pattern: "a.b", regex: true });
+});

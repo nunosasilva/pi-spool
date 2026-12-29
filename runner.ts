@@ -7,11 +7,22 @@ import type { LineInput, RunCommandOptions, RunCommandResult, StreamName } from 
 const BATCH_LINES = 100;
 const BATCH_MS = 100;
 const KILL_GRACE_MS = 2000;
+const MAX_STORED_LINE_BYTES = 64 * 1024;
 
 const SIGNAL_NUMBERS = osConstants.signals as unknown as Record<string, number>;
 
 function signalExitCode(signal: NodeJS.Signals): number {
 	return 128 + (SIGNAL_NUMBERS[signal] ?? 0);
+}
+
+/** Clip UTF-8 text to at most `maxBytes` without splitting a multibyte character. */
+function clipUtf8(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return text;
+	let end = maxBytes;
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+	return buf.subarray(0, end).toString("utf8");
 }
 
 /** `YYYYMMDD_HHMMSS_ms_<8-char hex>` (UTC timestamp + pid + random entropy). */
@@ -50,16 +61,34 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			stderr: new StringDecoder("utf8"),
 		};
 		const partial: Record<StreamName, string> = { stdout: "", stderr: "" };
+		const lineClipped: Record<StreamName, boolean> = { stdout: false, stderr: false };
+		const maxLineBytes = Math.max(
+			1,
+			Math.min(
+				MAX_STORED_LINE_BYTES,
+				Number.isFinite(opts.maxBytesPerStream)
+					? Math.floor(opts.maxBytesPerStream)
+					: MAX_STORED_LINE_BYTES,
+			),
+		);
 		let batch: LineInput[] = [];
 		let truncated = false;
 		let killed = false;
 		let timedOut = false;
 		let finished = false;
 		let spawnError: Error | undefined;
+		let dbError: string | undefined;
 		let child: ChildProcess | undefined;
 		let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		let batchTimer: ReturnType<typeof setInterval> | undefined;
+
+		const recordDbError = (op: string, error: unknown, extra = ""): void => {
+			const message = error instanceof Error ? error.message : String(error);
+			const detail = `[pi-tool-calls-db] ${op} failed${extra}: ${message}`;
+			console.error(detail);
+			dbError = dbError ? `${dbError}; ${detail}` : detail;
+		};
 
 		const flushBatch = (): void => {
 			if (batch.length === 0) return;
@@ -68,11 +97,11 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			try {
 				opts.db.appendLines(opts.id, pending);
 			} catch (error) {
-				console.error("[pi-tool-calls-db] appendLines failed:", error);
+				recordDbError("appendLines", error, ` (${pending.length} lines lost for ${opts.id})`);
 			}
 		};
 
-		const emitLine = (stream: StreamName, text: string, hadNewline: boolean): void => {
+		const emitLine = (stream: StreamName, text: string, hadNewline: boolean, wasClipped = false): void => {
 			if (capped[stream]) return;
 			const size = Buffer.byteLength(text) + (hadNewline ? 1 : 0);
 			if (
@@ -87,32 +116,63 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			lineCounts[stream] += 1;
 			lineNo[stream] += 1;
 			batch.push({ seq: ++seq, stream, line_no: lineNo[stream], text });
+			if (wasClipped) truncated = true;
 			if (batch.length >= BATCH_LINES) flushBatch();
 		};
 
 		const onChunk = (stream: StreamName, chunk: Buffer): void => {
 			// Keep draining even after caps so the child never blocks on a full pipe.
 			if (capped[stream] || finished) return;
-			const text = partial[stream] + decoder[stream].write(chunk);
+			const decoded = decoder[stream].write(chunk);
 			let start = 0;
-			let nl = text.indexOf("\n");
-			while (nl !== -1) {
-				emitLine(stream, text.slice(start, nl), true);
-				if (capped[stream]) {
+			while (start < decoded.length && !capped[stream]) {
+				if (lineClipped[stream]) {
+					// Discard the remainder of a clipped line until its terminating newline.
+					const nl = decoded.indexOf("\n", start);
+					if (nl === -1) return;
+					lineClipped[stream] = false;
+					start = nl + 1;
+					continue;
+				}
+				const nl = decoded.indexOf("\n", start);
+				const segment = nl === -1 ? decoded.slice(start) : decoded.slice(start, nl);
+				const prefix = partial[stream];
+				// Check decoded byte size of partial + segment BEFORE accumulating.
+				const combinedBytes = Buffer.byteLength(prefix) + Buffer.byteLength(segment);
+				if (combinedBytes > maxLineBytes) {
+					const clipped =
+						prefix + clipUtf8(segment, Math.max(0, maxLineBytes - Buffer.byteLength(prefix)));
+					emitLine(stream, clipped, true, true);
 					partial[stream] = "";
+					if (nl === -1) {
+						lineClipped[stream] = true;
+						return;
+					}
+					start = nl + 1;
+					continue;
+				}
+				if (nl === -1) {
+					partial[stream] = prefix + segment;
 					return;
 				}
+				emitLine(stream, prefix + segment, true);
+				partial[stream] = "";
 				start = nl + 1;
-				nl = text.indexOf("\n", start);
 			}
-			partial[stream] = text.slice(start);
 		};
 
 		const onEnd = (stream: StreamName): void => {
 			if (finished || capped[stream]) return;
 			const tail = partial[stream] + decoder[stream].end();
 			partial[stream] = "";
-			if (tail.length > 0) emitLine(stream, tail, false);
+			const wasClipped = lineClipped[stream];
+			lineClipped[stream] = false;
+			if (wasClipped || tail.length === 0) return;
+			if (Buffer.byteLength(tail) > maxLineBytes) {
+				emitLine(stream, clipUtf8(tail, maxLineBytes), false, true);
+			} else {
+				emitLine(stream, tail, false);
+			}
 		};
 
 		const killGroup = (sig: NodeJS.Signals = "SIGTERM"): void => {
@@ -140,28 +200,10 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		const finish = (exitCode: number): void => {
 			if (finished) return;
 			finished = true;
-			flushBatch();
-			if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-			if (killTimer !== undefined) clearTimeout(killTimer);
-			if (batchTimer !== undefined) clearInterval(batchTimer);
-			if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
 			const actualEc = spawnError ? -1 : exitCode;
 			const matched = actualEc === opts.expectedEc;
 			const durationMs = Date.now() - startedMs;
-			opts.db.finishCall(opts.id, {
-				actual_ec: actualEc,
-				ended_at: new Date().toISOString(),
-				duration_ms: durationMs,
-				stdout_lines: lineCounts.stdout,
-				stderr_lines: lineCounts.stderr,
-				stdout_bytes: byteCounts.stdout,
-				stderr_bytes: byteCounts.stderr,
-				truncated: truncated ? 1 : 0,
-				killed: killed ? 1 : 0,
-				timed_out: timedOut ? 1 : 0,
-				expected_ec_matched: matched ? 1 : 0,
-			});
-			resolve({
+			const result: RunCommandResult & { dbError?: string } = {
 				id: opts.id,
 				actualEc,
 				expectedEc: opts.expectedEc,
@@ -174,7 +216,35 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				killed,
 				timedOut,
 				durationMs,
-			});
+			};
+			try {
+				flushBatch();
+				if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+				if (killTimer !== undefined) clearTimeout(killTimer);
+				if (batchTimer !== undefined) clearInterval(batchTimer);
+				if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+				try {
+					opts.db.finishCall(opts.id, {
+						actual_ec: actualEc,
+						ended_at: new Date().toISOString(),
+						duration_ms: durationMs,
+						stdout_lines: lineCounts.stdout,
+						stderr_lines: lineCounts.stderr,
+						stdout_bytes: byteCounts.stdout,
+						stderr_bytes: byteCounts.stderr,
+						truncated: truncated ? 1 : 0,
+						killed: killed ? 1 : 0,
+						timed_out: timedOut ? 1 : 0,
+						expected_ec_matched: matched ? 1 : 0,
+					});
+				} catch (error) {
+					recordDbError("finishCall", error);
+				}
+				if (dbError) result.dbError = dbError;
+			} finally {
+				// Never hang the caller, even if DB writes failed.
+				resolve(result);
+			}
 		};
 
 		try {

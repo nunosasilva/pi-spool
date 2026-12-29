@@ -1,0 +1,415 @@
+import assert from "node:assert/strict";
+import test, { after, beforeEach } from "node:test";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+const require = createRequire(import.meta.url);
+const tempRoot = existsSync("/tmp/opencode") ? "/tmp/opencode" : undefined;
+const dir = mkdtempSync(join(tempRoot ?? homedir(), tempRoot ? "pi-tool-calls-db-index-" : "pi-tool-calls-db-index-"));
+const dbPath = join(dir, "calls.sqlite");
+process.env.PI_TOOL_CALLS_DB_PATH = dbPath;
+
+function findJiti() {
+	if (process.env.PI_JITI_PATH) return process.env.PI_JITI_PATH;
+	const releasesDir = join(homedir(), ".pi", "agent", "install", "releases");
+	const releases = readdirSync(releasesDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+	for (const release of releases) {
+		const candidate = join(releasesDir, release, "node_modules", "jiti");
+		try {
+			require.resolve(candidate);
+			return candidate;
+		} catch {
+			// Try the next release.
+		}
+	}
+	throw new Error("jiti not found in any installed pi release; set PI_JITI_PATH");
+}
+
+const jitiPath = findJiti();
+const releaseNodeModules = join(dirname(dirname(jitiPath)), "node_modules");
+const typeboxPath = join(releaseNodeModules, "typebox", "build", "index.mjs");
+
+const minimalType = {
+	Object: (properties) => ({ type: "object", properties }),
+	String: (options) => ({ type: "string", ...options }),
+	Number: (options) => ({ type: "number", ...options }),
+	Integer: (options) => ({ type: "integer", ...options }),
+	Boolean: (options) => ({ type: "boolean", ...options }),
+	Optional: (schema) => schema,
+	Union: (anyOf) => ({ anyOf }),
+	Literal: (constValue) => ({ type: "literal", const: constValue }),
+};
+
+const { createJiti } = require(jitiPath);
+const jiti = createJiti(import.meta.url, {
+	interopDefault: true,
+	virtualModules: {
+		"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+		...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+	},
+	...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+});
+
+const extension = (await jiti.import("../index.ts")).default;
+const dbModule = await jiti.import("../db.ts");
+
+function makePi() {
+	const tools = new Map();
+	const commands = new Map();
+	const handlers = new Map();
+	const usage = [];
+	let activeTools = ["bash", "read", "edit", "write"];
+	return {
+		pi: {
+			registerTool: (def) => tools.set(def.name, def),
+			registerCommand: (name, def) => commands.set(name, def),
+			on: (event, handler) => {
+				if (!handlers.has(event)) handlers.set(event, []);
+				handlers.get(event).push(handler);
+			},
+			getActiveTools: () => [...activeTools],
+			setActiveTools: (names) => {
+				activeTools = [...names];
+			},
+			appendUsage: (record) => usage.push(record),
+		},
+		tools,
+		commands,
+		handlers,
+		usage,
+		getActiveTools: () => [...activeTools],
+	};
+}
+
+function makeCtx(pi, overrides = {}) {
+	const notifications = [];
+	const completeCalls = [];
+	return {
+		ctx: {
+			cwd: dir,
+			ui: { notify: (message, level) => notifications.push({ message, level }) },
+			sessionManager: { getSessionId: () => "session-A" },
+			model: { provider: "local", id: "active-model" },
+			modelRegistry: {
+				find: () => undefined,
+				complete: async (model, context, options) => {
+					completeCalls.push({ model, context, options });
+					return {
+						content: [{ type: "text", text: "ephemeral answer: ERROR one" }],
+						usage: { input: 10, output: 5 },
+						provider: model.provider,
+						model: model.id,
+						stopReason: "stop",
+					};
+				},
+			},
+			...overrides,
+		},
+		notifications,
+		completeCalls,
+	};
+}
+
+const env = makePi();
+extension(env.pi);
+const { tools, commands, handlers, usage } = env;
+const { ctx } = makeCtx(env.pi);
+
+function callTool(name, params, toolCtx = ctx) {
+	return tools.get(name).execute(`call-${name}`, params, undefined, () => {}, toolCtx);
+}
+
+function textOf(result) {
+	return result.content.map((part) => part.text).join("\n");
+}
+
+async function fire(event, eventData = {}, eventCtx = ctx) {
+	for (const handler of handlers.get(event) ?? []) await handler(eventData, eventCtx);
+}
+
+beforeEach(async () => {
+	await fire("session_shutdown");
+});
+
+after(async () => {
+	await fire("session_shutdown");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("registers 4 tools and /toolcalls command", () => {
+	assert.deepEqual([...tools.keys()], ["execute", "query", "list", "delete"]);
+	assert.ok(commands.has("toolcalls"));
+	for (const tool of tools.values()) {
+		assert.ok(tool.description);
+		assert.ok(tool.parameters);
+		assert.ok(tool.promptSnippet);
+		assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0);
+	}
+});
+
+test("session_start removes bash, preserves read/edit/write, and adds our 4 tools", async () => {
+	await fire("session_start");
+	const active = env.getActiveTools();
+	assert.equal(active.includes("bash"), false);
+	for (const name of ["read", "edit", "write", "execute", "query", "list", "delete"]) {
+		assert.ok(active.includes(name), `${name} should be active`);
+	}
+});
+
+test("session_shutdown closes the loaded DB and clears state", async () => {
+	const originalClose = dbModule.ToolCallsDB.prototype.close;
+	let closes = 0;
+	dbModule.ToolCallsDB.prototype.close = function () {
+		closes++;
+		return originalClose.call(this);
+	};
+	try {
+		await fire("session_start");
+		const res = await callTool("execute", { command: "echo hello" });
+		assert.ok(res.details.id);
+		assert.equal(closes, 0);
+		await fire("session_shutdown");
+		assert.equal(closes, 1);
+		// Next tool call must lazily reopen a fresh DB handle.
+		const reopened = await callTool("execute", { command: "echo reopened" });
+		assert.ok(reopened.details.id);
+		assert.match(textOf(reopened), /reopened/);
+		await fire("session_shutdown");
+		assert.equal(closes, 2);
+	} finally {
+		dbModule.ToolCallsDB.prototype.close = originalClose;
+	}
+});
+
+test("execute returns a compact stub with ID and EC mismatch hint", async () => {
+	const ok = await callTool("execute", { command: "printf 'alpha\\nbeta\\n'" });
+	assert.equal(ok.isError, undefined);
+	assert.match(textOf(ok), /id: \d{8}_\d{6}_\d{3}_[0-9a-f]{8}/);
+	assert.match(textOf(ok), /ec: 0 \(expected 0\) OK/);
+	assert.match(textOf(ok), /\[stdout:1\] alpha/);
+	assert.match(textOf(ok), /Hint: full output is in SQLite/);
+	assert.equal(ok.details.matched, true);
+
+	const mismatch = await callTool("execute", {
+		command: "printf 'out\\n'; echo 'boom failed' >&2; exit 3",
+		purpose: "intentional failure",
+	});
+	assert.equal(mismatch.details.matched, false);
+	assert.equal(mismatch.details.actualEc, 3);
+	assert.match(textOf(mismatch), /ec: 3 \(expected 0\) MISMATCH/);
+	assert.match(textOf(mismatch), /Preview|preview stderr|\[stderr:1\] boom failed/);
+
+	const capped = await callTool("execute", { command: "true", timeout_ms: 600001 });
+	assert.equal(capped.isError, true);
+	assert.match(textOf(capped), /timeout_ms must be <= 600000/);
+});
+
+test("query deterministic modes: lines, pattern, head, tail, offset, around, summary", async () => {
+	const run = await callTool("execute", {
+		command: "printf 'a.b\\naxb\\nERROR one\\nplain\\nERROR two\\nlast\\n'",
+		purpose: "query-modes-seed",
+	});
+	const id = run.details.id;
+
+	const lines = await callTool("query", { id, mode: "lines", start_line: 2, end_line: 3 });
+	assert.equal(lines.isError, undefined);
+	assert.match(textOf(lines), /\[stdout:2\] axb/);
+	assert.match(textOf(lines), /\[stdout:3\] ERROR one/);
+	assert.equal(textOf(lines).includes("[stdout:1]"), false);
+
+	const literal = await callTool("query", { id, pattern: "a.b", regex: false });
+	assert.deepEqual(literal.details.showing, 1);
+	assert.match(textOf(literal), /\[stdout:1\] a\.b/);
+
+	const regex = await callTool("query", { id, pattern: "a.b", regex: true });
+	assert.equal(regex.details.showing, 2);
+	assert.match(textOf(regex), /\[stdout:2\] axb/);
+
+	const head = await callTool("query", { id, mode: "head", limit: 2 });
+	assert.match(textOf(head), /\[stdout:1\] a\.b/);
+	assert.match(textOf(head), /\[stdout:2\] axb/);
+	assert.equal(textOf(head).includes("[stdout:3]"), false);
+
+	const headOffset = await callTool("query", { id, mode: "head", limit: 2, offset: 1 });
+	assert.match(textOf(headOffset), /\[stdout:2\] axb/);
+	assert.match(textOf(headOffset), /\[stdout:3\] ERROR one/);
+
+	const tail = await callTool("query", { id, mode: "tail", limit: 2 });
+	assert.match(textOf(tail), /\[stdout:5\] ERROR two/);
+	assert.match(textOf(tail), /\[stdout:6\] last/);
+
+	const tailOffset = await callTool("query", { id, mode: "tail", limit: 2, offset: 5 });
+	assert.match(textOf(tailOffset), /\[stdout:6\] last/);
+	assert.equal(textOf(tailOffset).includes("[stdout:5] ERROR two"), false);
+
+	const originalGetLines = dbModule.ToolCallsDB.prototype.getLines;
+	let selectCount = 0;
+	dbModule.ToolCallsDB.prototype.getLines = function (...args) {
+		selectCount++;
+		return originalGetLines.apply(this, args);
+	};
+	let around;
+	try {
+		around = await callTool("query", { id, mode: "around", pattern: "ERROR", around: 1 });
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
+	}
+	assert.equal(selectCount, 1, "around mode must fetch all lines once");
+	assert.equal(around.details.matched, 2);
+	assert.match(textOf(around), /\[stdout:2\] axb/);
+	assert.match(textOf(around), /\[stdout:3\] ERROR one/);
+	assert.match(textOf(around), /\[stdout:4\] plain/);
+	assert.match(textOf(around), /\[stdout:6\] last/);
+
+	const summary = await callTool("query", { id, mode: "summary", limit: 2 });
+	assert.equal(summary.details.truncated, true);
+	assert.match(textOf(summary), /showing 2 of 6 matched lines/);
+
+	const conflicts = [
+		[{ id, mode: "around", around: 1, start_line: 1 }, /start_line\/end_line cannot be combined/],
+		[{ id, mode: "around", around: 1, offset: 1 }, /offset cannot be combined/],
+		[{ id, mode: "lines", question: "what?" }, /question cannot be combined/],
+		[{ id, mode: "head", start_line: 1 }, /start_line\/end_line cannot be combined/],
+	];
+	for (const [params, pattern] of conflicts) {
+		const result = await callTool("query", params);
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), pattern);
+	}
+});
+
+test("query LLM mode sends x-session-ephemeral: 1 and appends usage", async () => {
+	const run = await callTool("execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
+	const id = run.details.id;
+	const local = makeCtx(env.pi);
+	const result = await callTool("query", { id, question: "What failed?" }, local.ctx);
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details.ephemeral, true);
+	assert.match(textOf(result), /ephemeral answer: ERROR one/);
+	assert.equal(local.completeCalls.length, 1);
+	assert.equal(local.completeCalls[0].options.headers["x-session-ephemeral"], "1");
+	assert.equal(local.completeCalls[0].model.provider, "local");
+	assert.equal(local.completeCalls[0].context.messages[0].role, "user");
+	assert.ok(usage.some((rec) => rec.kind === "ephemeral"));
+
+	const explicitLlm = await callTool("query", { id, mode: "llm" }, local.ctx);
+	assert.equal(explicitLlm.details.ephemeral, true);
+	assert.equal(local.completeCalls.length, 2);
+	assert.equal(local.completeCalls[1].options.headers["x-session-ephemeral"], "1");
+});
+
+test("list filters by purpose, current session, and EC mismatch", async () => {
+	const first = await callTool("execute", { command: "printf 'ok\\n'", purpose: "seed-alpha" });
+	const second = await callTool("execute", {
+		command: "exit 2",
+		purpose: "seed-beta",
+	});
+	assert.equal(first.details.matched, true);
+	assert.equal(second.details.matched, false);
+
+	const filtered = await callTool("list", { filter: "seed-alpha" });
+	assert.equal(filtered.details.count, 1);
+	assert.match(textOf(filtered), new RegExp(first.details.id));
+	assert.equal(textOf(filtered).includes(second.details.id), false);
+
+	const mismatches = await callTool("list", { filter: "seed-", ec_mismatch_only: true });
+	assert.equal(mismatches.details.count, 1);
+	assert.match(textOf(mismatches), new RegExp(second.details.id));
+
+	const otherSession = makeCtx(env.pi, {
+		sessionManager: { getSessionId: () => "session-B" },
+	});
+	await callTool("execute", { command: "printf 'ok\\n'", purpose: "seed-gamma" }, otherSession.ctx);
+	const currentOnly = await callTool("list", { filter: "seed-", current_session_only: true });
+	assert.equal(currentOnly.details.count, 2);
+	assert.equal(textOf(currentOnly).includes("seed-gamma"), false);
+});
+
+test("delete guardrails: confirm and current-session protection", async () => {
+	const current = await callTool("execute", { command: "printf 'keep\\n'", purpose: "delete-current" });
+	const unconfirmed = await callTool("delete", { id: current.details.id, confirm: false });
+	assert.equal(unconfirmed.isError, true);
+	assert.match(textOf(unconfirmed), /confirm: true/);
+
+	const protectedCall = await callTool("delete", { id: current.details.id, confirm: true });
+	assert.equal(protectedCall.isError, true);
+	assert.match(textOf(protectedCall), /current session/);
+
+	const otherSession = makeCtx(env.pi, {
+		sessionManager: { getSessionId: () => "session-B" },
+	});
+	const other = await callTool("execute", { command: "printf 'bye\\n'", purpose: "delete-other" }, otherSession.ctx);
+	const deleted = await callTool("delete", { id: other.details.id, confirm: true });
+	assert.equal(deleted.isError, undefined);
+	assert.equal(deleted.details.deleted_calls, 1);
+
+	const forced = await callTool("delete", {
+		id: current.details.id,
+		confirm: true,
+		include_current: true,
+	});
+	assert.equal(forced.details.deleted_calls, 1);
+});
+
+test("execute surfaces runCommand dbError as an error result", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	const jitiWithDbError = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				generateCallId: runnerModule.generateCallId,
+				runCommand: async (opts) => ({
+					...(await runnerModule.runCommand(opts)),
+					dbError: "appendLines: disk full; finishCall: db closed",
+				}),
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithDbError = (await jitiWithDbError.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithDbError(isolated.pi);
+	try {
+		const result = await isolated.tools.get("execute").execute(
+			"call-db-error",
+			{ command: "printf 'partial\\n'" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /dbError: appendLines: disk full/);
+		assert.match(result.details.dbError, /finishCall: db closed/);
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+});
+
+test("main-context output clips long lines and total characters", async () => {
+	const run = await callTool("execute", {
+		command: "node -e 'for (let i = 0; i < 60; i++) console.log(\"z\".repeat(4000))'",
+		purpose: "huge-lines",
+	});
+	const stub = textOf(run);
+	const stubLines = stub.split("\n");
+	assert.ok(stubLines.length <= 50);
+	for (const line of stubLines) assert.ok(line.length <= 800, "execute line exceeds 800 chars");
+	assert.match(stub, /… \[clip\]/);
+	assert.ok(stub.length <= 24 * 1024);
+	assert.equal(run.isError, undefined);
+
+	const query = await callTool("query", { id: run.details.id, limit: 60 });
+	const body = textOf(query);
+	for (const line of body.split("\n")) {
+		assert.ok(line.length <= 800, `query line exceeds 800 chars: ${line.length}`);
+	}
+	assert.match(body, /… \[clip\]/);
+	assert.match(body, /… \[result clipped\]/);
+	assert.ok(body.length <= 24 * 1024, `query result too large: ${body.length}`);
+});

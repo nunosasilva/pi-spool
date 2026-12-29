@@ -149,6 +149,42 @@ test("config: malformed JSON, unknown keys, and bad env values are ignored", (t)
 	assert.equal("unknownKey" in cfg, false);
 });
 
+test("config: ephemeralHeader always forces x-session-ephemeral: 1", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(
+		join(agentDir, "tool-calls-db.json"),
+		JSON.stringify({ ephemeralHeader: { "X-Session-Ephemeral": "0", "x-custom": "global" } }),
+	);
+	writeFileSync(
+		join(cwd, ".pi", "tool-calls-db.json"),
+		JSON.stringify({ ephemeralHeader: { "x-session-ephemeral": "0", "x-custom": "project" } }),
+	);
+
+	const fromFiles = loadConfig({ agentDir, cwd, env: {} });
+	assert.equal(fromFiles.ephemeralHeader["x-session-ephemeral"], "1");
+	assert.equal(fromFiles.ephemeralHeader["x-custom"], "project");
+	assert.equal("X-Session-Ephemeral" in fromFiles.ephemeralHeader, false);
+
+	const fromEnv = loadConfig({
+		agentDir,
+		cwd,
+		env: { PI_TOOL_CALLS_EPHEMERAL_HEADER: '{"x-session-ephemeral":"0","x-env":"yes"}' },
+	});
+	assert.equal(fromEnv.ephemeralHeader["x-session-ephemeral"], "1");
+	assert.equal(fromEnv.ephemeralHeader["x-env"], "yes");
+
+	const emptyMap = loadConfig({
+		agentDir: join(dir, "empty-agent"),
+		cwd: join(dir, "empty-cwd"),
+		env: { PI_TOOL_CALLS_EPHEMERAL_HEADER: "{}" },
+	});
+	assert.deepEqual(emptyMap.ephemeralHeader, { "x-session-ephemeral": "1" });
+});
+
 // ---------------------------------------------------------------------------
 // db.ts
 // ---------------------------------------------------------------------------
@@ -421,6 +457,149 @@ test("db: before accepts call IDs and compact date prefixes", (t) => {
 	assert.equal(database.getCall("20260110_000000_000_cccc3333").id, "20260110_000000_000_cccc3333");
 });
 
+test("db: malformed before cutoffs throw and delete nothing", (t) => {
+	const { database } = newDB(t);
+	const ids = [
+		"20260101_000000_000_aaaa1111",
+		"20260105_000000_000_bbbb2222",
+		"20260110_000000_000_cccc3333",
+	];
+	for (const id of ids) database.createCall(callRec(id));
+	database.appendLines(ids[0], [{ seq: 1, stream: "stdout", line_no: 1, text: "keep" }]);
+
+	const bad = [
+		"yesterday",
+		"2026_01_05",
+		"2026-01-05 garbage",
+		"2026-01-05T12:00:00 trailing",
+		"20260105 garbage",
+		"20261301",
+		"2026-02-30",
+		"20260105_250000",
+		"20260101_000000_000_zzzzzzzz",
+		"",
+		"; DROP TABLE calls; --",
+	];
+	for (const before of bad) {
+		assert.throws(
+			() => database.deleteCalls({ confirm: true, before }),
+			/before/i,
+			`expected before=${JSON.stringify(before)} to be rejected`,
+		);
+	}
+	assert.equal(database.stats().calls, 3);
+	assert.equal(database.stats().lines, 1);
+	assert.equal(database.getCall(ids[0]).id, ids[0]);
+});
+
+test("db: getLines SQL pushdown parity across all filters", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_pushdown";
+	database.createCall(callRec(id));
+	const all = [];
+	let seq = 0;
+	const perStream = { stdout: 0, stderr: 0 };
+	for (let i = 0; i < 40; i++) {
+		const stream = i % 3 === 0 ? "stderr" : "stdout";
+		const lineNo = ++perStream[stream];
+		const text = i % 4 === 0
+			? `WARN alpha ${i}`
+			: i % 5 === 0
+				? "beta[broken"
+				: `plain line ${i}`;
+		all.push({ seq: ++seq, stream, line_no: lineNo, text, id: seq, call_id: id });
+	}
+	database.appendLines(id, all.map(({ seq, stream, line_no, text }) => ({ seq, stream, line_no, text })));
+
+	const reference = (filter = {}) => {
+		const matcher = filter.pattern
+			? filter.regex === false
+				? (text) => text.toLowerCase().includes(filter.pattern.toLowerCase())
+				: (() => {
+					try {
+						const re = new RegExp(filter.pattern, "i");
+						return (text) => re.test(text.slice(0, 64 * 1024));
+					} catch {
+						const needle = filter.pattern.toLowerCase();
+						return (text) => text.toLowerCase().includes(needle);
+					}
+				})()
+			: undefined;
+		const matched = all.map((l) => ({ ...l })).filter((l) => {
+			if (filter.stream && filter.stream !== "both" && l.stream !== filter.stream) return false;
+			if (filter.start_line !== undefined && l.line_no < filter.start_line) return false;
+			if (filter.end_line !== undefined && l.line_no > filter.end_line) return false;
+			if (matcher && !matcher(l.text)) return false;
+			return true;
+		});
+		let out = matched;
+		if (filter.offset) out = out.slice(filter.offset);
+		if (filter.tail !== undefined) out = out.slice(Math.max(0, out.length - filter.tail));
+		if (filter.limit !== undefined) out = out.slice(0, filter.limit);
+		return {
+			lines: out,
+			matched_count: matched.length,
+			total_lines: all.length,
+			truncated: out.length < matched.length,
+		};
+	};
+
+	const filters = [
+		{},
+		{ stream: "stderr" },
+		{ stream: "stdout", start_line: 2, end_line: 8 },
+		{ start_line: 3, end_line: 3 },
+		{ start_line: 100 },
+		{ pattern: "alpha" },
+		{ pattern: "alpha[", regex: false },
+		{ pattern: "BETA\\[" },
+		{ pattern: "nevermatches" },
+		{ limit: 7 },
+		{ offset: 5 },
+		{ tail: 6 },
+		{ limit: 0 },
+		{ tail: 0 },
+		{ offset: 5, tail: 6 },
+		{ offset: 5, tail: 6, limit: 3 },
+		{ offset: 5, limit: 4 },
+		{ tail: 6, limit: 2 },
+		{ offset: 100, tail: 3, limit: 2 },
+		{ stream: "stdout", pattern: "line", start_line: 2, offset: 2, tail: 4, limit: 2 },
+		{ stream: "stderr", pattern: "alpha", tail: 2, limit: 1 },
+	];
+	const normalize = (result) => ({ ...result, lines: result.lines.map((l) => ({ ...l })) });
+	for (const filter of filters) {
+		assert.deepEqual(
+			normalize(database.getLines(id, filter)),
+			normalize(reference(filter)),
+			`parity failed for ${JSON.stringify(filter)}`,
+		);
+	}
+
+	assert.throws(
+		() => database.getLines(id, { pattern: "a".repeat(501) }),
+		/500/,
+	);
+	assert.throws(
+		() => database.getLines(id, { pattern: "a".repeat(501), regex: false }),
+		/500/,
+	);
+});
+
+test("db: regex matching is bounded on very long lines", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_longregex";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(100 * 1024) },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "short" },
+	]);
+	const result = database.getLines(id, { pattern: "^a+$" });
+	assert.equal(result.matched_count, 1);
+	assert.equal(result.total_lines, 2);
+	assert.equal(result.lines[0].line_no, 1);
+});
+
 // ---------------------------------------------------------------------------
 // runner.ts
 // ---------------------------------------------------------------------------
@@ -598,4 +777,74 @@ test("runner: spawn error is stored as a stderr line with actualEc -1", async (t
 	const call = database.getCall(result.id);
 	assert.equal(call.actual_ec, -1);
 	assert.equal(call.expected_ec_matched, 0);
+});
+
+test("runner: a single 1 MiB line is clipped and stored without OOM", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "head -c 1048576 /dev/zero | tr '\\0' 'a'",
+		maxBytesPerStream: 1024 * 1024,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.truncated, true);
+	assert.equal(result.stdoutLines, 1);
+	assert.ok(result.stdoutBytes <= 64 * 1024 + 1, `stored bytes too large: ${result.stdoutBytes}`);
+	const lines = database.getLines(result.id);
+	assert.equal(lines.total_lines, 1);
+	assert.equal(lines.lines[0].text.length, 64 * 1024);
+	assert.equal(/^a+$/.test(lines.lines[0].text), true);
+	assert.equal(database.getCall(result.id).truncated, 1);
+
+	// Subsequent lines after a clipped line are still captured.
+	const withTail = await runCommand(runOpts(database, dir, {
+		command: "head -c 1048576 /dev/zero | tr '\\0' 'b'; echo; echo after",
+		maxBytesPerStream: 1024 * 1024,
+	}));
+	assert.equal(withTail.actualEc, 0);
+	assert.equal(withTail.truncated, true);
+	assert.equal(withTail.stdoutLines, 2);
+	assert.deepEqual(
+		database.getLines(withTail.id).lines.map((l) => [l.line_no, l.text.length]),
+		[[1, 64 * 1024], [2, 5]],
+	);
+	assert.equal(database.getLines(withTail.id, { start_line: 2 }).lines[0].text, "after");
+});
+
+test("runner: DB write failures are logged and reported without hanging", async (t) => {
+	const { database, dir } = newDB(t);
+	const errors = [];
+	const origError = console.error;
+	console.error = (...args) => errors.push(args.join(" "));
+	try {
+		const failingDb = {
+			createCall: (rec) => database.createCall(rec),
+			appendLines: () => { throw new Error("appendLines: disk full"); },
+			finishCall: () => { throw new Error("finishCall: db closed"); },
+		};
+		const result = await runCommand(runOpts(failingDb, dir, {
+			command: "printf 'first\\nsecond\\n'",
+		}));
+		assert.equal(result.actualEc, 0);
+		assert.equal(result.stdoutLines, 2);
+		assert.match(result.dbError, /appendLines.*disk full/);
+		assert.match(result.dbError, /finishCall.*db closed/);
+		assert.ok(errors.some((e) => e.includes("appendLines")));
+		assert.ok(errors.some((e) => e.includes("finishCall")));
+		assert.equal(database.getLines(result.id).total_lines, 0);
+
+		// Failure in finishCall alone still leaves captured lines stored.
+		const finishOnlyDb = {
+			createCall: (rec) => database.createCall(rec),
+			appendLines: (id, lines) => database.appendLines(id, lines),
+			finishCall: () => { throw new Error("finishCall: readonly"); },
+		};
+		const second = await runCommand(runOpts(finishOnlyDb, dir, {
+			command: "printf 'saved\\n'",
+		}));
+		assert.equal(second.actualEc, 0);
+		assert.match(second.dbError, /finishCall.*readonly/);
+		assert.equal(database.getLines(second.id).lines[0].text, "saved");
+	} finally {
+		console.error = origError;
+	}
 });

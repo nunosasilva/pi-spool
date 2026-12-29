@@ -3,11 +3,22 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import { ToolCallsDB } from "./db.ts";
-import { formatLines, queryLlm, selectLlmWindow, type QueryLlmContext } from "./query.ts";
+import {
+	formatLines,
+	queryLlm,
+	selectLlmWindow,
+	type ModelRegistryLike,
+	type QueryLlmContext,
+} from "./query.ts";
 import { generateCallId, runCommand } from "./runner.ts";
 import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 const OUR_TOOLS = ["execute", "query", "list", "delete"] as const;
+const MAX_TIMEOUT_MS = 600_000;
+const MAX_CONTEXT_LINE_CHARS = 800;
+const MAX_CONTEXT_CHARS = 24 * 1024;
+const LINE_CLIP_SUFFIX = "… [clip]";
+const RESULT_CLIP_NOTE = "… [result clipped]";
 
 let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
@@ -41,6 +52,44 @@ function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+/** Clip individual formatted lines and the total text so results never flood main context. */
+function boundContext(text: string): string {
+	const clipLine = (line: string): string =>
+		line.length <= MAX_CONTEXT_LINE_CHARS
+			? line
+			: `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
+	let acc = "";
+	for (const line of text.split("\n").map(clipLine)) {
+		const candidate = acc ? `${acc}\n${line}` : line;
+		if (candidate.length + RESULT_CLIP_NOTE.length + 1 > MAX_CONTEXT_CHARS) {
+			return acc ? `${acc}\n${RESULT_CLIP_NOTE}` : RESULT_CLIP_NOTE;
+		}
+		acc = candidate;
+	}
+	return acc;
+}
+
+/** Bound formatted line output using the shared formatLines output. */
+function boundFormattedLines(lines: LineRecord[]): string {
+	return boundContext(formatLines(lines));
+}
+
+/** Mirror db.ts pattern semantics for in-memory context windows in around mode. */
+function makePatternMatcher(pattern?: string, regex?: boolean): ((text: string) => boolean) | undefined {
+	if (pattern === undefined || pattern === "") return undefined;
+	if (regex === false) {
+		const needle = pattern.toLowerCase();
+		return (text) => text.toLowerCase().includes(needle);
+	}
+	try {
+		const re = new RegExp(pattern, "i");
+		return (text) => re.test(text);
+	} catch {
+		const needle = pattern.toLowerCase();
+		return (text) => text.toLowerCase().includes(needle);
+	}
+}
+
 function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
 	if (!config.replaceBash) return;
 	const active = pi.getActiveTools();
@@ -54,7 +103,9 @@ const executeParameters = Type.Object({
 	command: Type.String({ description: "Shell command to run via sh -c" }),
 	expected_ec: Type.Optional(Type.Integer({ description: "Expected exit code (default 0)" })),
 	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in list" })),
-	timeout_ms: Type.Optional(Type.Integer({ minimum: 1, description: "Override timeout in milliseconds" })),
+	timeout_ms: Type.Optional(
+		Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Override timeout in milliseconds (max 600000)" }),
+	),
 });
 
 const queryParameters = Type.Object({
@@ -128,12 +179,44 @@ function deterministicQuery(
 	const maxLines = Math.max(1, Math.min(params.limit ?? config.maxQueryLines, config.maxQueryLines));
 	const stream = params.stream;
 	const mode = params.mode ?? "lines";
+
+	if (params.start_line !== undefined && params.end_line !== undefined && params.start_line > params.end_line) {
+		return { error: "start_line must be <= end_line" };
+	}
+	if (mode === "around") {
+		if (params.start_line !== undefined || params.end_line !== undefined) {
+			return { error: "start_line/end_line cannot be combined with mode \"around\"" };
+		}
+		if (params.offset !== undefined) {
+			return { error: "offset cannot be combined with mode \"around\"" };
+		}
+	} else if (params.around !== undefined) {
+		return { error: "around is only valid with mode \"around\"" };
+	} else if (
+		(mode === "head" || mode === "tail" || mode === "summary") &&
+		(params.start_line !== undefined || params.end_line !== undefined)
+	) {
+		return { error: `start_line/end_line cannot be combined with mode "${mode}"` };
+	}
+
 	let result: LineQueryResult;
 
 	if (mode === "tail") {
-		result = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex, tail: maxLines });
+		result = db.getLines(call.id, {
+			stream,
+			pattern: params.pattern,
+			regex: params.regex,
+			tail: maxLines,
+			offset: params.offset,
+		});
 	} else if (mode === "head") {
-		result = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex, limit: maxLines });
+		result = db.getLines(call.id, {
+			stream,
+			pattern: params.pattern,
+			regex: params.regex,
+			limit: maxLines,
+			offset: params.offset,
+		});
 	} else if (mode === "summary") {
 		const all = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex });
 		const previewLimit = Math.min(maxLines, Math.max(config.previewLines * 2, 10));
@@ -141,23 +224,25 @@ function deterministicQuery(
 			llmInputLines: previewLimit,
 			llmInputChars: config.llmInputChars,
 		});
-		result = { ...all, lines: selected };
+		result = { ...all, lines: selected, truncated: selected.length < all.matched_count };
 	} else if (mode === "around") {
 		const context = Math.max(0, Math.min(params.around ?? 2, Math.floor(maxLines / 2)));
-		const matches = db.getLines(call.id, {
-			stream,
-			pattern: params.pattern,
-			regex: params.regex,
-			limit: Math.min(maxLines, 50),
-		});
+		// Fetch all lines of the call ONCE instead of one query per match.
+		const all = db.getLines(call.id);
+		const matcher = makePatternMatcher(params.pattern, params.regex);
+		const matches = all.lines.filter(
+			(line) =>
+				(stream === undefined || stream === "both" || line.stream === stream) &&
+				(!matcher || matcher(line.text)),
+		);
+		const matchSlice = matches.slice(0, Math.min(maxLines, 50));
+		const byStreamLine = new Map<string, LineRecord>();
+		for (const line of all.lines) byStreamLine.set(`${line.stream}:${line.line_no}`, line);
 		const collected = new Map<number, LineRecord>();
-		for (const match of matches.lines) {
-			const window = db.getLines(call.id, {
-				stream: match.stream,
-				start_line: Math.max(1, match.line_no - context),
-				end_line: match.line_no + context,
-			});
-			for (const line of window.lines) {
+		for (const match of matchSlice) {
+			for (let n = Math.max(1, match.line_no - context); n <= match.line_no + context; n++) {
+				const line = byStreamLine.get(`${match.stream}:${n}`);
+				if (!line) continue;
 				if (collected.size >= maxLines) break;
 				collected.set(line.id, line);
 			}
@@ -165,9 +250,9 @@ function deterministicQuery(
 		}
 		result = {
 			lines: [...collected.values()].sort((a, b) => a.seq - b.seq || a.id - b.id),
-			matched_count: matches.matched_count,
-			total_lines: matches.total_lines,
-			truncated: collected.size >= maxLines || matches.lines.length < matches.matched_count,
+			matched_count: matches.length,
+			total_lines: all.total_lines,
+			truncated: collected.size >= maxLines || matchSlice.length < matches.length,
 		};
 	} else {
 		result = db.getLines(call.id, {
@@ -198,6 +283,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const { config, db } = ensureState(ctx.cwd);
+			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
+				return errorResult(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`);
+			}
 			const expectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
 			try {
@@ -209,21 +297,22 @@ export default function (pi: ExtensionAPI) {
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
 					purpose: params.purpose ?? truncate(params.command, 120),
-					timeoutMs: params.timeout_ms ?? config.timeoutMs,
+					timeoutMs: Math.min(params.timeout_ms ?? config.timeoutMs, MAX_TIMEOUT_MS),
 					maxBytesPerStream: config.maxBytesPerStream,
 					maxLinesPerStream: config.maxLinesPerStream,
 					env: process.env,
 					signal,
 				});
+				const dbError = (run as typeof run & { dbError?: unknown }).dbError;
 				const preview = Math.min(Math.max(0, config.previewLines), 50);
 				const outPreview = preview > 0
-					? formatLines(db.getLines(id, { stream: "stdout", limit: preview }).lines)
+					? boundFormattedLines(db.getLines(id, { stream: "stdout", limit: preview }).lines)
 					: "";
 				const errPreview = preview > 0
-					? formatLines(db.getLines(id, { stream: "stderr", limit: preview }).lines)
+					? boundFormattedLines(db.getLines(id, { stream: "stderr", limit: preview }).lines)
 					: "";
 				const errTail = !run.matched && preview > 0
-					? formatLines(db.getLines(id, { stream: "stderr", tail: preview }).lines)
+					? boundFormattedLines(db.getLines(id, { stream: "stderr", tail: preview }).lines)
 					: "";
 				const parts = [
 					`id: ${run.id}`,
@@ -237,7 +326,7 @@ export default function (pi: ExtensionAPI) {
 				parts.push(
 					`Hint: full output is in SQLite. Use query with id "${run.id}" for exact lines (pattern/head/tail/around) or question "..." for an ephemeral LLM answer.`,
 				);
-				return textResult(parts.join("\n"), {
+				const details = {
 					id: run.id,
 					actualEc: run.actualEc,
 					expectedEc: run.expectedEc,
@@ -249,7 +338,15 @@ export default function (pi: ExtensionAPI) {
 					truncated: run.truncated,
 					killed: run.killed,
 					timedOut: run.timedOut,
-				});
+				};
+				if (dbError !== undefined) {
+					const dbErrorMessage = dbError instanceof Error ? dbError.message : String(dbError);
+					return errorResult(
+						`${boundContext(parts.join("\n"))}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`,
+						{ ...details, dbError: dbErrorMessage },
+					);
+				}
+				return textResult(boundContext(parts.join("\n")), details);
 			} catch (err) {
 				return errorResult(`execute failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
@@ -269,27 +366,39 @@ export default function (pi: ExtensionAPI) {
 		parameters: queryParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const { config, db } = ensureState(ctx.cwd);
-			const isLlm = params.mode === "llm" || Boolean(params.question?.trim());
+			const hasQuestion = Boolean(params.question?.trim());
+			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
+				return errorResult(
+					`question cannot be combined with deterministic mode "${params.mode}"; use mode "llm" or omit mode`,
+				);
+			}
+			const isLlm = params.mode === "llm" || hasQuestion;
 			try {
 				if (isLlm) {
 					const resolved = db.getCall(params.id);
 					if (!resolved) return errorResult(`Call not found: ${params.id}`);
 					const question = params.question?.trim() || "Summarize the important output and any errors.";
-					const queryCtx = Object.create(ctx) as QueryLlmContext & { appendUsage: typeof pi.appendUsage };
-					queryCtx.appendUsage = (record) => pi.appendUsage(record);
+					const queryCtx: QueryLlmContext = {
+						model: ctx.model,
+						modelRegistry: ctx.modelRegistry as unknown as ModelRegistryLike,
+						appendUsage: (record) => pi.appendUsage(record),
+					};
 					const answer = await queryLlm(queryCtx, db, {
 						call: resolved,
 						question,
 						pattern: params.pattern,
+						regex: params.regex,
 						stream: params.stream,
 						config,
 						signal: signal ?? ctx.signal,
 					});
 					return textResult(
-						[
-							`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)`,
-							answer.text || "(empty answer)",
-						].join("\n"),
+						boundContext(
+							[
+								`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)`,
+								answer.text || "(empty answer)",
+							].join("\n"),
+						),
 						{
 							id: resolved.id,
 							model: answer.model,
@@ -307,9 +416,9 @@ export default function (pi: ExtensionAPI) {
 					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`,
 				].join("\n");
-				const body = formatLines(result.lines);
+				const body = boundFormattedLines(result.lines);
 				const hint = `Hint: use query with question "..." on id "${call.id}" for an ephemeral LLM answer.`;
-				return textResult([header, body, hint].filter(Boolean).join("\n"), {
+				return textResult(boundContext([header, body, hint].filter(Boolean).join("\n")), {
 					id: call.id,
 					mode: params.mode ?? "lines",
 					showing: result.lines.length,
@@ -351,7 +460,7 @@ export default function (pi: ExtensionAPI) {
 					].join(" | "),
 				);
 				return textResult(
-					[`id | ec | lines (out/err) | purpose`, ...rows].join("\n"),
+					boundContext([`id | ec | lines (out/err) | purpose`, ...rows].join("\n")),
 					{ count: calls.length },
 				);
 			} catch (err) {
@@ -399,6 +508,12 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		const { config } = ensureState(ctx.cwd);
 		applyToolSet(pi, config);
+	});
+
+	pi.on("session_shutdown", async () => {
+		loadedDb?.close();
+		loadedDb = undefined;
+		loadedConfig = undefined;
 	});
 
 	pi.registerCommand("toolcalls", {

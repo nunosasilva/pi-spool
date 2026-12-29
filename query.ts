@@ -29,6 +29,7 @@ export interface AssistantResponseLike {
 	content?: Array<{ type?: string; text?: string }>;
 	usage?: unknown;
 	errorMessage?: string;
+	stopReason?: string;
 	model?: string;
 	provider?: string;
 }
@@ -65,9 +66,18 @@ export interface QueryLlmArgs {
 	call: CallRecord;
 	question: string;
 	pattern?: string;
+	regex?: boolean;
 	stream?: string;
 	config: ToolCallsConfig;
 	signal?: AbortSignal;
+}
+
+const COMMAND_CAP = 1000;
+const PURPOSE_CAP = 300;
+const QUESTION_CAP = 1000;
+
+function clipText(text: string, max: number): string {
+	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
 }
 
 export interface QueryLlmResult {
@@ -153,7 +163,7 @@ export function selectLlmWindow(
 		selected.push(line);
 		chars += cost;
 	}
-	return selected.sort((a, b) => a.seq - b.seq || a.index - b.index);
+	return selected.sort((a, b) => a.seq - b.seq || a.id - b.id);
 }
 
 function resolveModel(
@@ -189,18 +199,20 @@ export async function queryLlm(
 	db: ToolCallsDB,
 	args: QueryLlmArgs,
 ): Promise<QueryLlmResult> {
-	const { call, question, pattern, stream, signal } = args;
+	const { call, question, pattern, regex, stream, signal } = args;
 	const config = args.config;
-	// Guarantee the ephemeral header even if a caller passed an empty header map.
-	if (!config.ephemeralHeader || Object.keys(config.ephemeralHeader).length === 0) {
-		config.ephemeralHeader = { "x-session-ephemeral": "1" };
-	}
+	// Merge at call time so config.ephemeralHeader can never drop the ephemeral marker (or override its value).
+	const headers: Record<string, string> = {
+		...(config.ephemeralHeader ?? {}),
+		"x-session-ephemeral": "1",
+	};
 	const model = resolveModel(ctx, config);
 	const modelLabel = `${model.provider}/${model.id}`;
 
-	const lineFilter: { stream?: StreamName | "both"; pattern?: string } = {};
+	const lineFilter: { stream?: StreamName | "both"; pattern?: string; regex?: boolean } = {};
 	if (stream === "stdout" || stream === "stderr" || stream === "both") lineFilter.stream = stream;
 	if (pattern) lineFilter.pattern = pattern;
+	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
 	const selected = selectLlmWindow(lineResult, {
 		llmInputLines: config.llmInputLines,
@@ -209,13 +221,13 @@ export async function queryLlm(
 
 	const metadata = [
 		`call_id: ${call.id}`,
-		`purpose: ${call.purpose}`,
-		`command: ${call.command}`,
+		`purpose: ${clipText(call.purpose, PURPOSE_CAP)}`,
+		`command: ${clipText(call.command, COMMAND_CAP)}`,
 		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
 		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 		`lines_provided: ${selected.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} total)`,
 	];
-	if (pattern) metadata.push(`pattern: ${pattern}`);
+	if (pattern) metadata.push(`pattern: ${clipText(pattern, 200)}`);
 	if (stream) metadata.push(`stream: ${stream}`);
 	if (call.truncated) metadata.push("output_capped: true");
 	const content = [
@@ -223,7 +235,7 @@ export async function queryLlm(
 		"--- output ---",
 		formatLines(selected),
 		"--- end output ---",
-		`question: ${question}`,
+		`question: ${clipText(question, QUESTION_CAP)}`,
 	].join("\n");
 
 	const record = (text: string, error?: string): void => {
@@ -235,7 +247,7 @@ export async function queryLlm(
 			mode: "llm",
 			model: modelLabel,
 			lines_provided: selected.length,
-			header_sent: JSON.stringify(config.ephemeralHeader),
+			header_sent: JSON.stringify(headers),
 			created_at: new Date().toISOString(),
 			response_chars: text.length,
 			...(error ? { error } : {}),
@@ -252,7 +264,7 @@ export async function queryLlm(
 		response = await ctx.modelRegistry.complete(
 			model,
 			{ systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] },
-			{ headers: config.ephemeralHeader, signal, maxTokens: config.ephemeralMaxTokens },
+			{ headers, signal, maxTokens: config.ephemeralMaxTokens },
 		);
 	} catch (err) {
 		record("", err instanceof Error ? err.message : String(err));
@@ -260,6 +272,17 @@ export async function queryLlm(
 	}
 
 	const text = extractText(response);
+	const stopReason = response?.stopReason;
+	const isErrorStop =
+		stopReason === "error" ||
+		(stopReason !== undefined && stopReason !== "stop" && stopReason !== "length" && text.length === 0);
+	if (isErrorStop || response?.errorMessage) {
+		const detail =
+			response?.errorMessage ||
+			`model stopped with ${stopReason ?? "error"} without an answer`;
+		record("", detail);
+		throw new Error(`ephemeral LLM query failed: ${detail}`);
+	}
 	const usage = response?.usage;
 	const provider = response?.provider ?? model.provider;
 	const appendUsage = ctx.appendUsage ?? ctx.pi?.appendUsage;

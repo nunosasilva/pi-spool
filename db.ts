@@ -78,6 +78,9 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 	"expected_ec_matched",
 ]);
 
+const MAX_PATTERN_CHARS = 500;
+const MAX_REGEX_INPUT_CHARS = 64 * 1024;
+
 function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
@@ -85,13 +88,16 @@ function escapeLike(value: string): string {
 function makePatternMatcher(filter?: LineFilter): ((text: string) => boolean) | undefined {
 	const pattern = filter?.pattern;
 	if (pattern === undefined || pattern === "") return undefined;
+	if (pattern.length > MAX_PATTERN_CHARS) {
+		throw new Error(`getLines: pattern exceeds ${MAX_PATTERN_CHARS} characters`);
+	}
 	if (filter.regex === false) {
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
 	}
 	try {
 		const re = new RegExp(pattern, "i");
-		return (text) => re.test(text);
+		return (text) => re.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
 	} catch {
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
@@ -203,72 +209,161 @@ export class ToolCallsDB {
 			.all(...params) as CallRecord[];
 	}
 
+	private lineWhere(callId: string, filter?: LineFilter): { sql: string; params: unknown[] } {
+		const conditions = ["call_id = ?"];
+		const params: unknown[] = [callId];
+		const stream = filter?.stream;
+		if (stream !== undefined && stream !== "both") {
+			conditions.push("stream = ?");
+			params.push(stream);
+		}
+		if (filter?.start_line !== undefined && Number.isFinite(filter.start_line)) {
+			conditions.push("line_no >= ?");
+			params.push(Math.floor(filter.start_line));
+		}
+		if (filter?.end_line !== undefined && Number.isFinite(filter.end_line)) {
+			conditions.push("line_no <= ?");
+			params.push(Math.floor(filter.end_line));
+		}
+		return { sql: conditions.join(" AND "), params };
+	}
+
 	getLines(idOrPrefix: string, filter?: LineFilter): LineQueryResult {
 		const call = this.getCall(idOrPrefix);
 		if (!call) return { lines: [], matched_count: 0, total_lines: 0, truncated: false };
-		const all = this.db
-			.prepare("SELECT * FROM lines WHERE call_id = ? ORDER BY seq ASC, id ASC")
-			.all(call.id) as LineRecord[];
-		const stream = filter?.stream;
 		const matcher = makePatternMatcher(filter);
-		const start = filter?.start_line;
-		const end = filter?.end_line;
-		const matched = all.filter((line) => {
-			if (stream !== undefined && stream !== "both" && line.stream !== stream) return false;
-			if (start !== undefined && line.line_no < start) return false;
-			if (end !== undefined && line.line_no > end) return false;
-			if (matcher && !matcher(line.text)) return false;
-			return true;
-		});
-		let out = matched;
-		const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
-		if (offset > 0) out = out.slice(offset);
-		if (filter?.tail !== undefined && filter.tail >= 0) {
-			const n = Math.floor(filter.tail);
-			out = out.slice(Math.max(0, out.length - n));
-		}
-		if (filter?.limit !== undefined && filter.limit >= 0) {
-			out = out.slice(0, Math.floor(filter.limit));
+		const { sql: where, params } = this.lineWhere(call.id, filter);
+		const totalLines = (
+			this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?").get(call.id) as { n: number }
+		).n;
+		const offset =
+			filter?.offset !== undefined && Number.isFinite(filter.offset)
+				? Math.max(0, Math.floor(filter.offset))
+				: 0;
+		const tail =
+			filter?.tail !== undefined && Number.isFinite(filter.tail) && filter.tail >= 0
+				? Math.floor(filter.tail)
+				: undefined;
+		const limit =
+			filter?.limit !== undefined && Number.isFinite(filter.limit) && filter.limit >= 0
+				? Math.floor(filter.limit)
+				: undefined;
+
+		let matchedCount: number;
+		let out: LineRecord[];
+		if (matcher) {
+			// SQL pushes down call/stream/line_no; JS handles the pattern on a bounded prefix.
+			matchedCount = 0;
+			const found: LineRecord[] = [];
+			const stmt = this.db.prepare(`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC`);
+			for (const line of stmt.iterate(...params) as Iterable<LineRecord>) {
+				if (matcher(line.text)) {
+					matchedCount++;
+					found.push(line);
+				}
+			}
+			let sliced = found;
+			if (offset > 0) sliced = sliced.slice(offset);
+			if (tail !== undefined) sliced = sliced.slice(Math.max(0, sliced.length - tail));
+			if (limit !== undefined) sliced = sliced.slice(0, limit);
+			out = sliced;
+		} else {
+			matchedCount = (
+				this.db.prepare(`SELECT COUNT(*) AS n FROM lines WHERE ${where}`).get(...params) as { n: number }
+			).n;
+			if (tail !== undefined) {
+				// Apply offset ascending, take the last `tail` rows, then first `limit` of those — all in SQL.
+				const sql =
+					`SELECT * FROM (SELECT * FROM (SELECT * FROM lines WHERE ${where} ` +
+					`ORDER BY seq ASC, id ASC LIMIT -1 OFFSET ?) ORDER BY seq DESC, id DESC LIMIT ?) ` +
+					`ORDER BY seq ASC, id ASC` +
+					(limit !== undefined ? " LIMIT ?" : "");
+				out = this.db
+					.prepare(sql)
+					.all(...params, offset, tail, ...(limit !== undefined ? [limit] : [])) as LineRecord[];
+			} else {
+				out = this.db
+					.prepare(`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ? OFFSET ?`)
+					.all(...params, limit ?? -1, offset) as LineRecord[];
+			}
 		}
 		return {
 			lines: out,
-			matched_count: matched.length,
-			total_lines: all.length,
-			truncated: out.length < matched.length,
+			matched_count: matchedCount,
+			total_lines: totalLines,
+			truncated: out.length < matchedCount,
 		};
 	}
 
-	private beforePredicate(before: string): { sql: string; params: string[] } | undefined {
-		const parts: string[] = [];
-		const params: string[] = [];
-		const iso = before.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?/);
-		const compact = before.match(/^(\d{4})(\d{2})(\d{2})(?:_?(\d{2})(\d{2})(\d{2}))?$/);
-		if (iso) {
-			parts.push("started_at < ?");
-			params.push(before.slice(0, iso[0].length));
-			parts.push("id < ?");
-			params.push(`${iso[1]}${iso[2]}${iso[3]}_${iso[4] ?? "00"}${iso[5] ?? "00"}${iso[6] ?? "00"}`);
-		} else if (compact) {
-			parts.push("id < ?");
-			params.push(`${compact[1]}${compact[2]}${compact[3]}${compact[4] ? `_${compact[4]}${compact[5]}${compact[6]}` : ""}`);
-			parts.push("started_at < ?");
-			params.push(
-				`${compact[1]}-${compact[2]}-${compact[3]}${compact[4] ? `T${compact[4]}:${compact[5]}:${compact[6]}` : ""}`,
+	/**
+	 * Strictly validate a `before` cutoff and return ONE authoritative cutoff expression.
+	 * Accepts only anchored ISO date/timestamp, anchored compact YYYYMMDD[_HHMMSS],
+	 * or a resolvable exact call ID / unique prefix. Anything else throws.
+	 */
+	private beforePredicate(before: string): { sql: string; params: unknown[] } {
+		const value = before.trim();
+		const invalid = (): Error =>
+			new Error(
+				`Invalid before cutoff ${JSON.stringify(before)}: expected ANSI/ISO date (YYYY-MM-DD), ` +
+					`ISO timestamp (YYYY-MM-DD[T ]HH:MM:SS[.sss][Z]), compact YYYYMMDD[_HHMMSS], or a call ID`,
 			);
-		} else {
-			parts.push("id < ?");
-			params.push(before);
-		}
-		try {
-			const ref = this.getCall(before);
-			if (ref) {
-				parts.push("started_at < ?", "id < ?");
-				params.push(ref.started_at, ref.id);
+		const validDate = (y: number, m: number, d: number, hh = 0, mm = 0, ss = 0): boolean => {
+			if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return false;
+			const probe = new Date(Date.UTC(y, m - 1, d));
+			return probe.getUTCFullYear() === y && probe.getUTCMonth() === m - 1 && probe.getUTCDate() === d;
+		};
+		if (value.length === 0 || value.length > 128) throw invalid();
+
+		const iso = value.match(
+			/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:?\d{2})?)?$/,
+		);
+		if (iso) {
+			const [, y, mo, d, hh, mi, ss, ms, tz] = iso;
+			if (!validDate(Number(y), Number(mo), Number(d), Number(hh ?? 0), Number(mi ?? 0), Number(ss ?? 0))) {
+				throw invalid();
 			}
-		} catch {
-			// Ambiguous prefix: fall back to the textual cutoff above.
+			let cutoff: string;
+			if (hh === undefined) {
+				cutoff = `${y}-${mo}-${d}T00:00:00.000Z`;
+			} else if (tz) {
+				const parsed = Date.parse(`${y}-${mo}-${d}T${hh}:${mi}:${ss}.${(ms ?? "0").padEnd(3, "0")}${tz}`);
+				if (!Number.isFinite(parsed)) throw invalid();
+				cutoff = new Date(parsed).toISOString();
+			} else {
+				cutoff = `${y}-${mo}-${d}T${hh}:${mi}:${ss}.${(ms ?? "0").padEnd(3, "0")}Z`;
+			}
+			return { sql: "started_at < ?", params: [cutoff] };
 		}
-		return parts.length ? { sql: `(${parts.join(" AND ")})`, params } : undefined;
+
+		const compact = value.match(/^(\d{4})(\d{2})(\d{2})(?:_(\d{2})(\d{2})(\d{2}))?$/);
+		if (compact) {
+			const [, y, mo, d, hh, mi, ss] = compact;
+			if (!validDate(Number(y), Number(mo), Number(d), Number(hh ?? 0), Number(mi ?? 0), Number(ss ?? 0))) {
+				throw invalid();
+			}
+			const cutoff = `${y}-${mo}-${d}T${hh ?? "00"}:${mi ?? "00"}:${ss ?? "00"}.000Z`;
+			return { sql: "started_at < ?", params: [cutoff] };
+		}
+
+		// Anything else must be an exact call ID or unique prefix that actually resolves.
+		if (/^\d{8}_\d{6}_\d{3}_[0-9a-f]{1,8}$/i.test(value)) {
+			let ref: CallRecord | undefined;
+			try {
+				ref = this.getCall(value);
+			} catch (error) {
+				throw new Error(
+					`Invalid before cutoff ${JSON.stringify(before)}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			if (!ref) throw invalid();
+			// Lexicographic (started_at, id) cutoff: a single boundary that includes older IDs
+			// started at the exact same millisecond.
+			return {
+				sql: "(started_at < ? OR (started_at = ? AND id < ?))",
+				params: [ref.started_at, ref.started_at, ref.id],
+			};
+		}
+		throw invalid();
 	}
 
 	deleteCalls(opts: DeleteOptions): DeleteResult {
@@ -307,10 +402,8 @@ export class ToolCallsDB {
 			}
 			if (opts.before !== undefined) {
 				const pred = this.beforePredicate(opts.before);
-				if (pred) {
-					conditions.push(pred.sql);
-					params.push(...pred.params);
-				}
+				conditions.push(pred.sql);
+				params.push(...pred.params);
 			}
 			if (conditions.length === 0) return { deleted_calls: 0, deleted_lines: 0 };
 			where = conditions.join(" AND ");
