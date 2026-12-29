@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const require = createRequire(import.meta.url);
+
+function findJiti() {
+	if (process.env.PI_JITI_PATH) return process.env.PI_JITI_PATH;
+	const releasesDir = join(homedir(), ".pi", "agent", "install", "releases");
+	const releases = readdirSync(releasesDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+	for (const release of releases) {
+		const candidate = join(releasesDir, release, "node_modules", "jiti");
+		try {
+			require.resolve(candidate);
+			return candidate;
+		} catch {
+			// Try the next release.
+		}
+	}
+	throw new Error("jiti not found in any installed pi release; set PI_JITI_PATH");
+}
+
+const { createJiti } = require(findJiti());
+const jiti = createJiti(import.meta.url, { interopDefault: true });
+const { EPHEMERAL_SYSTEM_PROMPT, formatLines, queryLlm, selectLlmWindow } = await jiti.import("../query.ts");
+
+const CALL_ID = "20260101_000000_000_deadbeef";
+
+function line(seq, stream, line_no, text, id = seq) {
+	return { id, call_id: CALL_ID, seq, stream, line_no, text };
+}
+
+function makeConfig(overrides = {}) {
+	return {
+		dbPath: "/tmp/opencode/pi-tool-calls-db-test.sqlite",
+		timeoutMs: 120000,
+		maxBytesPerStream: 5 * 1024 * 1024,
+		maxLinesPerStream: 50000,
+		previewLines: 5,
+		maxQueryLines: 200,
+		llmInputLines: 300,
+		llmInputChars: 60000,
+		ephemeralModel: undefined,
+		ephemeralHeader: { "x-session-ephemeral": "1" },
+		ephemeralMaxTokens: 2048,
+		deleteEnabled: true,
+		replaceBash: true,
+		...overrides,
+	};
+}
+
+function makeCall(overrides = {}) {
+	return {
+		id: CALL_ID,
+		pi_session_id: "sess-1",
+		cwd: "/tmp",
+		command: "make test",
+		expected_ec: 0,
+		actual_ec: 1,
+		purpose: "run tests",
+		started_at: "2026-01-01T00:00:00.000Z",
+		ended_at: "2026-01-01T00:00:01.000Z",
+		duration_ms: 1000,
+		stdout_lines: 3,
+		stderr_lines: 2,
+		stdout_bytes: 100,
+		stderr_bytes: 40,
+		truncated: 0,
+		killed: 0,
+		timed_out: 0,
+		expected_ec_matched: 0,
+		...overrides,
+	};
+}
+
+test("formatLines prefixes each line with [stream:line_no]", () => {
+	const lines = [line(1, "stdout", 1, "first"), line(2, "stderr", 1, "boom")];
+	assert.equal(formatLines(lines), "[stdout:1] first\n[stderr:1] boom");
+	assert.equal(formatLines([]), "");
+});
+
+test("selectLlmWindow prioritizes stderr, error-ish lines, and stdout head/tail in seq order", () => {
+	const lines = [
+		line(1, "stdout", 1, "head one"),
+		line(2, "stdout", 2, "plain two"),
+		line(3, "stdout", 3, "plain three"),
+		line(4, "stdout", 4, "plain four"),
+		line(5, "stdout", 5, "tail five"),
+		line(6, "stdout", 6, "fatal: disk full"),
+		line(7, "stderr", 1, "warning: deprecated flag"),
+		line(8, "stderr", 2, "stack trace details"),
+	];
+	const result = { lines, matched_count: lines.length, total_lines: lines.length, truncated: false };
+	const selected = selectLlmWindow(result, { llmInputLines: 5, llmInputChars: 60000 });
+	assert.equal(selected.length, 5);
+	const formatted = formatLines(selected);
+	assert.match(formatted, /\[stderr:1\] warning: deprecated flag/);
+	assert.match(formatted, /\[stderr:2\] stack trace details/);
+	assert.match(formatted, /\[stdout:6\] fatal: disk full/);
+	assert.match(formatted, /\[stdout:1\] head one/);
+	assert.match(formatted, /\[stdout:5\] tail five/);
+	// Output must still be in seq order.
+	const seqs = selected.map((l) => l.seq);
+	assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
+});
+
+test("selectLlmWindow enforces hard line and char caps", () => {
+	const lines = Array.from({ length: 40 }, (_, i) =>
+		line(i + 1, "stdout", i + 1, `row ${i + 1} ${"x".repeat(20)}`),
+	);
+	const result = { lines, matched_count: 40, total_lines: 40, truncated: false };
+	const selected = selectLlmWindow(result, { llmInputLines: 8, llmInputChars: 60000 });
+	assert.equal(selected.length, 8);
+	assert.ok(formatLines(selected).length <= 60000);
+
+	const charCapped = selectLlmWindow(result, { llmInputLines: 20, llmInputChars: 120 });
+	assert.ok(formatLines(charCapped).length <= 120);
+	assert.ok(charCapped.length > 0);
+
+	const huge = [line(1, "stderr", 1, "E".repeat(1000))];
+	const clipped = selectLlmWindow(
+		{ lines: huge, matched_count: 1, total_lines: 1, truncated: false },
+		{ llmInputLines: 10, llmInputChars: 30 },
+	);
+	assert.equal(clipped.length, 1);
+	assert.ok(formatLines(clipped).length <= 30);
+
+	assert.deepEqual(
+		selectLlmWindow(result, { llmInputLines: 0, llmInputChars: 1000 }),
+		[],
+	);
+});
+
+test("queryLlm sends x-session-ephemeral: 1, records usage/query, and does not mutate main context", async () => {
+	const history = [{ role: "user", content: "main conversation history" }];
+	const historySnapshot = JSON.stringify(history);
+	const activeModel = { provider: "local", id: "exact-active-model" };
+	const usage = { input: 42, output: 7, totalTokens: 49, cost: { total: 0 } };
+	let captured;
+	const ctx = {
+		model: activeModel,
+		sessionManager: { getMessages: () => history },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (model, context, options) => {
+				captured = { model, context, options };
+				return {
+					role: "assistant",
+					content: [{ type: "text", text: "The test failed on line 3." }],
+					usage,
+					provider: model.provider,
+					model: model.id,
+				};
+			},
+		},
+		pi: {
+			appendUsage: (record) => usageRecords.push(record),
+		},
+	};
+	const usageRecords = [];
+	const queryRecords = [];
+	const storedLines = [
+		line(1, "stdout", 1, "running suite"),
+		line(2, "stdout", 2, "1 test failed"),
+		line(3, "stderr", 1, "AssertionError: expected 1 to equal 2"),
+	];
+	const db = {
+		getLines: (id, filter) => {
+			assert.equal(id, CALL_ID);
+			const filtered = filter?.stream && filter.stream !== "both"
+				? storedLines.filter((l) => l.stream === filter.stream)
+				: storedLines;
+			return { lines: filtered, matched_count: filtered.length, total_lines: storedLines.length, truncated: false };
+		},
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	const config = makeConfig();
+	const signal = new AbortController().signal;
+
+	const answer = await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "What failed?",
+		config,
+		signal,
+	});
+
+	assert.equal(answer.text, "The test failed on line 3.");
+	assert.equal(answer.linesProvided, 3);
+	assert.equal(answer.model, "local/exact-active-model");
+	assert.equal(answer.usage, usage);
+
+	assert.ok(captured, "modelRegistry.complete must be called");
+	assert.equal(captured.model, activeModel);
+	assert.deepEqual(captured.options.headers, { "x-session-ephemeral": "1" });
+	assert.equal(captured.options.headers["x-session-ephemeral"], "1");
+	assert.equal(captured.options.maxTokens, 2048);
+	assert.equal(captured.options.signal, signal);
+	assert.equal(captured.context.systemPrompt, EPHEMERAL_SYSTEM_PROMPT);
+	assert.equal(captured.context.messages.length, 1);
+	assert.equal(captured.context.messages[0].role, "user");
+	const content = captured.context.messages[0].content;
+	assert.match(content, /call_id: 20260101_000000_000_deadbeef/);
+	assert.match(content, /exit_code: 1 \(expected 0\)/);
+	assert.match(content, /\[stderr:1\] AssertionError: expected 1 to equal 2/);
+	assert.match(content, /question: What failed\?/);
+
+	assert.equal(usageRecords.length, 1);
+	assert.equal(usageRecords[0].kind, "ephemeral");
+	assert.equal(usageRecords[0].provider, "local");
+	assert.equal(usageRecords[0].usage, usage);
+	assert.equal(usageRecords[0].note, "tool-calls-db query");
+
+	assert.equal(queryRecords.length, 1);
+	assert.equal(queryRecords[0].call_id, "20260101_000000_000_deadbeef");
+	assert.equal(queryRecords[0].pi_session_id, "sess-1");
+	assert.equal(queryRecords[0].question, "What failed?");
+	assert.equal(queryRecords[0].mode, "llm");
+	assert.equal(queryRecords[0].model, "local/exact-active-model");
+	assert.equal(queryRecords[0].lines_provided, 3);
+	assert.equal(queryRecords[0].response_chars, answer.text.length);
+	assert.match(queryRecords[0].header_sent, /x-session-ephemeral/);
+	assert.match(queryRecords[0].header_sent, /"1"/);
+
+	// Main session context/history stays untouched.
+	assert.equal(JSON.stringify(history), historySnapshot);
+	assert.equal(captured.context.messages.length, 1);
+	assert.equal("messages" in ctx, false);
+});
+
+test("queryLlm resolves config.ephemeralModel via modelRegistry.find and still sends the ephemeral header", async () => {
+	const overrideModel = { provider: "local", id: "cheap-model" };
+	let captured;
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: (provider, id) => (provider === "local" && id === "cheap-model" ? overrideModel : undefined),
+			complete: async (model, context, options) => {
+				captured = { model, context, options };
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		},
+	};
+	const queryRecords = [];
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	const answer = await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Summarize",
+		config: makeConfig({ ephemeralModel: "local/cheap-model" }),
+	});
+	assert.equal(captured.model, overrideModel);
+	assert.equal(captured.options.headers["x-session-ephemeral"], "1");
+	assert.equal(captured.context.systemPrompt, EPHEMERAL_SYSTEM_PROMPT);
+	assert.equal(answer.model, "local/cheap-model");
+	assert.equal(queryRecords.length, 1);
+	assert.equal(queryRecords[0].header_sent, JSON.stringify({ "x-session-ephemeral": "1" }));
+});
+
+test("queryLlm records an error and rethrows when the model call fails", async () => {
+	const queryRecords = [];
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => {
+				throw new Error("provider unreachable");
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	await assert.rejects(
+		queryLlm(ctx, db, { call: makeCall(), question: "Why?", config: makeConfig() }),
+		/provider unreachable/,
+	);
+	assert.equal(queryRecords.length, 1);
+	assert.equal(queryRecords[0].error, "provider unreachable");
+	assert.match(queryRecords[0].header_sent, /x-session-ephemeral/);
+});

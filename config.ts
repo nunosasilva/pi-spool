@@ -1,0 +1,146 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ToolCallsConfig } from "./types.ts";
+
+export type { ToolCallsConfig } from "./types.ts";
+
+const CONFIG_FILE = "tool-calls-db.json";
+
+function defaultAgentDir(): string {
+	return join(homedir(), ".pi", "agent");
+}
+
+function defaults(agentDir: string): ToolCallsConfig {
+	return {
+		dbPath: join(agentDir, "tool-calls-db", "calls.sqlite"),
+		timeoutMs: 120000,
+		maxBytesPerStream: 5 * 1024 * 1024,
+		maxLinesPerStream: 50000,
+		previewLines: 5,
+		maxQueryLines: 200,
+		llmInputLines: 300,
+		llmInputChars: 60000,
+		ephemeralModel: undefined,
+		ephemeralHeader: { "x-session-ephemeral": "1" },
+		ephemeralMaxTokens: 2048,
+		deleteEnabled: true,
+		replaceBash: true,
+	};
+}
+
+function parseNumber(value: unknown): number | undefined {
+	if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : undefined;
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!/^\d+(\.\d+)?$/.test(trimmed)) return undefined;
+	const n = Number(trimmed);
+	return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function parseBoolean(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") return value;
+	if (typeof value !== "string") return undefined;
+	const v = value.trim().toLowerCase();
+	if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+	if (v === "0" || v === "false" || v === "no" || v === "off") return false;
+	return undefined;
+}
+
+function parseString(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function parseHeader(value: unknown): Record<string, string> | undefined {
+	let parsed: unknown = value;
+	if (typeof value === "string") {
+		try {
+			parsed = JSON.parse(value);
+		} catch {
+			return undefined;
+		}
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(parsed)) {
+		if (typeof v !== "string") return undefined;
+		out[k] = v;
+	}
+	return out;
+}
+
+const NUMBER_KEYS = [
+	"timeoutMs",
+	"maxBytesPerStream",
+	"maxLinesPerStream",
+	"previewLines",
+	"maxQueryLines",
+	"llmInputLines",
+	"llmInputChars",
+	"ephemeralMaxTokens",
+] as const;
+const BOOLEAN_KEYS = ["deleteEnabled", "replaceBash"] as const;
+
+function applyFile(config: ToolCallsConfig, path: string): void {
+	if (!existsSync(path)) return;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(path, "utf-8"));
+	} catch {
+		return;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+	const raw = parsed as Record<string, unknown>;
+	const dbPath = parseString(raw.dbPath);
+	if (dbPath !== undefined) config.dbPath = dbPath;
+	const model = parseString(raw.ephemeralModel);
+	if (model !== undefined) config.ephemeralModel = model;
+	const header = parseHeader(raw.ephemeralHeader);
+	if (header !== undefined) config.ephemeralHeader = header;
+	for (const key of NUMBER_KEYS) {
+		const n = parseNumber(raw[key]);
+		if (n !== undefined) config[key] = n;
+	}
+	for (const key of BOOLEAN_KEYS) {
+		const b = parseBoolean(raw[key]);
+		if (b !== undefined) config[key] = b;
+	}
+}
+
+function applyEnv(config: ToolCallsConfig, env: NodeJS.ProcessEnv): void {
+	const dbPath = parseString(env.PI_TOOL_CALLS_DB_PATH);
+	if (dbPath !== undefined) config.dbPath = dbPath;
+	const timeoutMs = parseNumber(env.PI_TOOL_CALLS_TIMEOUT_MS);
+	if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
+	const maxBytes = parseNumber(env.PI_TOOL_CALLS_MAX_BYTES);
+	if (maxBytes !== undefined) config.maxBytesPerStream = maxBytes;
+	const maxLines = parseNumber(env.PI_TOOL_CALLS_MAX_LINES);
+	if (maxLines !== undefined) config.maxLinesPerStream = maxLines;
+	const model = parseString(env.PI_TOOL_CALLS_MODEL);
+	if (model !== undefined) config.ephemeralModel = model;
+	const header = parseHeader(env.PI_TOOL_CALLS_EPHEMERAL_HEADER);
+	if (header !== undefined) config.ephemeralHeader = header;
+	const deleteEnabled = parseBoolean(env.PI_TOOL_CALLS_DELETE_ENABLED);
+	if (deleteEnabled !== undefined) config.deleteEnabled = deleteEnabled;
+	const replaceBash = parseBoolean(env.PI_TOOL_CALLS_REPLACE_BASH);
+	if (replaceBash !== undefined) config.replaceBash = replaceBash;
+}
+
+/**
+ * Precedence: env > project `<cwd>/.pi/tool-calls-db.json` > global
+ * `<agentDir>/tool-calls-db.json` > defaults. Malformed or unknown config is ignored.
+ */
+export function loadConfig(opts?: {
+	agentDir?: string;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+}): ToolCallsConfig {
+	const agentDir = opts?.agentDir ?? defaultAgentDir();
+	const cwd = opts?.cwd ?? process.cwd();
+	const env = opts?.env ?? process.env;
+	const config = defaults(agentDir);
+	applyFile(config, join(agentDir, CONFIG_FILE));
+	applyFile(config, join(cwd, ".pi", CONFIG_FILE));
+	applyEnv(config, env);
+	return config;
+}

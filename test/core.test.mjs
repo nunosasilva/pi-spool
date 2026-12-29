@@ -1,0 +1,601 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { config as configMod, db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
+
+const { loadConfig } = configMod;
+const { ToolCallsDB } = dbMod;
+const { generateCallId, runCommand } = runnerMod;
+
+function withTemp(t, prefix = "pi-tool-calls-db-") {
+	const dir = tempDir(prefix);
+	t.after(() => cleanupDir(dir));
+	return dir;
+}
+
+function newDB(t) {
+	const dir = withTemp(t);
+	const database = new ToolCallsDB(join(dir, "nested", "calls.sqlite"));
+	t.after(() => database.close());
+	return { database, dir };
+}
+
+function runOpts(database, cwd, overrides = {}) {
+	return {
+		db: database,
+		id: generateCallId(),
+		command: "true",
+		cwd,
+		piSessionId: "session-1",
+		expectedEc: 0,
+		purpose: "test command",
+		timeoutMs: 10000,
+		maxBytesPerStream: 1024 * 1024,
+		maxLinesPerStream: 10000,
+		...overrides,
+	};
+}
+
+function callRec(id, overrides = {}) {
+	return {
+		id,
+		pi_session_id: "session-1",
+		cwd: "/tmp",
+		command: "echo hi",
+		expected_ec: 0,
+		purpose: "example",
+		started_at: "2026-01-10T10:00:00.000Z",
+		...overrides,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// config.ts
+// ---------------------------------------------------------------------------
+
+test("config: defaults with isolated agentDir and cwd", () => {
+	const agentDir = join(tempDir("cfg-defaults-"), "agent");
+	const cwd = tempDir("cfg-cwd-");
+	try {
+		const cfg = loadConfig({ agentDir, cwd, env: {} });
+		assert.equal(cfg.dbPath, join(agentDir, "tool-calls-db", "calls.sqlite"));
+		assert.equal(cfg.timeoutMs, 120000);
+		assert.equal(cfg.maxBytesPerStream, 5 * 1024 * 1024);
+		assert.equal(cfg.maxLinesPerStream, 50000);
+		assert.equal(cfg.previewLines, 5);
+		assert.equal(cfg.maxQueryLines, 200);
+		assert.equal(cfg.llmInputLines, 300);
+		assert.equal(cfg.llmInputChars, 60000);
+		assert.equal(cfg.ephemeralModel, undefined);
+		assert.deepEqual(cfg.ephemeralHeader, { "x-session-ephemeral": "1" });
+		assert.equal(cfg.ephemeralMaxTokens, 2048);
+		assert.equal(cfg.deleteEnabled, true);
+		assert.equal(cfg.replaceBash, true);
+	} finally {
+		cleanupDir(agentDir);
+		cleanupDir(cwd);
+	}
+});
+
+test("config: global < project < env precedence and value parsing", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(
+		join(agentDir, "tool-calls-db.json"),
+		JSON.stringify({ timeoutMs: 1000, previewLines: 9, ephemeralModel: "global/model" }),
+	);
+	writeFileSync(
+		join(cwd, ".pi", "tool-calls-db.json"),
+		JSON.stringify({ timeoutMs: 2000, deleteEnabled: false, dbPath: join(dir, "project.sqlite") }),
+	);
+
+	const fromFiles = loadConfig({ agentDir, cwd, env: {} });
+	assert.equal(fromFiles.timeoutMs, 2000);
+	assert.equal(fromFiles.previewLines, 9);
+	assert.equal(fromFiles.ephemeralModel, "global/model");
+	assert.equal(fromFiles.deleteEnabled, false);
+	assert.equal(fromFiles.dbPath, join(dir, "project.sqlite"));
+
+	const fromEnv = loadConfig({ agentDir, cwd, env: {
+		PI_TOOL_CALLS_DB_PATH: join(dir, "env.sqlite"),
+		PI_TOOL_CALLS_TIMEOUT_MS: "4500",
+		PI_TOOL_CALLS_MAX_BYTES: "1234",
+		PI_TOOL_CALLS_MAX_LINES: "77",
+		PI_TOOL_CALLS_MODEL: "env/model",
+		PI_TOOL_CALLS_EPHEMERAL_HEADER: '{"x-session-ephemeral":"1","x-local":"yes"}',
+		PI_TOOL_CALLS_DELETE_ENABLED: "true",
+		PI_TOOL_CALLS_REPLACE_BASH: "0",
+	} });
+	assert.equal(fromEnv.dbPath, join(dir, "env.sqlite"));
+	assert.equal(fromEnv.timeoutMs, 4500);
+	assert.equal(fromEnv.maxBytesPerStream, 1234);
+	assert.equal(fromEnv.maxLinesPerStream, 77);
+	assert.equal(fromEnv.ephemeralModel, "env/model");
+	assert.deepEqual(fromEnv.ephemeralHeader, { "x-session-ephemeral": "1", "x-local": "yes" });
+	assert.equal(fromEnv.deleteEnabled, true);
+	assert.equal(fromEnv.replaceBash, false);
+});
+
+test("config: malformed JSON, unknown keys, and bad env values are ignored", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(agentDir, "tool-calls-db.json"), "{not json");
+	writeFileSync(
+		join(cwd, ".pi", "tool-calls-db.json"),
+		JSON.stringify({ timeoutMs: 3333, unknownKey: "ignored", replaceBash: "false" }),
+	);
+	const cfg = loadConfig({
+		agentDir,
+		cwd,
+		env: {
+			PI_TOOL_CALLS_TIMEOUT_MS: "not-a-number",
+			PI_TOOL_CALLS_MAX_BYTES: "-5",
+			PI_TOOL_CALLS_DELETE_ENABLED: "maybe",
+			PI_TOOL_CALLS_EPHEMERAL_HEADER: "{broken",
+		},
+	});
+	assert.equal(cfg.timeoutMs, 3333);
+	assert.equal(cfg.maxBytesPerStream, 5 * 1024 * 1024);
+	assert.equal(cfg.deleteEnabled, true);
+	assert.equal(cfg.replaceBash, false);
+	assert.deepEqual(cfg.ephemeralHeader, { "x-session-ephemeral": "1" });
+	assert.equal("unknownKey" in cfg, false);
+});
+
+// ---------------------------------------------------------------------------
+// db.ts
+// ---------------------------------------------------------------------------
+
+test("db: CRUD, seq ordering, per-stream line_no, and stats", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_aaaa1111";
+	database.createCall(callRec(id));
+	assert.equal(database.getCall(id).actual_ec, null);
+	assert.deepEqual(database.getLines(id), {
+		lines: [],
+		matched_count: 0,
+		total_lines: 0,
+		truncated: false,
+	});
+
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "out1" },
+		{ seq: 2, stream: "stderr", line_no: 1, text: "err1" },
+		{ seq: 3, stream: "stdout", line_no: 2, text: "out2" },
+	]);
+	database.finishCall(id, {
+		actual_ec: 0,
+		ended_at: "2026-01-10T10:00:01.000Z",
+		duration_ms: 1000,
+		stdout_lines: 2,
+		stderr_lines: 1,
+		stdout_bytes: 9,
+		stderr_bytes: 5,
+		truncated: 0,
+		killed: 0,
+		timed_out: 0,
+		expected_ec_matched: 1,
+	});
+
+	const call = database.getCall(id);
+	assert.equal(call.actual_ec, 0);
+	assert.equal(call.duration_ms, 1000);
+	assert.equal(call.expected_ec_matched, 1);
+
+	const result = database.getLines(id);
+	assert.deepEqual(
+		result.lines.map((l) => [l.seq, l.stream, l.line_no, l.text]),
+		[
+			[1, "stdout", 1, "out1"],
+			[2, "stderr", 1, "err1"],
+			[3, "stdout", 2, "out2"],
+		],
+	);
+	assert.equal(result.matched_count, 3);
+	assert.equal(result.total_lines, 3);
+	assert.equal(result.truncated, false);
+
+	const stats = database.stats();
+	assert.equal(stats.calls, 1);
+	assert.equal(stats.lines, 3);
+	assert.equal(stats.ephemeral_queries, 0);
+	assert.equal(stats.dbPath, database.dbPath);
+
+	database.recordEphemeralQuery({
+		id: "eq-1",
+		call_id: id,
+		pi_session_id: "session-1",
+		question: "what failed?",
+		mode: "llm",
+		model: "local/model",
+		lines_provided: 3,
+		header_sent: JSON.stringify({ "x-session-ephemeral": "1" }),
+		created_at: "2026-01-10T10:00:02.000Z",
+		response_chars: 42,
+	});
+	assert.equal(database.stats().ephemeral_queries, 1);
+});
+
+test("db: exact match and unique vs ambiguous prefix resolution", (t) => {
+	const { database } = newDB(t);
+	const ids = [
+		"20260101_000000_000_aaaa1111",
+		"20260101_000000_000_aaaa2222",
+		"20260102_000000_000_bbbb1111",
+	];
+	for (const id of ids) database.createCall(callRec(id));
+	assert.equal(database.getCall(ids[0]).id, ids[0]);
+	assert.equal(database.getCall("20260102_000000_000_bbbb").id, ids[2]);
+	assert.equal(database.getLines("bbbb1111").total_lines, 0);
+	assert.throws(() => database.getCall("20260101"), /Ambiguous/);
+	assert.throws(() => database.getLines("20260101_000000_000_aaaa"), /Ambiguous/);
+	assert.equal(database.getCall("20260103"), undefined);
+});
+
+test("db: getLines stream, pattern, line range, tail, limit, offset", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_filter01";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "Alpha one" },
+		{ seq: 2, stream: "stderr", line_no: 1, text: "WARN: alpha failed" },
+		{ seq: 3, stream: "stdout", line_no: 2, text: "beta two" },
+		{ seq: 4, stream: "stdout", line_no: 3, text: "alpha[broken three" },
+		{ seq: 5, stream: "stderr", line_no: 2, text: "ERROR: disk full" },
+	]);
+
+	const texts = (filter) => database.getLines(id, filter).lines.map((l) => l.text);
+	assert.deepEqual(texts({ stream: "stderr" }), ["WARN: alpha failed", "ERROR: disk full"]);
+	assert.deepEqual(texts({ stream: "both" }), [
+		"Alpha one",
+		"WARN: alpha failed",
+		"beta two",
+		"alpha[broken three",
+		"ERROR: disk full",
+	]);
+	// Case-insensitive regex first.
+	assert.deepEqual(texts({ pattern: "ALPHA" }), ["Alpha one", "WARN: alpha failed", "alpha[broken three"]);
+	// Invalid regex falls back to literal substring.
+	assert.deepEqual(texts({ pattern: "alpha[" }), ["alpha[broken three"]);
+	assert.deepEqual(texts({ pattern: "alpha[", regex: false }), ["alpha[broken three"]);
+	// Ranges apply to each line's own per-stream line_no.
+	assert.deepEqual(texts({ stream: "stdout", start_line: 2, end_line: 3 }), ["beta two", "alpha[broken three"]);
+	assert.deepEqual(texts({ start_line: 1, end_line: 1 }), ["Alpha one", "WARN: alpha failed"]);
+
+	const limited = database.getLines(id, { limit: 2 });
+	assert.equal(limited.lines.length, 2);
+	assert.equal(limited.matched_count, 5);
+	assert.equal(limited.truncated, true);
+	assert.deepEqual(texts({ offset: 3 }), ["alpha[broken three", "ERROR: disk full"]);
+	assert.deepEqual(texts({ tail: 2 }), ["alpha[broken three", "ERROR: disk full"]);
+	assert.equal(database.getLines(id, { tail: 2 }).truncated, true);
+	assert.equal(database.getLines(id, { limit: 5 }).truncated, false);
+});
+
+test("db: listCalls filters and newest-first ordering", (t) => {
+	const { database } = newDB(t);
+	database.createCall(callRec("20260101_000000_000_aaaa1111", {
+		purpose: "build assets",
+		command: "make build",
+		started_at: "2026-01-01T00:00:00.000Z",
+	}));
+	database.finishCall("20260101_000000_000_aaaa1111", { expected_ec_matched: 0 });
+	database.createCall(callRec("20260102_000000_000_bbbb2222", {
+		pi_session_id: "session-2",
+		purpose: "run tests",
+		command: "npm test",
+		started_at: "2026-01-02T00:00:00.000Z",
+	}));
+	database.finishCall("20260102_000000_000_bbbb2222", { expected_ec_matched: 1 });
+	database.createCall(callRec("20260103_000000_000_cccc3333", {
+		purpose: "check tests",
+		command: "grep TODO .",
+		started_at: "2026-01-03T00:00:00.000Z",
+	}));
+	database.finishCall("20260103_000000_000_cccc3333", { expected_ec_matched: 0 });
+
+	assert.deepEqual(
+		database.listCalls({}).map((c) => c.id),
+		["20260103_000000_000_cccc3333", "20260102_000000_000_bbbb2222", "20260101_000000_000_aaaa1111"],
+	);
+	assert.deepEqual(database.listCalls({ limit: 1 }).map((c) => c.id), ["20260103_000000_000_cccc3333"]);
+	assert.equal(database.listCalls({ filter: "TESTS" }).length, 2);
+	assert.equal(database.listCalls({ filter: "npm test" }).length, 1);
+	assert.equal(database.listCalls({ filter: "bbbb2222" }).length, 1);
+	assert.equal(database.listCalls({ session_id: "session-2" }).length, 1);
+	assert.equal(database.listCalls({ since: "2026-01-02" }).length, 2);
+	assert.equal(database.listCalls({ until: "2026-01-02T23:59:59Z" }).length, 2);
+	assert.deepEqual(
+		database.listCalls({ ec_mismatch_only: true }).map((c) => c.id),
+		["20260103_000000_000_cccc3333", "20260101_000000_000_aaaa1111"],
+	);
+});
+
+test("db: deleteCalls guardrails (confirm, current session, id, age, before)", (t) => {
+	const { database } = newDB(t);
+	const ids = {
+		old: "20260101_000000_000_aaaa1111",
+		aged: "20260202_000000_000_bbbb2222",
+		mid: "20260303_000000_000_cccc3333",
+		recent: generateCallId(),
+		current: generateCallId(),
+	};
+	const now = Date.now();
+	database.createCall(callRec(ids.old, {
+		started_at: new Date(now - 10 * 86400000).toISOString(),
+		pi_session_id: "other-session",
+	}));
+	database.createCall(callRec(ids.aged, {
+		started_at: new Date(now - 5 * 86400000).toISOString(),
+		pi_session_id: "other-session",
+	}));
+	database.createCall(callRec(ids.mid, {
+		started_at: new Date(now - 2 * 86400000).toISOString(),
+		pi_session_id: "other-session",
+	}));
+	database.createCall(callRec(ids.recent, {
+		started_at: new Date(now - 60000).toISOString(),
+		pi_session_id: "other-session",
+	}));
+	database.createCall(callRec(ids.current, {
+		started_at: new Date(now - 6 * 86400000).toISOString(),
+		pi_session_id: "current-session",
+	}));
+	for (const id of Object.values(ids)) {
+		database.appendLines(id, [
+			{ seq: 1, stream: "stdout", line_no: 1, text: "a" },
+			{ seq: 2, stream: "stdout", line_no: 2, text: "b" },
+		]);
+	}
+
+	assert.throws(() => database.deleteCalls({ confirm: false, id: ids.old }), /confirm/);
+	assert.throws(() => database.deleteCalls({ confirm: true }), /requires/);
+	assert.throws(
+		() => database.deleteCalls({ confirm: true, id: ids.current, current_session_id: "current-session" }),
+		/current session/i,
+	);
+	assert.equal(database.getCall(ids.current).id, ids.current);
+
+	// Single call by prefix, regardless of age, with FK cascade.
+	const single = database.deleteCalls({
+		confirm: true,
+		id: "20260101_000000_000_aaaa",
+		current_session_id: "current-session",
+	});
+	assert.deepEqual(single, { deleted_calls: 1, deleted_lines: 2 });
+	assert.equal(database.getCall(ids.old), undefined);
+	assert.equal(database.getLines(ids.old).total_lines, 0);
+
+	// older_than_days excludes current session by default.
+	const byAge = database.deleteCalls({
+		confirm: true,
+		older_than_days: 3,
+		current_session_id: "current-session",
+	});
+	assert.deepEqual(byAge, { deleted_calls: 1, deleted_lines: 2 });
+	assert.equal(database.getCall(ids.aged), undefined);
+	assert.equal(database.getCall(ids.current).id, ids.current);
+	assert.equal(database.getCall(ids.recent).id, ids.recent);
+
+	// before with ISO date does not delete calls in the same year after that date.
+	const byIso = database.deleteCalls({
+		confirm: true,
+		before: new Date(now - 86400000).toISOString().slice(0, 10),
+		current_session_id: "current-session",
+	});
+	assert.equal(byIso.deleted_calls, 1);
+	assert.equal(database.getCall(ids.mid), undefined);
+	assert.equal(database.getCall(ids.recent).id, ids.recent);
+
+	// include_current allows deleting current-session calls when explicitly requested.
+	const withCurrent = database.deleteCalls({
+		confirm: true,
+		older_than_days: 0,
+		current_session_id: "current-session",
+		include_current: true,
+	});
+	assert.equal(withCurrent.deleted_calls, 2);
+	assert.equal(database.stats().calls, 0);
+	assert.equal(database.stats().lines, 0);
+});
+
+test("db: before accepts call IDs and compact date prefixes", (t) => {
+	const { database } = newDB(t);
+	database.createCall(callRec("20260101_000000_000_aaaa1111", { started_at: "2026-01-01T00:00:00.000Z" }));
+	database.createCall(callRec("20260105_000000_000_bbbb2222", { started_at: "2026-01-05T00:00:00.000Z" }));
+	database.createCall(callRec("20260110_000000_000_cccc3333", { started_at: "2026-01-10T00:00:00.000Z" }));
+	const byCompact = database.deleteCalls({ confirm: true, before: "20260105" });
+	assert.equal(byCompact.deleted_calls, 1);
+	assert.equal(database.getCall("20260101_000000_000_aaaa1111"), undefined);
+	assert.equal(database.getCall("20260105_000000_000_bbbb2222").id, "20260105_000000_000_bbbb2222");
+	const byId = database.deleteCalls({ confirm: true, before: "20260110_000000_000_cccc" });
+	assert.equal(byId.deleted_calls, 1);
+	assert.equal(database.stats().calls, 1);
+	assert.equal(database.getCall("20260110_000000_000_cccc3333").id, "20260110_000000_000_cccc3333");
+});
+
+// ---------------------------------------------------------------------------
+// runner.ts
+// ---------------------------------------------------------------------------
+
+test("runner: generateCallId format, timestamp prefix, and uniqueness", () => {
+	const fixed = new Date("2026-03-04T05:06:07.089Z");
+	const id = generateCallId(fixed);
+	assert.match(id, /^20260304_050607_089_[0-9a-f]{8}$/);
+	const ids = new Set(Array.from({ length: 200 }, () => generateCallId()));
+	assert.equal(ids.size, 200);
+	for (const value of ids) assert.match(value, /^\d{8}_\d{6}_\d{3}_[0-9a-f]{8}$/);
+});
+
+test("runner: stdout/stderr separation, shared seq, and expected EC matching", async (t) => {
+	const { database, dir } = newDB(t);
+	const opts = runOpts(database, dir, {
+		command: "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2\\n'",
+		expectedEc: 0,
+	});
+	const result = await runCommand(opts);
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.matched, true);
+	assert.equal(result.stdoutLines, 2);
+	assert.equal(result.stderrLines, 1);
+	assert.ok(result.stdoutBytes >= 10);
+	assert.ok(result.stderrBytes >= 5);
+	assert.equal(result.truncated, false);
+	assert.equal(result.killed, false);
+	assert.equal(result.timedOut, false);
+	assert.ok(result.durationMs >= 0);
+
+	const lines = database.getLines(result.id).lines;
+	// Shared seq follows pipe arrival order; per-stream line_no is independent.
+	assert.deepEqual(lines.map((l) => l.seq), [1, 2, 3]);
+	assert.deepEqual(
+		lines.filter((l) => l.stream === "stdout").map((l) => [l.line_no, l.text]),
+		[[1, "out1"], [2, "out2"]],
+	);
+	assert.deepEqual(
+		lines.filter((l) => l.stream === "stderr").map((l) => [l.line_no, l.text]),
+		[[1, "err1"]],
+	);
+	const call = database.getCall(result.id);
+	assert.equal(call.actual_ec, 0);
+	assert.equal(call.expected_ec_matched, 1);
+	assert.equal(call.ended_at !== null, true);
+	assert.equal(call.duration_ms !== null, true);
+
+	const mismatch = await runCommand(runOpts(database, dir, {
+		command: "echo boom >&2; exit 7",
+		expectedEc: 0,
+	}));
+	assert.equal(mismatch.actualEc, 7);
+	assert.equal(mismatch.matched, false);
+	assert.equal(mismatch.stderrLines, 1);
+	assert.equal(database.getCall(mismatch.id).expected_ec_matched, 0);
+
+	const expectedFail = await runCommand(runOpts(database, dir, {
+		command: "exit 7",
+		expectedEc: 7,
+	}));
+	assert.equal(expectedFail.actualEc, 7);
+	assert.equal(expectedFail.matched, true);
+	assert.equal(database.getCall(expectedFail.id).expected_ec_matched, 1);
+});
+
+test("runner: batches of >100 lines flush completely with contiguous seq", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "i=1; while [ \"$i\" -le 250 ]; do echo \"line$i\"; i=$((i+1)); done",
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.stdoutLines, 250);
+	assert.equal(database.getLines(result.id).total_lines, 250);
+	const lines = database.getLines(result.id).lines;
+	assert.deepEqual(lines.map((l) => l.seq), Array.from({ length: 250 }, (_, i) => i + 1));
+	assert.deepEqual(lines.map((l) => l.line_no), Array.from({ length: 250 }, (_, i) => i + 1));
+});
+
+test("runner: timeout kills the whole process group (pipeline)", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "sleep 30 | cat",
+		timeoutMs: 250,
+	}));
+	assert.equal(result.timedOut, true);
+	assert.equal(result.killed, true);
+	assert.ok([143, 137].includes(result.actualEc), `unexpected EC ${result.actualEc}`);
+	assert.ok(result.durationMs < 3000, `timeout took too long: ${result.durationMs}ms`);
+	const call = database.getCall(result.id);
+	assert.equal(call.timed_out, 1);
+	assert.equal(call.killed, 1);
+	assert.equal(call.expected_ec_matched, 0);
+});
+
+test("runner: SIGKILL escalation after 2s when SIGTERM is ignored", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "trap '' TERM; sleep 30 | cat",
+		timeoutMs: 200,
+	}));
+	assert.equal(result.timedOut, true);
+	assert.equal(result.killed, true);
+	assert.equal(result.actualEc, 137);
+	assert.ok(result.durationMs < 6000, `kill escalation took too long: ${result.durationMs}ms`);
+});
+
+test("runner: abort signal kills the process group", async (t) => {
+	const { database, dir } = newDB(t);
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), 100);
+	try {
+		const result = await runCommand(runOpts(database, dir, {
+			command: "sleep 30",
+			signal: controller.signal,
+		}));
+		assert.equal(result.killed, true);
+		assert.equal(result.timedOut, false);
+		assert.ok([143, 137].includes(result.actualEc));
+		assert.ok(result.durationMs < 3000);
+		assert.equal(database.getCall(result.id).killed, 1);
+	} finally {
+		clearTimeout(timer);
+	}
+});
+
+test("runner: pre-aborted signal still terminates cleanly", async (t) => {
+	const { database, dir } = newDB(t);
+	const controller = new AbortController();
+	controller.abort();
+	const result = await runCommand(runOpts(database, dir, {
+		command: "sleep 30",
+		signal: controller.signal,
+	}));
+	assert.equal(result.killed, true);
+	assert.ok([143, 137].includes(result.actualEc));
+});
+
+test("runner: line and byte caps truncate while draining pipes", async (t) => {
+	const { database, dir } = newDB(t);
+	const byLines = await runCommand(runOpts(database, dir, {
+		command: "i=1; while [ \"$i\" -le 5000 ]; do echo \"line$i\"; i=$((i+1)); done",
+		maxLinesPerStream: 50,
+		maxBytesPerStream: 100000,
+	}));
+	assert.equal(byLines.actualEc, 0);
+	assert.equal(byLines.truncated, true);
+	assert.equal(byLines.stdoutLines, 50);
+	assert.ok(database.getLines(byLines.id).total_lines <= 50);
+	assert.ok(byLines.durationMs < 8000, "child blocked on full pipe");
+
+	const byBytes = await runCommand(runOpts(database, dir, {
+		command: "i=1; while [ \"$i\" -le 500 ]; do echo \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$i\"; i=$((i+1)); done",
+		maxLinesPerStream: 10000,
+		maxBytesPerStream: 100,
+	}));
+	assert.equal(byBytes.actualEc, 0);
+	assert.equal(byBytes.truncated, true);
+	assert.ok(byBytes.stdoutBytes <= 100);
+	assert.ok(byBytes.stdoutLines < 10);
+	assert.ok(byBytes.durationMs < 8000, "child blocked on full pipe");
+});
+
+test("runner: spawn error is stored as a stderr line with actualEc -1", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		cwd: join(dir, "does-not-exist"),
+		command: "echo never",
+	}));
+	assert.equal(result.actualEc, -1);
+	assert.equal(result.matched, false);
+	assert.ok(result.stderrLines >= 1);
+	const stderr = database.getLines(result.id, { stream: "stderr" });
+	assert.match(stderr.lines[0].text, /spawn error/i);
+	const call = database.getCall(result.id);
+	assert.equal(call.actual_ec, -1);
+	assert.equal(call.expected_ec_matched, 0);
+});

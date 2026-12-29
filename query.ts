@@ -1,0 +1,277 @@
+/** Deterministic line selection and bounded ephemeral LLM querying. */
+import { randomUUID } from "node:crypto";
+import type { ToolCallsConfig } from "./config.ts";
+import type { ToolCallsDB } from "./db.ts";
+import type {
+	CallRecord,
+	EphemeralQueryRecord,
+	LineQueryResult,
+	LineRecord,
+	StreamName,
+} from "./types.ts";
+
+/** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
+export const EPHEMERAL_SYSTEM_PROMPT =
+	"You answer focused questions about captured shell command output. " +
+	"Use only the metadata and numbered output lines provided. " +
+	"Be concise and direct; cite relevant [stream:line_no] lines when useful. " +
+	"Do not speculate about lines you were not given.";
+
+const ERROR_HINT =
+	/\b(error|errors|err|exception|fatal|failed?|failure|panic|traceback|critical|warning|warn|denied|refused|timeout|timed\s*out|abort(?:ed)?|assert(?:ion)?|segfault|crash(?:ed)?|unhandled|killed|oom|errno)\b|(?:^|[\s:])(?:E|W|F|ERR|WARN|ERROR|FATAL)\s*[:\]]/i;
+
+export interface ModelLike {
+	provider: string;
+	id: string;
+}
+
+export interface AssistantResponseLike {
+	content?: Array<{ type?: string; text?: string }>;
+	usage?: unknown;
+	errorMessage?: string;
+	model?: string;
+	provider?: string;
+}
+
+export interface UsageRecordLike {
+	kind: "ephemeral";
+	provider?: string;
+	model?: string;
+	usage?: unknown;
+	note?: string;
+}
+
+export interface ModelRegistryLike {
+	find(provider: string, modelId: string): ModelLike | undefined;
+	complete(
+		model: ModelLike,
+		context: { systemPrompt: string; messages: Array<{ role: "user"; content: string }> },
+		options?: {
+			headers?: Record<string, string>;
+			signal?: AbortSignal;
+			maxTokens?: number;
+		},
+	): Promise<AssistantResponseLike>;
+}
+
+export interface QueryLlmContext {
+	model?: ModelLike;
+	modelRegistry: ModelRegistryLike;
+	appendUsage?: (record: UsageRecordLike) => void;
+	pi?: { appendUsage?: (record: UsageRecordLike) => void };
+}
+
+export interface QueryLlmArgs {
+	call: CallRecord;
+	question: string;
+	pattern?: string;
+	stream?: string;
+	config: ToolCallsConfig;
+	signal?: AbortSignal;
+}
+
+export interface QueryLlmResult {
+	text: string;
+	linesProvided: number;
+	model: string;
+	usage?: unknown;
+}
+
+function formatLine(line: LineRecord): string {
+	return `[${line.stream}:${line.line_no}] ${line.text}`;
+}
+
+/** Format lines with stream and 1-based line number prefixes. */
+export function formatLines(lines: LineRecord[]): string {
+	return lines.map(formatLine).join("\n");
+}
+
+/**
+ * Deterministic prefilter bounding LLM input: prioritize stderr and error/warning-ish lines,
+ * plus head/tail of stdout, then fill remaining slots in seq order. Output preserves seq order
+ * and respects hard caps on both line count and character count.
+ */
+export function selectLlmWindow(
+	result: LineQueryResult,
+	opts: { llmInputLines: number; llmInputChars: number },
+): LineRecord[] {
+	const maxLines = Math.max(0, Math.floor(opts.llmInputLines || 0));
+	const maxChars = Math.max(0, Math.floor(opts.llmInputChars || 0));
+	if (maxLines === 0 || maxChars === 0 || result.lines.length === 0) return [];
+
+	const entries = result.lines
+		.map((line, index) => ({ line, index }))
+		.sort((a, b) => a.seq - b.seq || a.index - b.index);
+
+	const seen = new Set<number>();
+	const chosen: typeof entries = [];
+	const push = (entry: (typeof entries)[number], quota: number) => {
+		if (chosen.length >= quota || seen.has(entry.index)) return;
+		seen.add(entry.index);
+		chosen.push(entry);
+	};
+
+	const headCount = Math.max(1, Math.floor(maxLines / 4));
+	const tailCount = Math.max(1, Math.floor(maxLines / 4));
+	const importantQuota = Math.max(0, maxLines - headCount - tailCount);
+
+	const isErrorish = (entry: (typeof entries)[number]) => ERROR_HINT.test(entry.line.text);
+	const isStderr = (entry: (typeof entries)[number]) => entry.line.stream === "stderr";
+
+	for (const entry of entries) if (isStderr(entry) && isErrorish(entry)) push(entry, importantQuota);
+	for (const entry of entries) if (isStderr(entry)) push(entry, importantQuota);
+	for (const entry of entries) if (!isStderr(entry) && isErrorish(entry)) push(entry, importantQuota);
+
+	const stdout = entries.filter((entry) => entry.line.stream === "stdout");
+	let addedHead = 0;
+	for (const entry of stdout) {
+		if (addedHead >= headCount) break;
+		const before = chosen.length;
+		push(entry, maxLines);
+		if (chosen.length > before) addedHead++;
+	}
+	let addedTail = 0;
+	for (const entry of [...stdout].reverse()) {
+		if (addedTail >= tailCount) break;
+		const before = chosen.length;
+		push(entry, maxLines);
+		if (chosen.length > before) addedTail++;
+	}
+	for (const entry of entries) push(entry, maxLines);
+
+	const selected: LineRecord[] = [];
+	let chars = 0;
+	for (const { line } of chosen.slice(0, maxLines)) {
+		const cost = formatLine(line).length + 1;
+		if (selected.length > 0 && chars + cost > maxChars) continue;
+		if (cost > maxChars) {
+			// A single oversized line: clip it rather than returning no context at all.
+			const prefix = `[${line.stream}:${line.line_no}] `;
+			selected.push({ ...line, text: line.text.slice(0, Math.max(0, maxChars - prefix.length)) });
+			break;
+		}
+		selected.push(line);
+		chars += cost;
+	}
+	return selected.sort((a, b) => a.seq - b.seq || a.index - b.index);
+}
+
+function resolveModel(
+	ctx: QueryLlmContext,
+	config: ToolCallsConfig,
+): ModelLike {
+	const spec = config.ephemeralModel;
+	if (spec) {
+		const slash = spec.indexOf("/");
+		if (slash > 0) {
+			const found = ctx.modelRegistry.find?.(spec.slice(0, slash), spec.slice(slash + 1));
+			if (found) return found;
+		} else if (ctx.model) {
+			const found = ctx.modelRegistry.find?.(ctx.model.provider, spec);
+			if (found) return found;
+		}
+	}
+	if (ctx.model) return ctx.model;
+	throw new Error("No active model available for ephemeral query");
+}
+
+function extractText(response: AssistantResponseLike | undefined): string {
+	if (!response || !Array.isArray(response.content)) return "";
+	return response.content
+		.filter((part) => part?.type === "text" && typeof part.text === "string")
+		.map((part) => part.text as string)
+		.join("\n");
+}
+
+/** Ask the active (or configured ephemeral) model about a small, bounded slice of stored output. */
+export async function queryLlm(
+	ctx: QueryLlmContext,
+	db: ToolCallsDB,
+	args: QueryLlmArgs,
+): Promise<QueryLlmResult> {
+	const { call, question, pattern, stream, signal } = args;
+	const config = args.config;
+	// Guarantee the ephemeral header even if a caller passed an empty header map.
+	if (!config.ephemeralHeader || Object.keys(config.ephemeralHeader).length === 0) {
+		config.ephemeralHeader = { "x-session-ephemeral": "1" };
+	}
+	const model = resolveModel(ctx, config);
+	const modelLabel = `${model.provider}/${model.id}`;
+
+	const lineFilter: { stream?: StreamName | "both"; pattern?: string } = {};
+	if (stream === "stdout" || stream === "stderr" || stream === "both") lineFilter.stream = stream;
+	if (pattern) lineFilter.pattern = pattern;
+	const lineResult = db.getLines(call.id, lineFilter);
+	const selected = selectLlmWindow(lineResult, {
+		llmInputLines: config.llmInputLines,
+		llmInputChars: config.llmInputChars,
+	});
+
+	const metadata = [
+		`call_id: ${call.id}`,
+		`purpose: ${call.purpose}`,
+		`command: ${call.command}`,
+		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
+		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
+		`lines_provided: ${selected.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} total)`,
+	];
+	if (pattern) metadata.push(`pattern: ${pattern}`);
+	if (stream) metadata.push(`stream: ${stream}`);
+	if (call.truncated) metadata.push("output_capped: true");
+	const content = [
+		metadata.join("\n"),
+		"--- output ---",
+		formatLines(selected),
+		"--- end output ---",
+		`question: ${question}`,
+	].join("\n");
+
+	const record = (text: string, error?: string): void => {
+		const row: EphemeralQueryRecord = {
+			id: randomUUID(),
+			call_id: call.id,
+			pi_session_id: call.pi_session_id,
+			question,
+			mode: "llm",
+			model: modelLabel,
+			lines_provided: selected.length,
+			header_sent: JSON.stringify(config.ephemeralHeader),
+			created_at: new Date().toISOString(),
+			response_chars: text.length,
+			...(error ? { error } : {}),
+		};
+		try {
+			db.recordEphemeralQuery(row);
+		} catch {
+			// Telemetry must never break an ephemeral answer.
+		}
+	};
+
+	let response: AssistantResponseLike;
+	try {
+		response = await ctx.modelRegistry.complete(
+			model,
+			{ systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] },
+			{ headers: config.ephemeralHeader, signal, maxTokens: config.ephemeralMaxTokens },
+		);
+	} catch (err) {
+		record("", err instanceof Error ? err.message : String(err));
+		throw err;
+	}
+
+	const text = extractText(response);
+	const usage = response?.usage;
+	const provider = response?.provider ?? model.provider;
+	const appendUsage = ctx.appendUsage ?? ctx.pi?.appendUsage;
+	if (usage && appendUsage) {
+		appendUsage({
+			kind: "ephemeral",
+			provider,
+			model: response?.model ?? model.id,
+			usage,
+			note: "tool-calls-db query",
+		});
+	}
+	record(text, response?.errorMessage);
+	return { text, linesProvided: selected.length, model: modelLabel, usage };
+}
