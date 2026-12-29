@@ -17,6 +17,7 @@ const OUR_TOOLS = ["execute", "query", "list", "delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_LINE_CHARS = 800;
 const MAX_CONTEXT_CHARS = 24 * 1024;
+const CONTEXT_HEADER_MARGIN = 256;
 const LINE_CLIP_SUFFIX = "… [clip]";
 const RESULT_CLIP_NOTE = "… [result clipped]";
 const MISMATCH_STDERR_TAIL = 10;
@@ -117,13 +118,21 @@ function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+function clipFormattedLine(line: string): { text: string; clipped: boolean } {
+	if (line.length <= MAX_CONTEXT_LINE_CHARS) return { text: line, clipped: false };
+	return {
+		text: `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`,
+		clipped: true,
+	};
+}
+
 /** Clip individual formatted lines and the total text so results never flood main context. */
 function boundContextDetailed(text: string): { text: string; clipped: boolean } {
 	let clipped = false;
 	const clipLine = (line: string): string => {
-		if (line.length <= MAX_CONTEXT_LINE_CHARS) return line;
-		clipped = true;
-		return `${line.slice(0, Math.max(0, MAX_CONTEXT_LINE_CHARS - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
+		const bounded = clipFormattedLine(line);
+		if (bounded.clipped) clipped = true;
+		return bounded.text;
 	};
 	let acc = "";
 	for (const line of text.split("\n").map(clipLine)) {
@@ -148,6 +157,204 @@ function boundFormattedLines(lines: LineRecord[]): string {
 
 function boundFormattedLinesDetailed(lines: LineRecord[]): { text: string; clipped: boolean } {
 	return boundContextDetailed(formatLines(lines));
+}
+
+interface ErrorGroups {
+	headStderr: LineRecord[];
+	tailStderr: LineRecord[];
+	headStdout: LineRecord[];
+	tailStdout: LineRecord[];
+}
+
+interface ErrorMeta {
+	stderrTotal: number;
+	stdoutCandidatesTotal: number;
+	includeStdout: boolean;
+	stderrCap: number;
+	errHeadCount: number;
+	errTailCount: number;
+	caveats: string[];
+}
+
+interface BudgetedGroup {
+	label: string;
+	lines: LineRecord[];
+	budget: number;
+	keepTail: boolean;
+}
+
+interface GroupRenderStat {
+	label: string;
+	total: number;
+	shown: number;
+	omitted: number;
+	keepTail: boolean;
+}
+
+interface BudgetRender {
+	body: string;
+	shown: LineRecord[];
+	lineClipped: boolean;
+	omitted: number;
+	groups: GroupRenderStat[];
+}
+
+/** Render selected lines within a strict character budget, honoring per-group head/tail preference. */
+function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number): BudgetRender {
+	const contentBudget = Math.max(0, bodyBudget - RESULT_CLIP_NOTE.length - 1);
+	const chosen = new Map<number, LineRecord>();
+	let lineClipped = false;
+	let omitted = 0;
+	const groupStats: GroupRenderStat[] = [];
+	for (const group of groups) {
+		const ordered = [...group.lines].sort((a, b) =>
+			group.keepTail ? b.seq - a.seq || b.id - a.id : a.seq - b.seq || a.id - b.id,
+		);
+		let used = 0;
+		const groupShown: LineRecord[] = [];
+		for (const line of ordered) {
+			const formatted = clipFormattedLine(formatLines([line]));
+			const cost = formatted.text.length + (used > 0 ? 1 : 0);
+			if (used + cost > group.budget || used + cost > contentBudget) continue;
+			used += cost;
+			groupShown.push(line);
+			chosen.set(line.id, line);
+			if (formatted.clipped) lineClipped = true;
+		}
+		const omittedInGroup = ordered.length - groupShown.length;
+		omitted += omittedInGroup;
+		groupStats.push({
+			label: group.label,
+			total: ordered.length,
+			shown: groupShown.length,
+			omitted: omittedInGroup,
+			keepTail: group.keepTail,
+		});
+	}
+	const totalLines = groupStats.reduce((sum, stat) => sum + stat.total, 0);
+	const shown = [...chosen.values()].sort((a, b) => a.seq - b.seq || a.id - b.id);
+	if (shown.length === 0 && totalLines > 0 && contentBudget > 0) {
+		// Even with a tiny budget, include one representative (possibly clipped) line.
+		const preferred = groups.find((group) => group.lines.length > 0)!;
+		const ordered = [...preferred.lines].sort((a, b) =>
+			preferred.keepTail ? b.seq - a.seq || b.id - a.id : a.seq - b.seq || a.id - b.id,
+		);
+		const pick = ordered[0];
+		const raw = clipFormattedLine(formatLines([pick])).text;
+		const single = raw.length <= contentBudget
+			? raw
+			: `${raw.slice(0, Math.max(0, contentBudget - LINE_CLIP_SUFFIX.length))}${LINE_CLIP_SUFFIX}`;
+		if (single !== raw) lineClipped = true;
+		omitted = totalLines - 1;
+		for (const stat of groupStats) {
+			const shownHere = stat.label === preferred.label ? 1 : 0;
+			stat.shown = shownHere;
+			stat.omitted = stat.total - shownHere;
+		}
+		return {
+			body: omitted > 0 ? `${single}\n${RESULT_CLIP_NOTE}` : single,
+			shown: [pick],
+			lineClipped,
+			omitted,
+			groups: groupStats,
+		};
+	}
+	const bodyLines = shown.map((line) => clipFormattedLine(formatLines([line])).text);
+	const body = omitted > 0 && bodyLines.length > 0
+		? `${bodyLines.join("\n")}\n${RESULT_CLIP_NOTE}`
+		: bodyLines.join("\n");
+	return { body, shown, lineClipped, omitted, groups: groupStats };
+}
+
+/** Split one half of the errors body between stderr (prioritized) and stdout head/tail. */
+function errorHalfGroups(
+	stderr: LineRecord[],
+	stdout: LineRecord[],
+	budget: number,
+	keepTail: boolean,
+	suffix: string,
+): BudgetedGroup[] {
+	if (stderr.length === 0 && stdout.length === 0) return [];
+	if (stdout.length === 0) return [{ label: `${suffix}-stderr`, lines: stderr, budget, keepTail }];
+	if (stderr.length === 0) return [{ label: `${suffix}-stdout`, lines: stdout, budget, keepTail }];
+	const stdoutBudget = Math.floor(budget / 4);
+	return [
+		{ label: `${suffix}-stderr`, lines: stderr, budget: Math.max(0, budget - stdoutBudget), keepTail },
+		{ label: `${suffix}-stdout`, lines: stdout, budget: stdoutBudget, keepTail },
+	];
+}
+
+function bodyGroupsForMode(
+	mode: string,
+	result: LineQueryResult,
+	errorGroups: ErrorGroups | undefined,
+	bodyBudget: number,
+): BudgetedGroup[] {
+	if (mode === "errors" && errorGroups) {
+		const half = Math.floor(bodyBudget / 2);
+		return [
+			...errorHalfGroups(errorGroups.headStderr, errorGroups.headStdout, half, false, "head"),
+			...errorHalfGroups(errorGroups.tailStderr, errorGroups.tailStdout, half, true, "tail"),
+		];
+	}
+	return [{ label: "all", lines: result.lines, budget: bodyBudget, keepTail: mode === "tail" }];
+}
+
+/** Build a header policy that reports exactly the lines and text that survived rendering. */
+function displaySelectionLine(opts: {
+	basePolicy: string;
+	mode: string;
+	result: LineQueryResult;
+	rendered: BudgetRender;
+	errorMeta?: ErrorMeta;
+}): string {
+	const { basePolicy, mode, result, rendered, errorMeta } = opts;
+	const shown = rendered.shown;
+	if (rendered.omitted === 0 && !rendered.lineClipped && shown.length === result.lines.length) {
+		return basePolicy;
+	}
+	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
+	const shownStdout = shown.length - shownStderr;
+	const lineClipNote = rendered.lineClipped ? `; line text clipped to ${MAX_CONTEXT_LINE_CHARS} chars` : "";
+	if (mode === "errors" && errorMeta) {
+		const stat = (label: string): GroupRenderStat =>
+			rendered.groups.find((group) => group.label === label) ??
+			{ label, total: 0, shown: 0, omitted: 0, keepTail: false };
+		const headErr = stat("head-stderr");
+		const tailErr = stat("tail-stderr");
+		const headOut = stat("head-stdout");
+		const tailOut = stat("tail-stdout");
+		const headOmitted = headErr.omitted + headOut.omitted;
+		const tailOmitted = tailErr.omitted + tailOut.omitted;
+		const caveats = [...errorMeta.caveats];
+		if (headOmitted > 0) {
+			caveats.push(`head group clipped (${headOmitted} of ${headErr.total + headOut.total} lines omitted; middle lines omitted)`);
+		}
+		if (tailOmitted > 0) {
+			caveats.push(`tail group clipped (${tailOmitted} of ${tailErr.total + tailOut.total} earlier lines omitted; recent tail lines kept)`);
+		}
+		if (headErr.total > 0 && headErr.shown === 0) caveats.push("head stderr omitted due to display budget");
+		if (tailErr.total > 0 && tailErr.shown === 0) caveats.push("tail stderr omitted due to display budget");
+		if (headOut.omitted + tailOut.omitted > 0) caveats.push("stdout head/tail partly omitted due to display budget");
+		if (rendered.lineClipped) caveats.push(`line text clipped to ${MAX_CONTEXT_LINE_CHARS} chars`);
+		const policyParts = [`${shownStderr} of ${errorMeta.stderrTotal} stderr`];
+		if (errorMeta.includeStdout) {
+			policyParts.push(`${shownStdout} of ${errorMeta.stdoutCandidatesTotal} stdout head/tail`);
+		}
+		return (
+			`showing ${shown.length} lines (${policyParts.join("; ")}) of ${result.matched_count} matched (${result.total_lines} total); ` +
+			`display clipped: showing ${shown.length} of ${result.lines.length} selected lines ` +
+			`(head stderr ${headErr.shown}/${headErr.total}, tail stderr ${tailErr.shown}/${tailErr.total}); ` +
+			`${caveats.join("; ")}; truncated`
+		);
+	}
+	const keepTail = mode === "tail";
+	return (
+		`showing ${shown.length} lines (${shown.length} displayed of ${result.matched_count} matched; ` +
+		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total; ` +
+		`display clipped: showing ${keepTail ? "last" : "first"} ${shown.length} of ${result.lines.length} selected lines; ` +
+		`${keepTail ? "head" : "tail"} omitted${lineClipNote}; truncated`
+	);
 }
 
 function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
@@ -248,7 +455,13 @@ function deterministicQuery(
 		limit?: number;
 		offset?: number;
 	},
-): { call: ReturnType<ToolCallsDB["getCall"]>; result: LineQueryResult; policy?: string } | { error: string } {
+): {
+	call: ReturnType<ToolCallsDB["getCall"]>;
+	result: LineQueryResult;
+	policy?: string;
+	errorGroups?: ErrorGroups;
+	errorMeta?: ErrorMeta;
+} | { error: string } {
 	const call = db.getCall(params.id);
 	if (!call) return { error: `Call not found: ${params.id}` };
 	const maxLines = Math.max(1, Math.min(params.limit ?? config.maxQueryLines, config.maxQueryLines));
@@ -279,6 +492,8 @@ function deterministicQuery(
 
 	let result: LineQueryResult;
 	let errorPolicy: string | undefined;
+	let errorGroups: ErrorGroups | undefined;
+	let errorMeta: ErrorMeta | undefined;
 
 	if (mode === "tail") {
 		result = db.getLines(call.id, {
@@ -300,28 +515,38 @@ function deterministicQuery(
 		const all = db.getLines(call.id, { stream, pattern: params.pattern, regex: params.regex });
 		const stderr = all.lines.filter((line) => line.stream === "stderr");
 		const stdout = stream === "stderr" ? [] : all.lines.filter((line) => line.stream === "stdout");
-		const stdoutCandidates = [
-			...new Map(
-				[...stdout.slice(0, ERROR_MODE_HEAD), ...stdout.slice(-ERROR_MODE_TAIL)].map((line) => [line.id, line]),
-			).values(),
-		];
+		const stdoutHead = stdout.slice(0, ERROR_MODE_HEAD);
+		const stdoutHeadIds = new Set(stdoutHead.map((line) => line.id));
+		const stdoutTail = stdout.slice(-ERROR_MODE_TAIL).filter((line) => !stdoutHeadIds.has(line.id));
+		const stdoutCandidates = [...stdoutHead, ...stdoutTail];
 		// Reserve room for stdout head/tail (up to half the budget) so huge stderr never hides both ends.
 		const stdoutReserve = Math.min(stdoutCandidates.length, Math.floor(maxLines / 2), ERROR_MODE_HEAD + ERROR_MODE_TAIL);
 		const stderrCap = maxLines - stdoutReserve;
 		const errHeadCount = Math.min(stderr.length, Math.floor(stderrCap / 2));
 		const errTailCount = Math.min(stderr.length - errHeadCount, stderrCap - errHeadCount);
-		const selectedStderr = stderr.length <= stderrCap
-			? stderr
-			: [...stderr.slice(0, errHeadCount), ...stderr.slice(stderr.length - errTailCount)];
-		const collected = new Map<number, LineRecord>(selectedStderr.map((line) => [line.id, line]));
-		for (const line of stdoutCandidates) {
+		const stderrHead = stderr.length <= stderrCap
+			? stderr.slice(0, Math.ceil(stderr.length / 2))
+			: stderr.slice(0, errHeadCount);
+		const stderrTail = stderr.length <= stderrCap
+			? stderr.slice(Math.ceil(stderr.length / 2))
+			: stderr.slice(stderr.length - errTailCount);
+		const collected = new Map<number, LineRecord>([...stderrHead, ...stderrTail].map((line) => [line.id, line]));
+		const chosenStdoutHead: LineRecord[] = [];
+		const chosenStdoutTail: LineRecord[] = [];
+		for (const line of stdoutHead) {
 			if (collected.size >= maxLines) break;
 			collected.set(line.id, line);
+			chosenStdoutHead.push(line);
+		}
+		for (const line of stdoutTail) {
+			if (collected.size >= maxLines) break;
+			collected.set(line.id, line);
+			chosenStdoutTail.push(line);
 		}
 		const lines = [...collected.values()].sort((a, b) => a.seq - b.seq || a.id - b.id);
 		const selectedIds = new Set(lines.map((line) => line.id));
-		const stderrShown = selectedStderr.filter((line) => selectedIds.has(line.id)).length;
-		const stdoutShown = stdoutCandidates.filter((line) => selectedIds.has(line.id)).length;
+		const stderrShown = [...stderrHead, ...stderrTail].filter((line) => selectedIds.has(line.id)).length;
+		const stdoutShown = chosenStdoutHead.length + chosenStdoutTail.length;
 		const caveats: string[] = [];
 		if (stderr.length > stderrCap) {
 			caveats.push(
@@ -337,6 +562,21 @@ function deterministicQuery(
 			`showing ${lines.length} lines (${policyParts.join("; ")}) of ${all.matched_count} matched (${all.total_lines} total)` +
 			(caveats.length ? `; ${caveats.join("; ")}` : "") +
 			(lines.length < all.matched_count ? "; truncated" : "");
+		errorGroups = {
+			headStderr: stderrHead.filter((line) => selectedIds.has(line.id)),
+			tailStderr: stderrTail.filter((line) => selectedIds.has(line.id)),
+			headStdout: chosenStdoutHead,
+			tailStdout: chosenStdoutTail,
+		};
+		errorMeta = {
+			stderrTotal: stderr.length,
+			stdoutCandidatesTotal: stdoutCandidates.length,
+			includeStdout: stream !== "stderr",
+			stderrCap,
+			errHeadCount,
+			errTailCount,
+			caveats,
+		};
 		result = {
 			lines,
 			matched_count: all.matched_count,
@@ -391,7 +631,13 @@ function deterministicQuery(
 			offset: params.offset,
 		});
 	}
-	return { call, result, ...(errorPolicy !== undefined ? { policy: errorPolicy } : {}) };
+	return {
+		call,
+		result,
+		...(errorPolicy !== undefined ? { policy: errorPolicy } : {}),
+		...(errorGroups !== undefined ? { errorGroups } : {}),
+		...(errorMeta !== undefined ? { errorMeta } : {}),
+	};
 }
 
 export default function (pi: ExtensionAPI) {
@@ -611,21 +857,44 @@ export default function (pi: ExtensionAPI) {
 				if ("error" in out) return errorResult(boundContext(out.error));
 				const { call, result } = out;
 				if (!call) return errorResult(`Call not found: ${params.id}`);
-				const selectionLine = out.policy ??
-					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
-				const header = [
-					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
-					selectionLine,
-				].join("\n");
-				const body = boundFormattedLines(result.lines);
+				const mode = params.mode ?? "lines";
 				const hint = `Hint: use query with question "..." on id "${call.id}" for an ephemeral LLM answer.`;
-				return textResult(boundContext([header, body, hint].filter(Boolean).join("\n")), {
+				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
+				const basePolicy = out.policy ??
+					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
+				const headerWith = (policy: string) => [headerId, policy].join("\n");
+				const bodyBudgetFor = (policy: string) =>
+					Math.max(0, MAX_CONTEXT_CHARS - headerWith(policy).length - hint.length - CONTEXT_HEADER_MARGIN);
+				const renderFor = (policy: string) =>
+					renderBudgetedBody(bodyGroupsForMode(mode, result, out.errorGroups, bodyBudgetFor(policy)), bodyBudgetFor(policy));
+				let rendered = renderFor(basePolicy);
+				let selectionLine = displaySelectionLine({
+					basePolicy,
+					mode,
+					result,
+					rendered,
+					errorMeta: out.errorMeta,
+				});
+				// Re-render once against the actual final header length if the disclosure grew.
+				if (headerWith(selectionLine).length > headerWith(basePolicy).length) {
+					rendered = renderFor(selectionLine);
+					selectionLine = displaySelectionLine({
+						basePolicy,
+						mode,
+						result,
+						rendered,
+						errorMeta: out.errorMeta,
+					});
+				}
+				const displayClipped = rendered.omitted > 0 || rendered.lineClipped;
+				return textResult(boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")), {
 					id: call.id,
-					mode: params.mode ?? "lines",
-					showing: result.lines.length,
+					mode,
+					showing: rendered.shown.length,
 					matched: result.matched_count,
 					total: result.total_lines,
-					truncated: result.truncated,
+					truncated: Boolean(result.truncated || displayClipped || rendered.shown.length < result.lines.length),
+					displayClipped,
 				});
 			} catch (err) {
 				return errorResult(boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));

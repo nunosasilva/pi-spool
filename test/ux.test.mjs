@@ -507,6 +507,137 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 	);
 });
 
+function assertBoundedResult(text) {
+	assert.ok(text.length <= 24 * 1024, `result exceeds MAX_CONTEXT_CHARS: ${text.length}`);
+	for (const line of text.split("\n")) {
+		assert.ok(line.length <= 800, `line exceeds 800 chars: ${line.length}`);
+	}
+}
+
+test("query mode errors keeps recent tail stderr and reports truthful counts under display budget", async () => {
+	const seeded = await callTool("execute", {
+		command:
+			'node -e \'for (let i=1;i<=301;i++) console.error("err"+i+" "+"x".repeat(275)+(i===301?" FATAL_FINAL":""))\'',
+		expected_ec: 0,
+		purpose: "ux-errors-display-budget",
+	});
+	const id = seeded.details.id;
+	assert.equal(seeded.details.stderrLines, 301);
+
+	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	const errText = textOf(stderrOnly);
+	assertBoundedResult(errText);
+	const errLines = numberedLines(errText);
+	const errHeader = errText.split("\n")[1];
+	assert.ok(errText.includes("FATAL_FINAL"), "recent tail stderr line must survive display clipping");
+	assert.ok(errText.includes('Hint: use query with question "..."'), "hint must be present");
+	assert.ok(errText.indexOf("Hint:") < errText.indexOf(errLines[0]), "hint must precede rendered body");
+	assert.equal(stderrOnly.details.showing, errLines.length);
+	assert.equal(stderrOnly.details.truncated, true);
+	assert.equal(stderrOnly.details.displayClipped, true);
+	assert.match(
+		errHeader,
+		new RegExp(`^showing ${errLines.length} lines \\(${errLines.length} of 301 stderr\\) of 301 matched \\(301 total\\); display clipped:`),
+	);
+	assert.match(errHeader, /head stderr \d+\/\d+, tail stderr \d+\/\d+/);
+	assert.match(errHeader, /tail group clipped .*recent tail lines kept/);
+	assert.equal(errHeader.includes("showing 200 lines"), false, "header must not claim DB-selected lines that were not rendered");
+	assert.ok(errLines.some((line) => line.startsWith("[stderr:1] err1")), "first stderr line must be preserved");
+	assert.ok(errLines[errLines.length - 1].includes("FATAL_FINAL"), "FATAL_FINAL must be the last rendered line");
+
+	const mixed = await callTool("query", { id, mode: "errors" });
+	const mixedText = textOf(mixed);
+	assertBoundedResult(mixedText);
+	const mixedLines = numberedLines(mixedText);
+	const shownStderr = mixedLines.filter((line) => line.startsWith("[stderr:")).length;
+	const shownStdout = mixedLines.filter((line) => line.startsWith("[stdout:")).length;
+	assert.ok(mixedText.includes("FATAL_FINAL"), "recent tail stderr must get room even with long stdout");
+	assert.ok(mixedText.indexOf("Hint:") < mixedText.indexOf(mixedLines[0]));
+	assert.equal(mixed.details.showing, mixedLines.length);
+	assert.equal(mixed.details.displayClipped, true);
+	assert.match(
+		mixedText.split("\n")[1],
+		new RegExp(`^showing ${mixedLines.length} lines \\(${shownStderr} of 301 stderr; ${shownStdout} of 0 stdout head/tail\\) of 301 matched \\(301 total\\); display clipped:`),
+	);
+});
+
+test("query mode errors balances long stdout and 301 long stderr lines with truthful header", async () => {
+	const seeded = await callTool("execute", {
+		command:
+			'node -e \'for (let i=1;i<=40;i++) console.log("out"+i+" "+"o".repeat(275)); for (let i=1;i<=301;i++) console.error("err"+i+" "+"x".repeat(275)+(i===301?" FATAL_FINAL":""))\'',
+		expected_ec: 0,
+		purpose: "ux-errors-display-budget-mixed",
+	});
+	const id = seeded.details.id;
+	assert.equal(seeded.details.stdoutLines, 40);
+	assert.equal(seeded.details.stderrLines, 301);
+
+	const result = await callTool("query", { id, mode: "errors" });
+	const text = textOf(result);
+	assertBoundedResult(text);
+	const lines = numberedLines(text);
+	const shownStderr = lines.filter((line) => line.startsWith("[stderr:")).length;
+	const shownStdout = lines.filter((line) => line.startsWith("[stdout:")).length;
+	const header = text.split("\n")[1];
+	assert.ok(text.includes("FATAL_FINAL"), "recent tail stderr line must survive with long stdout present");
+	assert.ok(text.includes('Hint: use query with question "..."'));
+	assert.ok(text.indexOf("Hint:") < text.indexOf(lines[0]));
+	assert.equal(result.details.showing, lines.length);
+	assert.equal(result.details.truncated, true);
+	assert.equal(result.details.displayClipped, true);
+	assert.match(
+		header,
+		new RegExp(`^showing ${lines.length} lines \\(${shownStderr} of 301 stderr; ${shownStdout} of 20 stdout head/tail\\) of 341 matched \\(341 total\\); display clipped: showing ${lines.length} of 200 selected lines`),
+	);
+	assert.match(header, /tail group clipped .*recent tail lines kept/);
+	assert.equal(header.includes("showing 200 lines"), false);
+	assert.ok(lines.some((line) => line.startsWith("[stdout:1] out1")));
+	assert.ok(lines.some((line) => line.startsWith("[stdout:40] out40")));
+	assert.ok(lines[lines.length - 1].includes("FATAL_FINAL"));
+});
+
+test("deterministic query headers disclose display clipping and keep hint before body", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'for (let i=1;i<=60;i++) console.log(\"row\"+i+\" \"+\"z\".repeat(4000))'",
+		purpose: "ux-display-clipping",
+	});
+	const id = seeded.details.id;
+
+	const head = await callTool("query", { id, mode: "lines", limit: 60 });
+	const headText = textOf(head);
+	assertBoundedResult(headText);
+	const headLines = numberedLines(headText);
+	assert.ok(headLines.length < 60);
+	assert.ok(headText.includes('Hint: use query with question "..."'));
+	assert.ok(headText.indexOf("Hint:") < headText.indexOf(headLines[0]));
+	assert.equal(head.details.showing, headLines.length);
+	assert.equal(head.details.displayClipped, true);
+	assert.match(
+		headText.split("\n")[1],
+		new RegExp(`^showing ${headLines.length} lines \\(${headLines.length} displayed of 60 matched; 0 stderr, ${headLines.length} stdout displayed\\) of 60 total; display clipped: showing first ${headLines.length} of 60 selected lines; tail omitted`),
+	);
+	assert.match(headText, /… \[result clipped\]/);
+
+	const tailSeed = await callTool("execute", {
+		command: 'node -e \'for (let i=1;i<=200;i++) console.log("line"+i+" "+"t".repeat(280)+(i===200?" TAIL_FINAL":""))\'',
+		purpose: "ux-tail-display-clipping",
+	});
+	const tail = await callTool("query", { id: tailSeed.details.id, mode: "tail", limit: 200 });
+	const tailText = textOf(tail);
+	assertBoundedResult(tailText);
+	const tailLines = numberedLines(tailText);
+	assert.ok(tailLines.length < 200);
+	assert.ok(tailText.includes("TAIL_FINAL"), "tail mode must keep the last line under display clipping");
+	assert.ok(tailText.indexOf("Hint:") < tailText.indexOf(tailLines[0]));
+	assert.equal(tail.details.showing, tailLines.length);
+	assert.equal(tail.details.displayClipped, true);
+	assert.match(
+		tailText.split("\n")[1],
+		new RegExp(`display clipped: showing last ${tailLines.length} of 200 selected lines; head omitted`),
+	);
+	assert.ok(tailLines[tailLines.length - 1].includes("TAIL_FINAL"));
+});
+
 test("execute no-match note ignores # comments and respects ;/&&/|| boundaries", async () => {
 	const noNote = [
 		"false # | grep",
