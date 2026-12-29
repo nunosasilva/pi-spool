@@ -1445,11 +1445,108 @@ test("db: bounded outer repetition over variable inner quantifiers is routed to 
 	for (const pattern of [
 		"(?:\\d{2}:){2}\\d{2}",
 		"(?:foo|bar)+",
-		"(?:a{2})+b",
 		"(\\d{1,3}\\.){3}\\d{1,3}",
 	]) {
 		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
 		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+	}
+	// Unbounded outer repeat over a fixed-step quantified group is routed to the NFA.
+	assert.equal(isNativeSafeRegex("(?:a{2})+b"), false);
+	assert.equal(makePatternMatcher({ pattern: "(?:a{2})+b" }).engine, "nfa");
+});
+
+test("db: fixed-step quantified groups are routed to the linear NFA on 60 KiB adversarial lines", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_fixed_step";
+	database.createCall(callRec(id));
+	const line = "a".repeat(60 * 1024);
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: line }]);
+	const cases = [
+		["(?:a{2})+b", "a".repeat(10) + "b"],
+		["(?:a{2})+a?b", "a".repeat(10) + "ab"],
+		["(?:a{2})+a{0,16}b", "a".repeat(10) + "aaab"],
+		["(?:a{50})+b", "a".repeat(50) + "b"],
+		["(?:a{2})+(?:a{3})+(?:a{5})+b", "a".repeat(10) + "b"],
+	];
+	for (const [pattern, positive] of cases) {
+		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), false, `${pattern} on ${line.length} chars`);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 300, `${pattern} on ${line.length} chars took ${elapsed}ms`);
+		const result = database.getLines(id, { pattern });
+		assert.equal(result.regexFallback, false, pattern);
+		assert.equal(result.budgetExceeded, false, pattern);
+		assert.deepEqual(result.lines, [], pattern);
+		assert.equal(
+			makePatternMatcher({ pattern })(positive),
+			true,
+			`${pattern} should match ${JSON.stringify(positive)}`,
+		);
+	}
+	assert.equal(makePatternMatcher({ pattern: "(?:a{2})+b" })(line + "b"), true);
+});
+
+test("db: cumulative bounded-quantifier expansion is routed to the linear NFA", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const pattern = "a{0,5}b{0,5}c{0,5}d{0,5}e{0,5}f{0,5}z";
+	assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
+	const matcher = makePatternMatcher({ pattern });
+	assert.equal(matcher.engine, "nfa", pattern);
+	const line = "a".repeat(60 * 1024);
+	const started = Date.now();
+	assert.equal(matcher(line), false, pattern);
+	assert.ok(Date.now() - started < 300, `${pattern} on 60k chars took too long`);
+	assert.equal(matcher("aaabbbcccdddeeefffz"), true, pattern);
+});
+
+test("db: requiredLiteral ignores escaped and character-class parens inside groups", (t) => {
+	const { database } = newDB(t);
+	const { makePatternMatcher } = dbMod;
+	const id = "20260110_100000_000_req_parens";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "ij" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "a)cdefghij" },
+		{ seq: 3, stream: "stdout", line_no: 3, text: "ax)ycdefghij" },
+		{ seq: 4, stream: "stdout", line_no: 4, text: "unrelated" },
+		{ seq: 5, stream: "stdout", line_no: 5, text: "ijk" },
+		{ seq: 6, stream: "stdout", line_no: 6, text: "a)cdefghijk" },
+		{ seq: 7, stream: "stdout", line_no: 7, text: "ax)ycdefghijk" },
+		{ seq: 8, stream: "stdout", line_no: 8, text: "ax)y(cdefghijk" },
+	]);
+	const cases = [
+		["(a\\)cdefgh)?ij", [1, 2, 3, 5, 6, 7, 8]],
+		["(a[)]cdefgh)?ij", [1, 2, 3, 5, 6, 7, 8]],
+		["(a(?:x\\)y)cdefgh)?ij", [1, 2, 3, 5, 6, 7, 8]],
+	];
+	for (const [pattern, expectedLineNos] of cases) {
+		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
+		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+		// Optional-group text must never leak into requiredLiteral; "ij" is too short to extract.
+		assert.equal(requiredLiteral(pattern), undefined, pattern);
+		const result = database.getLines(id, { pattern });
+		assert.equal(result.regexFallback, false, pattern);
+		assert.equal(result.budgetExceeded, false, pattern);
+		assert.deepEqual(result.lines.map((l) => l.line_no), expectedLineNos, pattern);
+	}
+	// With a >=3-char mandatory suffix, the SQL prefilter extracts exactly that suffix
+	// and still finds every match (including the optional group omitted).
+	for (const [pattern, expectedLineNos] of [
+		["^(a\\)cdefgh)?ijk$", [5, 6]],
+		["^(a[)]cdefgh)?ijk$", [5, 6]],
+		["^(a(?:x\\)y)cdefgh)?ijk$", [5, 7]],
+		["^(a(?:x\\)y)[(]cdefgh)?ijk$", [5, 8]],
+	]) {
+		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
+		assert.equal(requiredLiteral(pattern), "ijk", pattern);
+		const result = database.getLines(id, { pattern });
+		assert.equal(result.regexFallback, false, pattern);
+		assert.equal(result.budgetExceeded, false, pattern);
+		assert.deepEqual(result.lines.map((l) => l.line_no), expectedLineNos, pattern);
 	}
 });
 
@@ -1491,12 +1588,14 @@ test("db: requiredLiteral never produces false negatives for native-approved pat
 	const atoms = [
 		"abc", "def", "foo", "bar", "INFO", "ok", "ij", "a", "b", "c", "\\d", "[ab]",
 		"(?:ab|cd)", "(a|b)", "(a?b)", "(a(b)cdefgh)?", "(x(y)ERROR)?", "\\.", "a\\+b", "[^x]",
+		"(a\\)cdefgh)?", "(a[)]cdefgh)?", "(a(?:x\\)y)cdefgh)?", "(a\\(b\\)c)?", "[()](a(b)foo)?",
 	];
 	const quants = ["", "", "", "", "?", "{2}", "{1,2}", "{0,2}"];
 	const alphabet = "abcdefghijko xyzINFO0123456789.+[]()|?*".split("");
 	const samples = [
 		"", "a", "ab", "ij", "ok", "ERROR", "cdefgh", "a(b)cdefghij", "x(y)ERROR ok",
-		"192.168.1.10", "a+b", "aab", "12:34:56", "foo", "bar", "ababab", "xyz",
+		"a)cdefghij", "ax)ycdefghij", "a(?:x)y", "192.168.1.10", "a+b", "aab", "12:34:56",
+		"foo", "bar", "ababab", "xyz",
 	];
 	for (let i = 0; i < 40; i++) {
 		let s = "";
@@ -1522,9 +1621,10 @@ test("db: requiredLiteral never produces false negatives for native-approved pat
 	};
 	for (const pattern of [
 		"INFO", "\\bERROR\\b", "status=ok", "module=svc_(3|17)\\b", "(?:foo|bar)+",
-		"(?:\\d{2}:){2}\\d{2}", "(?:a{2})+b", "(\\d{1,3}\\.){3}\\d{1,3}", "CANARY-[0-9]{3}",
+		"(?:\\d{2}:){2}\\d{2}", "(\\d{1,3}\\.){3}\\d{1,3}", "CANARY-[0-9]{3}",
 		"a.b", "^50$", "(a(b)cdefgh)?ij", "(x(y)ERROR)?ok", "(a(b(c)XYZ)?1234)?mnop",
 		"(a(b)cdefgh)?ijklmn", "foo\\(bar\\)baz", "abc\\*def", "[()](a(b)foo)?bar",
+		"(a\\)cdefgh)?ij", "(a[)]cdefgh)?ij", "(a(?:x\\)y)cdefgh)?ij",
 	]) {
 		checkPattern(pattern);
 	}

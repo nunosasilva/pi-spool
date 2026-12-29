@@ -369,11 +369,40 @@ class Parser {
 }
 
 class Nfa implements SafeRegex {
+	/**
+	 * Epsilon closure from each state restricted to "core" states (states with char edges,
+	 * assertions, or the accept state). Purely transitional epsilon states never need to be
+	 * kept in the active-state set, cutting per-character work substantially.
+	 */
+	private readonly coreClosures: number[][];
+
 	constructor(
 		private readonly start: number,
 		private readonly accept: number,
 		private readonly states: State[],
-	) {}
+	) {
+		const seen = new Uint32Array(states.length);
+		this.coreClosures = states.map((_, s) => {
+			const mark = s + 1;
+			const queue = [s];
+			const core: number[] = [];
+			seen[s] = mark;
+			for (let i = 0; i < queue.length; i++) {
+				const id = queue[i];
+				const state = states[id];
+				if (state.chars.length > 0 || state.asserts.length > 0 || id === accept) core.push(id);
+				const eps = state.eps;
+				for (let j = 0; j < eps.length; j++) {
+					const to = eps[j];
+					if (seen[to] !== mark) {
+						seen[to] = mark;
+						queue.push(to);
+					}
+				}
+			}
+			return core;
+		});
+	}
 
 	test(text: string, deadlineMs?: number): boolean {
 		if (deadlineMs !== undefined && Date.now() > deadlineMs) {
@@ -382,56 +411,67 @@ class Nfa implements SafeRegex {
 		const folded = new Array<string>(text.length);
 		for (let i = 0; i < text.length; i++) folded[i] = canonicalize(text[i]);
 		const visited = new Uint32Array(this.states.length);
-		const stack: number[] = [];
+		const coreClosures = this.coreClosures;
+		let active: number[] = [];
+		let next: number[] = [];
 		let stamp = 0;
 
-		/** Epsilon + zero-width assertion closure at `pos`, with a visited stamp to stop epsilon cycles. */
-		const closure = (seeds: number[], pos: number): number[] => {
-			stamp++;
-			stack.length = 0;
-			const result: number[] = [];
-			for (const s of seeds) {
-				if (visited[s] !== stamp) {
-					visited[s] = stamp;
-					stack.push(s);
+		/** Add the core states reachable via epsilon edges from `s`, deduped by the current stamp. */
+		const addCore = (target: number[], s: number): void => {
+			const cl = coreClosures[s];
+			for (let i = 0; i < cl.length; i++) {
+				const u = cl[i];
+				if (visited[u] !== stamp) {
+					visited[u] = stamp;
+					target.push(u);
 				}
 			}
-			while (stack.length > 0) {
-				const id = stack.pop()!;
-				result.push(id);
-				const state = this.states[id];
-				for (const to of state.eps) {
-					if (visited[to] !== stamp) {
-						visited[to] = stamp;
-						stack.push(to);
-					}
-				}
-				for (const edge of state.asserts) {
-					if (edge.check(text, pos) && visited[edge.to] !== stamp) {
-						visited[edge.to] = stamp;
-						stack.push(edge.to);
-					}
-				}
-			}
-			return result;
 		};
 
-		let active = closure([this.start], 0);
+		/** Apply zero-width assertions at `pos`, growing `target` transitively. */
+		const applyAsserts = (target: number[], pos: number): void => {
+			for (let i = 0; i < target.length; i++) {
+				const asserts = this.states[target[i]].asserts;
+				for (let j = 0; j < asserts.length; j++) {
+					const edge = asserts[j];
+					if (edge.check(text, pos)) addCore(target, edge.to);
+				}
+			}
+		};
+
+		stamp++;
+		addCore(active, this.start);
+		applyAsserts(active, 0);
 		if (visited[this.accept] === stamp) return true;
 		for (let pos = 0; pos < folded.length; pos++) {
 			if ((pos & 255) === 0 && deadlineMs !== undefined && Date.now() > deadlineMs) {
 				throw new Error(REGEX_BUDGET_ERROR);
 			}
 			const ch = folded[pos];
+			stamp++;
+			next.length = 0;
 			// Re-seed start at every position so patterns match anywhere unless anchored by ^.
-			const nextSeeds: number[] = [this.start];
-			for (const id of active) {
-				for (const edge of this.states[id].chars) {
-					if (edge.pred(ch)) nextSeeds.push(edge.to);
+			addCore(next, this.start);
+			for (let k = 0; k < active.length; k++) {
+				const edges = this.states[active[k]].chars;
+				for (let j = 0; j < edges.length; j++) {
+					const edge = edges[j];
+					if (!edge.pred(ch)) continue;
+					const cl = coreClosures[edge.to];
+					for (let m = 0; m < cl.length; m++) {
+						const u = cl[m];
+						if (visited[u] !== stamp) {
+							visited[u] = stamp;
+							next.push(u);
+						}
+					}
 				}
 			}
-			active = closure(nextSeeds, pos + 1);
+			applyAsserts(next, pos + 1);
 			if (visited[this.accept] === stamp) return true;
+			const swap = active;
+			active = next;
+			next = swap;
 		}
 		return false;
 	}
@@ -563,7 +603,9 @@ const NATIVE_MAX_LIGHT_SPAN = 32;
 const NATIVE_MAX_LIGHT_MAX = 16;
 const NATIVE_MAX_FIXED_GROUP_REPS = 20;
 const NATIVE_MAX_GROUP_DEPTH = 32;
-const NATIVE_MAX_EXPANSION = 64;
+// Bound on cumulative bounded-quantifier choices: 96 keeps common IP patterns
+// ((\d{1,3}\.){3}\d{1,3} = 3^3 * 3 = 81) native while rejecting blowups (e.g. 6^6).
+const NATIVE_MAX_EXPANSION = 96;
 const EXPANSION_CAP = NATIVE_MAX_EXPANSION + 1;
 
 interface FirstSet {
@@ -633,7 +675,7 @@ function mulChoices(a: number, b: number): number {
 
 function powChoices(base: number, exp: number): number {
 	if (base <= 1 || exp <= 0) return 1;
-	if (exp > 6) return EXPANSION_CAP; // 2^7 = 128 > 64
+	if (exp > 6) return EXPANSION_CAP; // 2^7 = 128 > NATIVE_MAX_EXPANSION
 	return capChoices(base ** exp);
 }
 
@@ -786,18 +828,9 @@ class NativeScreen {
 		const fixedOuter = min === max;
 		const heavyOuter = max === Infinity || max > 100;
 		const lightVar = !heavyOuter && max > min;
-		// A quantified group whose body repeats a fixed-length, choice-free step (e.g. (?:a{2})+b)
-		// has no variable inner choices, so an unbounded outer repeat stays deterministic.
-		const fixedStepHeavy =
-			heavyOuter &&
-			atom.hasQuant &&
-			atom.isGroup &&
-			atom.fixedLength !== undefined &&
-			atom.fixedLength > 0 &&
-			!atom.hasHeavy &&
-			innerChoices === 1 &&
-			!atom.nullableAlt;
-		const heavy = heavyOuter && !fixedStepHeavy;
+		// Any unbounded or >100 outer repeat is heavy: even fixed-step quantified groups
+		// (e.g. (?:a{2})+b) can trigger expensive native backtracking on adversarial lines.
+		const heavy = heavyOuter;
 		if (heavy) this.heavyCount++;
 		if (lightVar) this.lightVarCount++;
 		if (lightVar && max > NATIVE_MAX_LIGHT_MAX) this.unsafe = true;
@@ -813,7 +846,7 @@ class NativeScreen {
 		if (atom.hasQuant) {
 			// A quantified group containing quantifiers is unsafe unless the outer count is a
 			// small fixed number and the inner choices stay under NATIVE_MAX_EXPANSION
-			// (e.g. (\d{1,3}\.){3} -> 3^3 = 27, (?:a{2})+b -> deterministic).
+			// (e.g. (\d{1,3}\.){3} -> 3^3 = 27).
 			if (atom.hasHeavy) this.unsafe = true;
 			else if (innerChoices > 1 || atom.nullableAlt) {
 				const fixedSmallOuter = fixedOuter && min <= NATIVE_MAX_FIXED_GROUP_REPS;
@@ -830,7 +863,7 @@ class NativeScreen {
 			isAssert: false,
 			isGroup: false,
 			hasQuant: true,
-			hasHeavy: atom.hasHeavy || heavy || fixedStepHeavy,
+			hasHeavy: atom.hasHeavy || heavy,
 			lightVar: atom.lightVar + (lightVar ? 1 : 0),
 			lightSpan: childSpan + (lightVar ? max - min : 0),
 			heavyHere: heavy,
@@ -1087,7 +1120,8 @@ export function isNativeSafeRegex(pattern: string): boolean {
 		screen.isUnsafe ||
 		screen.heavy > NATIVE_MAX_HEAVY ||
 		screen.lightVar > NATIVE_MAX_LIGHT_VAR ||
-		info.lightSpan > NATIVE_MAX_LIGHT_SPAN
+		info.lightSpan > NATIVE_MAX_LIGHT_SPAN ||
+		info.varChoices > NATIVE_MAX_EXPANSION
 	) {
 		return false;
 	}
@@ -1122,25 +1156,16 @@ export function requiredLiteral(pattern: string): string | undefined {
 	let depth = 0;
 	for (let i = 0; i < pattern.length; i++) {
 		const ch = pattern[i];
-		if (ch === "(") {
-			// Count every opening paren, including nested groups inside another group, so
-			// only genuinely top-level literal runs are collected.
-			flush();
-			depth++;
-			continue;
-		}
-		if (ch === ")") {
-			flush();
-			if (depth > 0) depth--;
-			continue;
-		}
-		if (depth > 0) continue;
+		// Handle escapes and character classes at EVERY depth before counting parens, so
+		// escaped `\)` and `[)]` inside optional groups never corrupt the group depth.
 		if (ch === "\\") {
 			const next = pattern[i + 1];
-			if (next !== undefined && !/[A-Za-z0-9]/.test(next) && isPrintableAscii(next)) {
-				run += next.toLowerCase();
-			} else {
-				flush();
+			if (depth === 0) {
+				if (next !== undefined && !/[A-Za-z0-9]/.test(next) && isPrintableAscii(next)) {
+					run += next.toLowerCase();
+				} else {
+					flush();
+				}
 			}
 			i++;
 			continue;
@@ -1155,6 +1180,19 @@ export function requiredLiteral(pattern: string): string | undefined {
 			}
 			continue;
 		}
+		if (ch === "(") {
+			// Count every opening paren, including nested groups inside another group, so
+			// only genuinely top-level literal runs are collected.
+			flush();
+			depth++;
+			continue;
+		}
+		if (ch === ")") {
+			flush();
+			if (depth > 0) depth--;
+			continue;
+		}
+		if (depth > 0) continue;
 		if (ch === "|") {
 			// Alternatives may match disjoint literals; no single substring is mandatory.
 			return undefined;
