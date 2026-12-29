@@ -379,7 +379,7 @@ const executeParameters = Type.Object({
 	expected_ec: Type.Optional(
 		Type.Integer({
 			description:
-				"Expected exit code (default 0). Set it to the code you actually expect, e.g. 1 for grep/rg/test pipelines where no match is normal, to avoid spurious MISMATCH warnings.",
+				"Expected exit code (default 0). Set it to the code you actually expect, e.g. 1 for grep/rg or shell test/[ checks where no match is normal, to avoid spurious MISMATCH warnings.",
 		}),
 	),
 	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in list" })),
@@ -663,8 +663,8 @@ export default function (pi: ExtensionAPI) {
 			"Run command with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
-			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg/test pipelines where no match is normal, to avoid a spurious MISMATCH.",
-			"Include a short purpose so the call is easy to find later with list.",
+			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
+			"Include a short purpose with execute so the call is easy to find later with list.",
 			"Use query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
 		],
 		parameters: executeParameters,
