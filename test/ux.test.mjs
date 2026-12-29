@@ -157,7 +157,7 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		);
 
 		const defaults = configMod.loadConfig({ agentDir: join(root, "empty-agent"), cwd: join(root, "empty-cwd"), env: {} });
-		assert.equal(defaults.inlineLineThreshold, 100);
+		assert.equal(defaults.inlineLineThreshold, 1000);
 		assert.equal(defaults.inlineByteThreshold, 8192);
 
 		const fromFile = configMod.loadConfig({ agentDir, cwd, env: {} });
@@ -238,23 +238,34 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 	assert.equal(overBudget.details.inline, false);
 	assert.match(textOf(overBudget), /preview stdout \(first 5\):/);
 
-	// Long single line (>800 chars) is never claimed as inline full output.
+	// An 8 KiB single base64-ish line inlines intact (per-line clip matches the byte budget).
 	await fire("session_shutdown");
 	const longLine = await callTool("execute", {
-		command: "node -e 'process.stdout.write(\"a\".repeat(8000))'",
-		purpose: "ux-inline-8000-clip",
+		command: "node -e 'process.stdout.write(\"A\".repeat(8000))'",
+		purpose: "ux-inline-8000-single-line",
 	});
-	assert.equal(longLine.details.inline, false);
+	assert.equal(longLine.details.inline, true);
 	assert.equal(longLine.details.stdoutBytes, 8000);
+	assert.equal(textOf(longLine).includes("… [clip]"), false);
+	assert.match(textOf(longLine), /full output included inline/);
+
+	// Over the 8 KiB byte budget stays stubbed even for a single line.
+	await fire("session_shutdown");
+	const tooBigLine = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"A\".repeat(9000))'",
+		purpose: "ux-inline-9000-single-line",
+	});
+	assert.equal(tooBigLine.details.inline, false);
+	assert.equal(tooBigLine.details.stdoutBytes, 9000);
 });
 
 test("execute keeps compact stub when line count, byte count, or capture cap is exceeded", async () => {
-	const byLines = await callTool("execute", { command: "seq 1 120" });
+	const byLines = await callTool("execute", { command: "seq 1 1200" });
 	assert.equal(byLines.details.inline, false);
 	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
 	assert.match(textOf(byLines), /Hint: full output is in SQLite\. Use query/);
 	assert.equal(textOf(byLines).includes("full output included inline"), false);
-	assert.equal(textOf(byLines).includes("[stdout:120]"), false);
+	assert.equal(textOf(byLines).includes("[stdout:1200]"), false);
 
 	await fire("session_shutdown");
 	process.env.PI_TOOL_CALLS_INLINE_LINES = "100";
@@ -559,7 +570,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 function assertBoundedResult(text) {
 	assert.ok(text.length <= 24 * 1024, `result exceeds MAX_CONTEXT_CHARS: ${text.length}`);
 	for (const line of text.split("\n")) {
-		assert.ok(line.length <= 800, `line exceeds 800 chars: ${line.length}`);
+		assert.ok(line.length <= 8 * 1024, `line exceeds 8192 chars: ${line.length}`);
 	}
 }
 

@@ -18,7 +18,7 @@ function defaults(agentDir: string): ToolCallsConfig {
 		maxBytesPerStream: 5 * 1024 * 1024,
 		maxLinesPerStream: 50000,
 		previewLines: 5,
-		inlineLineThreshold: 100,
+		inlineLineThreshold: 1000,
 		inlineByteThreshold: 8192,
 		maxQueryLines: 200,
 		llmInputLines: 160,

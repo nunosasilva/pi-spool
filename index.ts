@@ -15,7 +15,7 @@ import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 const OUR_TOOLS = ["execute", "query", "list", "delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
-const MAX_CONTEXT_LINE_CHARS = 800;
+const MAX_CONTEXT_LINE_CHARS = 8 * 1024;
 const MAX_CONTEXT_CHARS = 24 * 1024;
 const CONTEXT_HEADER_MARGIN = 256;
 const LINE_CLIP_SUFFIX = "… [clip]";

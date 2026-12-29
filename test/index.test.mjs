@@ -540,7 +540,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 		assert.equal(catchRes.isError, true);
 		assert.match(catchText, /execute failed:/);
 		assert.ok(catchText.length <= 24 * 1024, `catch result too large: ${catchText.length}`);
-		for (const line of catchText.split("\n")) assert.ok(line.length <= 800, `catch line too long: ${line.length}`);
+		for (const line of catchText.split("\n")) assert.ok(line.length <= 8 * 1024, `catch line too long: ${line.length}`);
 	} finally {
 		console.error = origError;
 		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
@@ -549,13 +549,13 @@ test("execute bounds final dbError text and error catch messages", async () => {
 
 test("main-context output clips long lines and total characters", async () => {
 	const run = await callTool("execute", {
-		command: "node -e 'for (let i = 0; i < 60; i++) console.log(\"z\".repeat(4000))'",
+		command: "node -e 'for (let i = 0; i < 60; i++) console.log(\"z\".repeat(10000))'",
 		purpose: "huge-lines",
 	});
 	const stub = textOf(run);
 	const stubLines = stub.split("\n");
 	assert.ok(stubLines.length <= 50);
-	for (const line of stubLines) assert.ok(line.length <= 800, "execute line exceeds 800 chars");
+	for (const line of stubLines) assert.ok(line.length <= 8 * 1024, "execute line exceeds 8192 chars");
 	assert.match(stub, /… \[clip\]/);
 	assert.ok(stub.length <= 24 * 1024);
 	assert.equal(run.isError, undefined);
@@ -563,7 +563,7 @@ test("main-context output clips long lines and total characters", async () => {
 	const query = await callTool("query", { id: run.details.id, limit: 60 });
 	const body = textOf(query);
 	for (const line of body.split("\n")) {
-		assert.ok(line.length <= 800, `query line exceeds 800 chars: ${line.length}`);
+		assert.ok(line.length <= 8 * 1024, `query line exceeds 8192 chars: ${line.length}`);
 	}
 	assert.match(body, /… \[clip\]/);
 	assert.match(body, /… \[result clipped\]/);
@@ -571,9 +571,10 @@ test("main-context output clips long lines and total characters", async () => {
 });
 
 test("execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
-	// Within raw inline thresholds (1 line, 900 bytes), but the formatted line exceeds 800 chars.
+	// Raw inline byte budget raised for this check, but the 8192-char per-line clip still fires.
+	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
 	const longLine = await callTool("execute", {
-		command: "node -e 'process.stdout.write(\"x\".repeat(900) + \"\\n\")'",
+		command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
 		purpose: "inline-line-clip",
 	});
 	assert.equal(longLine.details.inline, false);
@@ -583,6 +584,7 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 	assert.equal(longText.includes("full output included inline"), false);
 	assert.equal(longText.includes("no query needed here"), false);
 	assert.match(longText, /Hint: full output is in SQLite\. Use query with id/);
+	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
 
 	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds MAX_CONTEXT_CHARS.
 	process.env.PI_TOOL_CALLS_INLINE_LINES = "500";
