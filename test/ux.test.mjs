@@ -733,3 +733,45 @@ test("execute no-match note ignores # comments and respects ;/&&/|| boundaries",
 		);
 	}
 });
+
+test("bug: line-text-only clipping does not claim omitted lines or truncated", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"a\".repeat(9000) + \"\\n\")'",
+		purpose: "ux-line-clip-only",
+	});
+	const res = await callTool("query", { id: seeded.details.id, mode: "head", limit: 3 });
+	const text = textOf(res);
+	assert.match(text, /line text clipped to 8192 chars/);
+	assert.equal(text.includes("tail omitted"), false);
+	assert.equal(text.includes("; truncated"), false);
+	assert.equal(res.details.truncated, false);
+	assert.equal(res.details.displayClipped, true);
+	assert.equal(res.details.showing, 1);
+	assert.equal(numberedLines(text).length, 1);
+});
+
+test("bug: zero-line output never claims full output included inline", async () => {
+	const res = await callTool("execute", { command: "printf 'hello\\nworld\\n' | grep nomatch" });
+	const text = textOf(res);
+	assert.equal(res.details.matched, false);
+	assert.equal(res.details.stdoutLines, 0);
+	assert.equal(res.details.stderrLines, 0);
+	assert.equal(res.details.inline, false);
+	assert.equal(text.includes("full output included inline"), false);
+	assert.match(text, /stderr: \(empty\)/);
+	assert.match(text, /Note: final pipeline stage is grep;/);
+});
+
+test("bug: around header counts matched vs context lines without a broken ratio", async () => {
+	const seeded = await callTool("execute", {
+		command: "seq 1 301",
+		purpose: "ux-around-header",
+	});
+	const res = await callTool("query", { id: seeded.details.id, mode: "around", pattern: "^50$", around: 2 });
+	const text = textOf(res);
+	assert.match(text, /showing 5 lines \(1 of 1 matched \+ 4 context lines; 0 stderr, 5 stdout displayed\) of 301 total/);
+	assert.equal(text.includes("5 of 1 matched lines"), false);
+	assert.equal(res.details.showing, 5);
+	assert.equal(res.details.matched, 1);
+	assert.equal(res.details.total, 301);
+});

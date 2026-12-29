@@ -309,6 +309,11 @@ function bodyGroupsForMode(
 	return [{ label: "all", lines: result.lines, budget: bodyBudget, keepTail: mode === "tail" }];
 }
 
+interface AroundMeta {
+	matchedIds: Set<number>;
+	matchedTotal: number;
+}
+
 /** Build a header policy that reports exactly the lines and text that survived rendering. */
 function displaySelectionLine(opts: {
 	basePolicy: string;
@@ -316,15 +321,30 @@ function displaySelectionLine(opts: {
 	result: LineQueryResult;
 	rendered: BudgetRender;
 	errorMeta?: ErrorMeta;
+	aroundMeta?: AroundMeta;
 }): string {
-	const { basePolicy, mode, result, rendered, errorMeta } = opts;
+	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta } = opts;
 	const shown = rendered.shown;
-	if (rendered.omitted === 0 && !rendered.lineClipped && shown.length === result.lines.length) {
-		return basePolicy;
+	const lineClipNote = rendered.lineClipped ? `; line text clipped to ${MAX_CONTEXT_LINE_CHARS} chars` : "";
+	if (!(mode === "around" && aroundMeta) && rendered.omitted === 0 && shown.length === result.lines.length) {
+		return `${basePolicy}${lineClipNote}`;
 	}
 	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
 	const shownStdout = shown.length - shownStderr;
-	const lineClipNote = rendered.lineClipped ? `; line text clipped to ${MAX_CONTEXT_LINE_CHARS} chars` : "";
+	const omittedNote = (keepTail: boolean): string =>
+		rendered.omitted > 0
+			? `; display clipped: showing ${keepTail ? "last" : "first"} ${shown.length} of ${result.lines.length} selected lines; ` +
+				`${keepTail ? "head" : "tail"} omitted (${rendered.omitted} lines); truncated`
+			: "";
+	if (mode === "around" && aroundMeta) {
+		const matchedShown = shown.filter((line) => aroundMeta.matchedIds.has(line.id)).length;
+		const contextShown = shown.length - matchedShown;
+		return (
+			`showing ${shown.length} lines (${matchedShown} of ${aroundMeta.matchedTotal} matched + ${contextShown} context lines; ` +
+			`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
+			`${result.truncated ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}`
+		);
+	}
 	if (mode === "errors" && errorMeta) {
 		const stat = (label: string): GroupRenderStat =>
 			rendered.groups.find((group) => group.label === label) ??
@@ -350,19 +370,19 @@ function displaySelectionLine(opts: {
 		if (errorMeta.includeStdout) {
 			policyParts.push(`${shownStdout} of ${errorMeta.stdoutCandidatesTotal} stdout head/tail`);
 		}
+		const truncated = rendered.omitted > 0 || shown.length < result.lines.length;
 		return (
 			`showing ${shown.length} lines (${policyParts.join("; ")}) of ${result.matched_count} matched (${result.total_lines} total); ` +
 			`display clipped: showing ${shown.length} of ${result.lines.length} selected lines ` +
 			`(head stderr ${headErr.shown}/${headErr.total}, tail stderr ${tailErr.shown}/${tailErr.total}); ` +
-			`${caveats.join("; ")}; truncated`
+			`${caveats.join("; ")}${truncated ? "; truncated" : ""}`
 		);
 	}
 	const keepTail = mode === "tail";
 	return (
 		`showing ${shown.length} lines (${shown.length} displayed of ${result.matched_count} matched; ` +
-		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total; ` +
-		`display clipped: showing ${keepTail ? "last" : "first"} ${shown.length} of ${result.lines.length} selected lines; ` +
-		`${keepTail ? "head" : "tail"} omitted${lineClipNote}; truncated`
+		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
+		`${omittedNote(keepTail)}${lineClipNote}`
 	);
 }
 
@@ -478,6 +498,7 @@ function deterministicQuery(
 	policy?: string;
 	errorGroups?: ErrorGroups;
 	errorMeta?: ErrorMeta;
+	aroundMeta?: AroundMeta;
 } | { error: string } {
 	const call = db.getCall(params.id);
 	if (!call) return { error: `Call not found: ${params.id}` };
@@ -511,6 +532,7 @@ function deterministicQuery(
 	let errorPolicy: string | undefined;
 	let errorGroups: ErrorGroups | undefined;
 	let errorMeta: ErrorMeta | undefined;
+	let aroundMeta: AroundMeta | undefined;
 
 	if (mode === "tail") {
 		result = db.getLines(call.id, {
@@ -637,6 +659,10 @@ function deterministicQuery(
 			total_lines: all.total_lines,
 			truncated: collected.size >= maxLines || matchSlice.length < matches.length,
 		};
+		aroundMeta = {
+			matchedIds: new Set(matchSlice.map((match) => match.id)),
+			matchedTotal: matches.length,
+		};
 	} else {
 		result = db.getLines(call.id, {
 			stream,
@@ -654,6 +680,7 @@ function deterministicQuery(
 		...(errorPolicy !== undefined ? { policy: errorPolicy } : {}),
 		...(errorGroups !== undefined ? { errorGroups } : {}),
 		...(errorMeta !== undefined ? { errorMeta } : {}),
+		...(aroundMeta !== undefined ? { aroundMeta } : {}),
 	};
 }
 
@@ -703,6 +730,7 @@ export default function (pi: ExtensionAPI) {
 				const rawInlineEligible =
 					dbErrorMessage === undefined &&
 					!run.truncated &&
+					run.stdoutLines + run.stderrLines > 0 &&
 					run.stdoutLines + run.stderrLines <= config.inlineLineThreshold &&
 					run.stdoutBytes + run.stderrBytes <= config.inlineByteThreshold;
 				const parts = [
@@ -890,6 +918,7 @@ export default function (pi: ExtensionAPI) {
 					result,
 					rendered,
 					errorMeta: out.errorMeta,
+					aroundMeta: out.aroundMeta,
 				});
 				// Re-render once against the actual final header length if the disclosure grew.
 				if (headerWith(selectionLine).length > headerWith(basePolicy).length) {
@@ -900,6 +929,7 @@ export default function (pi: ExtensionAPI) {
 						result,
 						rendered,
 						errorMeta: out.errorMeta,
+						aroundMeta: out.aroundMeta,
 					});
 				}
 				const displayClipped = rendered.omitted > 0 || rendered.lineClipped;
@@ -909,7 +939,7 @@ export default function (pi: ExtensionAPI) {
 					showing: rendered.shown.length,
 					matched: result.matched_count,
 					total: result.total_lines,
-					truncated: Boolean(result.truncated || displayClipped || rendered.shown.length < result.lines.length),
+					truncated: Boolean(result.truncated || rendered.omitted > 0 || rendered.shown.length < result.lines.length),
 					displayClipped,
 				});
 			} catch (err) {
