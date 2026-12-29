@@ -73,6 +73,8 @@ export interface ListOptions {
   output_regex?: boolean;
   output_max_lines?: number;
   output_max_lines_per_call?: number;
+  /** Shared regex deadline; when omitted, listCallsWithMatches creates one. */
+  regex_budget?: import("./db.ts").RegexBudget;
 }
 
 export interface CallListResult {

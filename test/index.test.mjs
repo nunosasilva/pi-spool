@@ -1138,6 +1138,23 @@ test("regex wall-clock budget returns structured errors in query and list", asyn
 	}
 });
 
+test("heavy NFA on a 2048-char line aborts list within 2 seconds", async () => {
+	const seeded = await callTool("execute", {
+		command: "node -e 'for (let i=0;i<10;i++) process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
+		purpose: "heavy-nfa-seed",
+	});
+	assert.ok(seeded.details.id);
+	const started = Date.now();
+	const listed = await callTool("list", {
+		output_pattern: "(?:a|aa){400}b",
+		filter: "heavy-nfa-seed",
+	});
+	const elapsed = Date.now() - started;
+	assert.equal(listed.isError, true);
+	assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+	assert.ok(elapsed < 2000, `list with heavy NFA took ${elapsed}ms`);
+});
+
 test("list ignores empty or whitespace output_pattern without fake snippets", async () => {
 	const run = await callTool("execute", {
 		command: "printf '   hello world\\n'",

@@ -1058,19 +1058,62 @@ test("db: regex wall-clock budget throws and can be shared across matchers", (t)
 	const literal = makePatternMatcher({ pattern: "aaa", regex: false }, createRegexBudget(0));
 	assert.equal(literal("xaaay"), true);
 
-	// A shared budget is enforced across matchers at the 100-call clock check.
+	// A shared budget is enforced across matchers on every call (not just every 100 calls).
 	const shared = createRegexBudget(1000);
 	const first = makePatternMatcher({ pattern: "a+" }, shared);
 	const second = makePatternMatcher({ pattern: "b+" }, shared);
 	assert.equal(first("aaa"), true);
 	assert.equal(second("bbb"), true);
 	shared.deadlineMs = Date.now() - 1;
+	assert.throws(() => second("bbb"), /Regex scan time budget exceeded/);
+	assert.equal(shared.calls, 2);
+});
+
+test("db: heavy NFA aborts inside the simulation loop within the regex budget", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_heavy_nfa";
+	database.createCall(callRec(id));
+	database.appendLines(
+		id,
+		Array.from({ length: 10 }, (_, i) => ({
+			seq: i + 1,
+			stream: "stdout",
+			line_no: i + 1,
+			text: "a".repeat(2048),
+		})),
+	);
+	const pattern = "(?:a|aa){400}b";
+	for (const [label, fn] of [
+		["getLines", () => database.getLines(id, { pattern })],
+		["listCallsWithMatches", () => database.listCallsWithMatches({ output_pattern: pattern })],
+		["findFirstMatch", () => database.findFirstMatch(id, { pattern })],
+	]) {
+		const started = Date.now();
+		assert.throws(fn, /Regex scan time budget exceeded/, label);
+		assert.ok(Date.now() - started < 2000, `${label} overshot the regex budget`);
+	}
+});
+
+test("db: listCallsWithMatches and findFirstMatch share regex_budget", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
+	const id = "20260110_100000_000_shared_budget";
+	database.createCall(callRec(id));
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "needle in line" }]);
+	const budget = createRegexBudget(1000);
+	assert.equal(
+		database.listCallsWithMatches({ output_pattern: "needle", regex_budget: budget }).calls.length,
+		1,
+	);
+	assert.equal(budget.calls, 1);
+	// Expiring the same budget must abort the snippet lookup before its first test.
+	budget.deadlineMs = Date.now() - 1;
 	assert.throws(
-		() => {
-			for (let i = 0; i < 100; i++) second("bbb");
-		},
+		() => database.findFirstMatch(id, { pattern: "needle" }, budget),
 		/Regex scan time budget exceeded/,
 	);
+	assert.equal(budget.calls, 1);
+	assert.equal(database.findFirstMatch(id, { pattern: "needle" })?.line_no, 1);
 });
 
 // ---------------------------------------------------------------------------

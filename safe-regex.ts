@@ -7,8 +7,11 @@
  * throws SyntaxError so callers can fall back to literal substring matching.
  */
 
+export const REGEX_BUDGET_ERROR =
+	"Regex scan time budget exceeded; simplify pattern or use regex: false";
+
 export interface SafeRegex {
-	test(text: string): boolean;
+	test(text: string, deadlineMs?: number): boolean;
 }
 
 type CharPred = (ch: string) => boolean;
@@ -36,7 +39,8 @@ interface Frag {
 const MAX_NESTING = 32;
 const MAX_STATES = 4000;
 const MAX_REPEAT = 1000;
-const MAX_CACHE = 200;
+const MAX_CACHE = 32;
+const MAX_CACHED_STATES = 500;
 
 const LINE_TERMINATORS = new Set(["\n", "\r", "\u2028", "\u2029"]);
 const WHITESPACE = new Set([
@@ -360,7 +364,10 @@ class Nfa implements SafeRegex {
 		private readonly states: State[],
 	) {}
 
-	test(text: string): boolean {
+	test(text: string, deadlineMs?: number): boolean {
+		if (deadlineMs !== undefined && Date.now() > deadlineMs) {
+			throw new Error(REGEX_BUDGET_ERROR);
+		}
 		const input = text.toLowerCase();
 		const visited = new Uint32Array(this.states.length);
 		const stack: number[] = [];
@@ -400,6 +407,9 @@ class Nfa implements SafeRegex {
 		let active = closure([this.start], 0);
 		if (visited[this.accept] === stamp) return true;
 		for (let pos = 0; pos < input.length; pos++) {
+			if ((pos & 255) === 0 && deadlineMs !== undefined && Date.now() > deadlineMs) {
+				throw new Error(REGEX_BUDGET_ERROR);
+			}
 			const ch = input[pos];
 			// Re-seed start at every position so patterns match anywhere unless anchored by ^.
 			const nextSeeds: number[] = [this.start];
@@ -520,10 +530,13 @@ export function compileSafeRegex(pattern: string): SafeRegex {
 	const accept = compiler.state();
 	compiler.patch(frag.out, accept);
 	const nfa = new Nfa(frag.start, accept, compiler.states);
-	if (compiledCache.size >= MAX_CACHE) {
-		const oldest = compiledCache.keys().next().value;
-		if (oldest !== undefined) compiledCache.delete(oldest);
+	// Large NFAs are expensive to retain in memory (~220 KB per 1000 states), so only cache small ones.
+	if (compiler.states.length <= MAX_CACHED_STATES) {
+		if (compiledCache.size >= MAX_CACHE) {
+			const oldest = compiledCache.keys().next().value;
+			if (oldest !== undefined) compiledCache.delete(oldest);
+		}
+		compiledCache.set(pattern, nfa);
 	}
-	compiledCache.set(pattern, nfa);
 	return nfa;
 }

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { compileSafeRegex, type SafeRegex } from "./safe-regex.ts";
+import { compileSafeRegex, REGEX_BUDGET_ERROR, type SafeRegex } from "./safe-regex.ts";
 import type {
 	CallListResult,
 	CallPatch,
@@ -84,9 +84,7 @@ export const MAX_PATTERN_CHARS = 500;
 export const MAX_REGEX_INPUT_CHARS = 2048;
 export const REGEX_SCAN_BUDGET_MS = 300;
 export const LIST_REGEX_SCAN_BUDGET_MS = 500;
-export const REGEX_BUDGET_ERROR =
-	"Regex scan time budget exceeded; simplify pattern or use regex: false";
-const CLOCK_CHECK_CALLS = 100;
+export { REGEX_BUDGET_ERROR };
 const DEFAULT_OUTPUT_MAX_LINES = 100000;
 const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
 const MAX_GET_LINES_MATCH_SCAN = DEFAULT_OUTPUT_MAX_LINES;
@@ -134,11 +132,14 @@ export function makePatternMatcher(
 	}
 	const scan = budget ?? createRegexBudget(REGEX_SCAN_BUDGET_MS);
 	return (text) => {
-		if (scan.calls % CLOCK_CHECK_CALLS === 0 && Date.now() > scan.deadlineMs) {
+		if (Date.now() > scan.deadlineMs) {
 			throw new Error(REGEX_BUDGET_ERROR);
 		}
 		scan.calls++;
-		return nfa.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
+		return nfa.test(
+			text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text,
+			scan.deadlineMs,
+		);
 	};
 }
 
@@ -254,7 +255,8 @@ export class ToolCallsDB {
 	 */
 	listCallsWithMatches(opts: ListOptions = {}): CallListResult {
 		// Reuses the shared matcher so pattern length and regex/literal semantics match getLines exactly.
-		const budget = opts.output_pattern ? createRegexBudget(LIST_REGEX_SCAN_BUDGET_MS) : undefined;
+		const budget =
+			opts.regex_budget ?? (opts.output_pattern ? createRegexBudget(LIST_REGEX_SCAN_BUDGET_MS) : undefined);
 		const matcher = opts.output_pattern
 			? makePatternMatcher({ pattern: opts.output_pattern, regex: opts.output_regex }, budget)
 			: undefined;
@@ -341,10 +343,14 @@ export class ToolCallsDB {
 	 * list snippets so each call costs O(1) lines in the common case.
 	 * Honors stream, start_line, end_line, pattern, and regex; ignores limit/offset/tail.
 	 */
-	findFirstMatch(callIdOrPrefix: string, filter?: LineFilter): LineRecord | undefined {
+	findFirstMatch(
+		callIdOrPrefix: string,
+		filter?: LineFilter,
+		budget?: RegexBudget,
+	): LineRecord | undefined {
 		const call = this.getCall(callIdOrPrefix);
 		if (!call) return undefined;
-		const matcher = makePatternMatcher(filter);
+		const matcher = makePatternMatcher(filter, budget);
 		if (!matcher) return undefined;
 		const { sql: where, params } = this.lineWhere(call.id, filter);
 		const stmt = this.db.prepare(

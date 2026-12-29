@@ -4,7 +4,13 @@ import { resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
-import { makePatternMatcher, MAX_PATTERN_CHARS, ToolCallsDB } from "./db.ts";
+import {
+	createRegexBudget,
+	LIST_REGEX_SCAN_BUDGET_MS,
+	makePatternMatcher,
+	MAX_PATTERN_CHARS,
+	ToolCallsDB,
+} from "./db.ts";
 import {
 	formatLines,
 	queryLlm,
@@ -1157,6 +1163,8 @@ export default function (pi: ExtensionAPI) {
 			}
 			try {
 				const limit = Math.min(Math.max(1, params.limit ?? 50), 200);
+				// One deadline shared by the output scan and all snippet lookups in this list call.
+				const regexBudget = createRegexBudget(LIST_REGEX_SCAN_BUDGET_MS);
 				const opts = {
 					filter: params.filter,
 					session_id: params.current_session_only ? sessionIdOf(ctx) : params.session_id,
@@ -1170,6 +1178,7 @@ export default function (pi: ExtensionAPI) {
 							...opts,
 							output_pattern: params.output_pattern,
 							output_regex: params.output_regex,
+							regex_budget: regexBudget,
 						})
 					: undefined;
 				const calls = matchResult ? matchResult.calls : db.listCalls(opts);
@@ -1183,10 +1192,14 @@ export default function (pi: ExtensionAPI) {
 					].join(" | ");
 					if (!withOutput) return row;
 					// Bounded per-call stream: stop at the first match instead of scanning all lines.
-					const first = db.findFirstMatch(call.id, {
-						pattern: params.output_pattern,
-						regex: params.output_regex,
-					});
+					const first = db.findFirstMatch(
+						call.id,
+						{
+							pattern: params.output_pattern,
+							regex: params.output_regex,
+						},
+						regexBudget,
+					);
 					if (!first) return row;
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
