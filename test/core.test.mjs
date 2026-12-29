@@ -774,7 +774,7 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 test("db: makePatternMatcher and MAX_PATTERN_CHARS are shared with identical caps", () => {
 	const { makePatternMatcher, MAX_PATTERN_CHARS, MAX_REGEX_INPUT_CHARS } = dbMod;
 	assert.equal(MAX_PATTERN_CHARS, 500);
-	assert.equal(MAX_REGEX_INPUT_CHARS, 4096);
+	assert.equal(MAX_REGEX_INPUT_CHARS, 2048);
 	const regex = makePatternMatcher({ pattern: "a.b" });
 	assert.equal(regex("AXB"), true);
 	assert.equal(regex("axxb"), false);
@@ -880,21 +880,114 @@ test("db: nested-quantifier regex patterns are rejected across matcher and DB AP
 	assert.equal(database.getLines(id, { pattern: "(a+)+b", regex: false }).matched_count, 1);
 });
 
-test("db: regex matching only tests the 4096-char prefix of a 64 KiB line", (t) => {
+test("db: regex matching only tests the 2048-char prefix of a 64 KiB line", (t) => {
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_prefixcap";
 	database.createCall(callRec(id));
 	database.appendLines(id, [
-		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(4096) + "Z" + "a".repeat(60 * 1024) },
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(2048) + "Z" + "a".repeat(60 * 1024) },
 		{ seq: 2, stream: "stdout", line_no: 2, text: "short" },
 	]);
 	const started = Date.now();
 	// "Z" lies past the regex input cap, so these must not match.
-	assert.equal(database.getLines(id, { pattern: "^a{4096}Z" }).matched_count, 0);
-	assert.equal(database.getLines(id, { pattern: "^a{4096}$" }).matched_count, 1);
+	assert.equal(database.getLines(id, { pattern: "^a{2048}Z" }).matched_count, 0);
+	assert.equal(database.getLines(id, { pattern: "^a{2048}$" }).matched_count, 1);
 	assert.ok(Date.now() - started < 1000, "regex on a 64 KiB line took too long");
 	// Literal substring matching still scans the full line.
 	assert.equal(database.getLines(id, { pattern: "Z", regex: false }).matched_count, 1);
+});
+
+test("db: overlapping unparenthesized catastrophic quantifiers are rejected quickly", (t) => {
+	const { makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_redos";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(4096) + "b" },
+	]);
+	const patterns = [
+		".*.*.*b",
+		".*.*.*.*.*b",
+		"a+a+a+a+a+a+a+a+b",
+		"a*a*a*a*a*a*a*a*b",
+		"(a+)+b",
+		"(\\w+)+b",
+		"[a]+[a]+[a]+b",
+	];
+	for (const pattern of patterns) {
+		const started = Date.now();
+		assert.throws(
+			() => makePatternMatcher({ pattern }),
+			/Rejecting potentially catastrophic regex pattern: .*use regex: false for literal matching/,
+			pattern,
+		);
+		assert.throws(() => database.getLines(id, { pattern }), /Rejecting potentially catastrophic/, pattern);
+		assert.throws(() => database.findFirstMatch(id, { pattern }), /Rejecting potentially catastrophic/, pattern);
+		assert.throws(
+			() => database.listCallsWithMatches({ output_pattern: pattern }),
+			/Rejecting potentially catastrophic/,
+			pattern,
+		);
+		assert.ok(Date.now() - started < 100, `rejecting ${pattern} took too long`);
+		// Literal mode remains available as the escape hatch.
+		assert.equal(makePatternMatcher({ pattern, regex: false })("literal " + pattern), true);
+	}
+});
+
+test("db: group prefixes and bounded quantifiers are accepted and match correctly", (t) => {
+	const { makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_safe_regex";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "foo and 12:34:56" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "bar and 192.168.1.10" },
+		{ seq: 3, stream: "stdout", line_no: 3, text: "aaaab and CANARY-789 and a.b" },
+	]);
+	const cases = [
+		["(?:foo|bar)+", [1, 2]],
+		["(?:\\d{2}:){2}\\d{2}", [1]],
+		["(?:a{2})+b", [3]],
+		["(\\d{1,3}\\.){3}\\d{1,3}", [2]],
+		["CANARY-[0-9]{3}", [3]],
+		["a.b", [3]],
+	];
+	for (const [pattern, expectedLineNos] of cases) {
+		const matcher = makePatternMatcher({ pattern });
+		assert.ok(matcher, pattern);
+		assert.deepEqual(
+			database.getLines(id, { pattern }).lines.map((l) => l.line_no),
+			expectedLineNos,
+			pattern,
+		);
+	}
+});
+
+test("db: regex wall-clock budget throws and can be shared across matchers", (t) => {
+	const { makePatternMatcher, createRegexBudget, REGEX_BUDGET_ERROR } = dbMod;
+	const budget = createRegexBudget(0);
+	budget.deadlineMs = Date.now() - 1;
+	const a = makePatternMatcher({ pattern: "a+" }, budget);
+	const b = makePatternMatcher({ pattern: "b+" }, budget);
+	assert.throws(() => a("aaa"), new RegExp(REGEX_BUDGET_ERROR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+	assert.equal(budget.calls, 0);
+	// Literal mode is not subject to the regex budget.
+	const literal = makePatternMatcher({ pattern: "aaa", regex: false }, createRegexBudget(0));
+	assert.equal(literal("xaaay"), true);
+
+	// A shared budget is enforced across matchers at the 100-call clock check.
+	const shared = createRegexBudget(1000);
+	const first = makePatternMatcher({ pattern: "a+" }, shared);
+	const second = makePatternMatcher({ pattern: "b+" }, shared);
+	assert.equal(first("aaa"), true);
+	assert.equal(second("bbb"), true);
+	shared.deadlineMs = Date.now() - 1;
+	assert.throws(
+		() => {
+			for (let i = 0; i < 100; i++) second("bbb");
+		},
+		/Regex scan time budget exceeded/,
+	);
 });
 
 // ---------------------------------------------------------------------------

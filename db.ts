@@ -80,10 +80,30 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 ]);
 
 export const MAX_PATTERN_CHARS = 500;
-export const MAX_REGEX_INPUT_CHARS = 4096;
+export const MAX_REGEX_INPUT_CHARS = 2048;
+export const REGEX_SCAN_BUDGET_MS = 300;
+export const LIST_REGEX_SCAN_BUDGET_MS = 500;
+export const REGEX_BUDGET_ERROR =
+	"Regex scan time budget exceeded; simplify pattern or use regex: false";
+const CLOCK_CHECK_CALLS = 100;
+const MAX_HEAVY_QUANTIFIERS = 1;
+const MAX_LIGHT_VARIABLE_QUANTIFIERS = 6;
+const MAX_NESTED_OUTER_REPEAT = 4;
 const DEFAULT_OUTPUT_MAX_LINES = 100000;
 const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
 const MAX_GET_LINES_MATCH_SCAN = DEFAULT_OUTPUT_MAX_LINES;
+
+/** Shared wall-clock budget for regex evaluation; pass the same object to share a deadline. */
+export interface RegexBudget {
+	/** Absolute epoch-ms deadline. */
+	deadlineMs: number;
+	/** Shared count of regex tests across matchers using this budget. */
+	calls: number;
+}
+
+export function createRegexBudget(timeoutMs: number): RegexBudget {
+	return { deadlineMs: Date.now() + timeoutMs, calls: 0 };
+}
 
 function normalizeCap(value: number | undefined, fallback: number): number {
 	return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
@@ -91,6 +111,52 @@ function normalizeCap(value: number | undefined, fallback: number): number {
 
 function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/** Advance past a JS character class, including a leading `]` and escaped characters. */
+function scanCharClass(s: string, open: number): number {
+	let i = open + 1;
+	if (s[i] === "^") i++;
+	if (s[i] === "]") i++;
+	while (i < s.length) {
+		if (s[i] === "\\") i += 2;
+		else if (s[i] === "]") return i + 1;
+		else i++;
+	}
+	return s.length;
+}
+
+/** Length of the group prefix after `(`, so `?` in (?: (?= (?! (?< (?<= (?<! is not a quantifier. */
+function groupPrefixLength(s: string, open: number): number {
+	if (s[open + 1] !== "?") return 1;
+	const rest = s.slice(open);
+	if (/^\(\?<[=!]/.test(rest)) return 3;
+	const named = /^\(\?<[A-Za-z_$][\w$]*>/.exec(rest);
+	if (named) return named[0].length;
+	if (/^\(\?[:=!]/.test(rest)) return 3;
+	return 2;
+}
+
+interface Quantifier {
+	length: number;
+	heavy: boolean;
+	variable: boolean;
+	max: number;
+}
+
+function quantifierAt(s: string, start: number): Quantifier | undefined {
+	const ch = s[start];
+	if (ch === "*" || ch === "+") return { length: 1, heavy: true, variable: true, max: Infinity };
+	if (ch === "?") return { length: 1, heavy: false, variable: true, max: 1 };
+	if (ch === "{") {
+		const m = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(start));
+		if (!m) return undefined;
+		const min = Number(m[1]);
+		const unbounded = m[2] !== undefined && m[2] === "";
+		const max = unbounded ? Infinity : m[2] === undefined ? min : Number(m[2]);
+		return { length: m[0].length, heavy: unbounded || max > 100, variable: min !== max, max };
+	}
+	return undefined;
 }
 
 /** Replace character classes and backslash escapes with inert atoms so their metachars are ignored. */
@@ -103,61 +169,13 @@ function stripRegexLiterals(input: string): string {
 			i += 2;
 		} else if (ch === "[") {
 			out += "C";
-			i++;
-			while (i < input.length && input[i] !== "]") {
-				if (input[i] === "\\") i++;
-				i++;
-			}
-			i++;
+			i = scanCharClass(input, i);
 		} else {
 			out += ch;
 			i++;
 		}
 	}
 	return out;
-}
-
-function findMatchingParen(s: string, open: number): number {
-	let depth = 0;
-	for (let i = open; i < s.length; i++) {
-		const ch = s[i];
-		if (ch === "\\") {
-			i++;
-			continue;
-		}
-		if (ch === "[") {
-			i++;
-			while (i < s.length && s[i] !== "]") {
-				if (s[i] === "\\") i++;
-				i++;
-			}
-			continue;
-		}
-		if (ch === "(") depth++;
-		else if (ch === ")") {
-			depth--;
-			if (depth === 0) return i;
-		}
-	}
-	return -1;
-}
-
-function quantifierLength(s: string, start: number): number {
-	const ch = s[start];
-	if (ch === "*" || ch === "+" || ch === "?") return 1;
-	if (ch === "{") {
-		const m = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(start));
-		return m ? m[0].length : 0;
-	}
-	return 0;
-}
-
-function hasQuantifier(s: string): boolean {
-	const clean = stripRegexLiterals(s);
-	for (let i = 0; i < clean.length; i++) {
-		if (quantifierLength(clean, i) > 0) return true;
-	}
-	return false;
 }
 
 function topLevelBranches(s: string): string[] {
@@ -171,11 +189,7 @@ function topLevelBranches(s: string): string[] {
 			continue;
 		}
 		if (ch === "[") {
-			i++;
-			while (i < s.length && s[i] !== "]") {
-				if (s[i] === "\\") i++;
-				i++;
-			}
+			i = scanCharClass(s, i) - 1;
 			continue;
 		}
 		if (ch === "(") depth++;
@@ -209,29 +223,96 @@ function hasAmbiguousAlternation(s: string): boolean {
 	return false;
 }
 
-/** Conservative syntactic rejection of nested quantifiers that can backtrack catastrophically. */
-function hasNestedQuantifier(pattern: string): boolean {
-	const clean = stripRegexLiterals(pattern);
-	const check = (s: string): boolean => {
-		for (let i = 0; i < s.length; i++) {
-			if (s[i] !== "(") continue;
-			const close = findMatchingParen(s, i);
-			if (close < 0) return false; // Invalid regex: handled by literal fallback.
-			const inner = s.slice(i + 1, close);
-			const qLen = quantifierLength(s, close + 1);
-			if (qLen > 0 && (hasQuantifier(inner) || hasAmbiguousAlternation(inner))) return true;
-			if (check(inner)) return true;
-			const lazy = qLen > 0 && s[close + 1 + qLen] === "?" ? 1 : 0;
-			i = close + qLen + lazy;
+interface GroupFrame {
+	start: number;
+	prefixLen: number;
+	heavy: boolean;
+	variable: boolean;
+	ambiguous: boolean;
+}
+
+/**
+ * Conservative syntactic rejection of patterns prone to catastrophic V8 backtracking:
+ * - more than one heavy quantifier (`*`, `+`, `{n,}`, `{n,m}` with m > 100) anywhere,
+ * - heavy quantifiers nested inside a repeated group,
+ * - variable-length or ambiguous group bodies under heavy / large outer repetition,
+ * - too many light variable quantifiers (`?`, `{n,m}` with n < m).
+ * Run only on syntactically valid patterns; invalid ones fall back to literal substring matching.
+ */
+function hasCatastrophicQuantifiers(pattern: string): boolean {
+	let heavyCount = 0;
+	let lightVariableCount = 0;
+	const stack: GroupFrame[] = [];
+	const record = (q: Quantifier): boolean => {
+		if (q.heavy) {
+			heavyCount++;
+			if (heavyCount > MAX_HEAVY_QUANTIFIERS) return true;
+		} else if (q.variable) {
+			lightVariableCount++;
+			if (lightVariableCount > MAX_LIGHT_VARIABLE_QUANTIFIERS) return true;
+		}
+		for (const frame of stack) {
+			if (q.heavy) frame.heavy = true;
+			else if (q.variable) frame.variable = true;
 		}
 		return false;
 	};
-	return check(clean);
+	const propagate = (frame: GroupFrame): void => {
+		const parent = stack[stack.length - 1];
+		if (!parent) return;
+		if (frame.heavy) parent.heavy = true;
+		if (frame.variable) parent.variable = true;
+		if (frame.ambiguous) parent.ambiguous = true;
+	};
+
+	for (let i = 0; i < pattern.length; ) {
+		const ch = pattern[i];
+		if (ch === "(") {
+			const prefixLen = groupPrefixLength(pattern, i);
+			stack.push({ start: i, prefixLen, heavy: false, variable: false, ambiguous: false });
+			i += prefixLen;
+			continue;
+		}
+		if (ch === ")") {
+			const frame = stack.pop();
+			if (!frame) return false;
+			const q = quantifierAt(pattern, i + 1);
+			if (q) {
+				const inner = pattern.slice(frame.start + frame.prefixLen, i);
+				const ambiguous = frame.ambiguous || hasAmbiguousAlternation(inner);
+				if (frame.heavy) return true;
+				if ((frame.variable || ambiguous) && (q.heavy || q.max > MAX_NESTED_OUTER_REPEAT)) return true;
+				if (record(q)) return true;
+				if (ambiguous) frame.ambiguous = true;
+				propagate(frame);
+				i += 1 + q.length;
+				if (pattern[i] === "?") i++; // lazy modifier, not another quantifier
+				continue;
+			}
+			propagate(frame);
+			i++;
+			continue;
+		}
+		// Escaped chars and character classes are inert atoms; check for a quantifier right after them.
+		const atomEnd = ch === "\\" ? Math.min(i + 2, pattern.length)
+			: ch === "[" ? scanCharClass(pattern, i)
+			: i + 1;
+		const q = quantifierAt(pattern, atomEnd);
+		if (q) {
+			if (record(q)) return true;
+			i = atomEnd + q.length;
+			if (pattern[i] === "?") i++; // lazy modifier, not another quantifier
+			continue;
+		}
+		i = atomEnd;
+	}
+	return false;
 }
 
 /** Shared case-insensitive regex/substring matcher with identical caps for SQL and in-memory windows. */
 export function makePatternMatcher(
 	filter?: Pick<LineFilter, "pattern" | "regex">,
+	budget?: RegexBudget,
 ): ((text: string) => boolean) | undefined {
 	const pattern = filter?.pattern;
 	if (pattern === undefined || pattern === "") return undefined;
@@ -242,19 +323,27 @@ export function makePatternMatcher(
 		const needle = pattern.toLowerCase();
 		return (text) => text.toLowerCase().includes(needle);
 	}
-	if (hasNestedQuantifier(pattern)) {
+	let re: RegExp;
+	try {
+		re = new RegExp(pattern, "i");
+	} catch {
+		const needle = pattern.toLowerCase();
+		return (text) => text.toLowerCase().includes(needle);
+	}
+	if (hasCatastrophicQuantifiers(pattern)) {
 		throw new Error(
 			`Rejecting potentially catastrophic regex pattern: ${JSON.stringify(pattern)}; ` +
 				`use regex: false for literal matching`,
 		);
 	}
-	try {
-		const re = new RegExp(pattern, "i");
-		return (text) => re.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
-	} catch {
-		const needle = pattern.toLowerCase();
-		return (text) => text.toLowerCase().includes(needle);
-	}
+	const scan = budget ?? createRegexBudget(REGEX_SCAN_BUDGET_MS);
+	return (text) => {
+		if (scan.calls % CLOCK_CHECK_CALLS === 0 && Date.now() > scan.deadlineMs) {
+			throw new Error(REGEX_BUDGET_ERROR);
+		}
+		scan.calls++;
+		return re.test(text.length > MAX_REGEX_INPUT_CHARS ? text.slice(0, MAX_REGEX_INPUT_CHARS) : text);
+	};
 }
 
 export class ToolCallsDB {
@@ -369,8 +458,9 @@ export class ToolCallsDB {
 	 */
 	listCallsWithMatches(opts: ListOptions = {}): CallListResult {
 		// Reuses the shared matcher so pattern length and regex/literal semantics match getLines exactly.
+		const budget = opts.output_pattern ? createRegexBudget(LIST_REGEX_SCAN_BUDGET_MS) : undefined;
 		const matcher = opts.output_pattern
-			? makePatternMatcher({ pattern: opts.output_pattern, regex: opts.output_regex })
+			? makePatternMatcher({ pattern: opts.output_pattern, regex: opts.output_regex }, budget)
 			: undefined;
 		const { where, params } = this.callFilterSql(opts);
 		const limit = opts.limit !== undefined && opts.limit >= 0 ? Math.floor(opts.limit) : undefined;

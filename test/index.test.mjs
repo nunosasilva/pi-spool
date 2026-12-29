@@ -1064,6 +1064,73 @@ test("catastrophic regex patterns return structured errors in list and query", a
 	assert.match(textOf(literal), /\| match \[stdout:1\] \(a\+\)\+b/);
 });
 
+test("overlapping unparenthesized catastrophic quantifiers return structured errors quickly", async () => {
+	const run = await callTool("execute", {
+		command: "node -e 'process.stdout.write(\"a\".repeat(4096)+\"b\\n\")'",
+		purpose: "redos-seed",
+	});
+	const id = run.details.id;
+	assert.ok(id);
+	for (const pattern of [
+		".*.*.*b",
+		".*.*.*.*.*b",
+		"a+a+a+a+a+a+a+a+b",
+		"a*a*a*a*a*a*a*a*b",
+		"(a+)+b",
+	]) {
+		const started = Date.now();
+		const listed = await callTool("list", { output_pattern: pattern });
+		const queried = await callTool("query", { id, pattern });
+		assert.ok(Date.now() - started < 100, `rejecting ${pattern} in tool handlers took too long`);
+		assert.equal(listed.isError, true, pattern);
+		assert.match(textOf(listed), /Rejecting potentially catastrophic regex pattern/);
+		assert.match(textOf(listed), /use regex: false for literal matching/);
+		assert.equal(queried.isError, true, pattern);
+		assert.match(textOf(queried), /Rejecting potentially catastrophic regex pattern/);
+	}
+});
+
+test("group-prefix and bounded regexes are accepted and match in query and list", async () => {
+	const run = await callTool("execute", {
+		command: "printf 'foo 12:34:56\\naaaab 192.168.1.10 CANARY-789\\n'",
+		purpose: "safe-regex-seed",
+	});
+	const id = run.details.id;
+	assert.ok(id);
+	for (const [pattern, expected] of [
+		["(?:foo|bar)+", "foo 12:34:56"],
+		["(?:\\d{2}:){2}\\d{2}", "foo 12:34:56"],
+		["(?:a{2})+b", "aaaab 192.168.1.10 CANARY-789"],
+		["(\\d{1,3}\\.){3}\\d{1,3}", "aaaab 192.168.1.10 CANARY-789"],
+		["CANARY-[0-9]{3}", "aaaab 192.168.1.10 CANARY-789"],
+		["a.b", "aaaab 192.168.1.10 CANARY-789"],
+	]) {
+		const queried = await callTool("query", { id, pattern });
+		assert.equal(queried.isError, undefined, pattern);
+		assert.ok(textOf(queried).includes(expected), `${pattern}: ${textOf(queried)}`);
+		const listed = await callTool("list", { output_pattern: pattern, filter: "safe-regex-seed" });
+		assert.equal(listed.isError, undefined, pattern);
+		assert.equal(listed.details.count, 1, pattern);
+	}
+});
+
+test("regex wall-clock budget returns structured errors in query and list", async () => {
+	// Six bounded variable quantifiers pass the static scanner but are slow on 2048-char lines.
+	const pattern = "a{1,3}a{1,3}a{1,3}a{1,3}a{1,3}a{1,3}b";
+	const seeded = await callTool("execute", {
+		command: `node -e 'process.stdout.write(("a".repeat(2048)+"\\n").repeat(150))'`,
+		purpose: "regex-budget-seed",
+	});
+	const id = seeded.details.id;
+	assert.ok(id);
+	const queried = await callTool("query", { id, pattern });
+	assert.equal(queried.isError, true);
+	assert.match(textOf(queried), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+	const listed = await callTool("list", { output_pattern: pattern, filter: "regex-budget-seed" });
+	assert.equal(listed.isError, true);
+	assert.match(textOf(listed), /Regex scan time budget exceeded; simplify pattern or use regex: false/);
+});
+
 test("list ignores empty or whitespace output_pattern without fake snippets", async () => {
 	const run = await callTool("execute", {
 		command: "printf '   hello world\\n'",
