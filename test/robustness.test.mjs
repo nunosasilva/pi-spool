@@ -1,0 +1,222 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
+
+const { ToolCallsDB } = dbMod;
+const { generateCallId, runCommand } = runnerMod;
+
+function withTemp(t, prefix = "pi-tool-calls-db-robust-") {
+	const dir = tempDir(prefix);
+	t.after(() => cleanupDir(dir));
+	return dir;
+}
+
+function newDB(t) {
+	const dir = withTemp(t);
+	const database = new ToolCallsDB(join(dir, "nested", "calls.sqlite"));
+	t.after(() => database.close());
+	return { database, dir };
+}
+
+function runOpts(database, cwd, overrides = {}) {
+	return {
+		db: database,
+		id: generateCallId(),
+		command: "true",
+		cwd,
+		piSessionId: "session-1",
+		expectedEc: 0,
+		purpose: "robustness test",
+		timeoutMs: 10000,
+		maxBytesPerStream: 1024 * 1024,
+		maxLinesPerStream: 10000,
+		...overrides,
+	};
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+	const started = Date.now();
+	while (!predicate()) {
+		if (Date.now() - started > timeoutMs) throw new Error("condition not met before timeout");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency
+// ---------------------------------------------------------------------------
+
+test("runner: concurrent runCommand calls share one DB with intact seq, line_no, and ECs", async (t) => {
+	const { database, dir } = newDB(t);
+	const a = runOpts(database, dir, {
+		id: generateCallId(),
+		command: 'i=1; while [ "$i" -le 120 ]; do echo "A$i"; i=$((i+1)); done',
+	});
+	const b = runOpts(database, dir, {
+		id: generateCallId(),
+		command: 'i=1; while [ "$i" -le 120 ]; do echo "B$i" >&2; i=$((i+1)); done; exit 3',
+		expectedEc: 3,
+	});
+	const [ra, rb] = await Promise.all([runCommand(a), runCommand(b)]);
+
+	assert.notEqual(ra.id, rb.id);
+	assert.equal(ra.dbError, undefined);
+	assert.equal(rb.dbError, undefined);
+	assert.equal(ra.actualEc, 0);
+	assert.equal(ra.matched, true);
+	assert.equal(rb.actualEc, 3);
+	assert.equal(rb.matched, true);
+
+	for (const [result, stream, prefix] of [[ra, "stdout", "A"], [rb, "stderr", "B"]]) {
+		const lines = database.getLines(result.id, { stream }).lines;
+		assert.equal(lines.length, 120);
+		assert.deepEqual(lines.map((l) => l.seq), Array.from({ length: 120 }, (_, i) => i + 1));
+		assert.deepEqual(lines.map((l) => l.line_no), Array.from({ length: 120 }, (_, i) => i + 1));
+		assert.deepEqual(lines.map((l) => l.text), Array.from({ length: 120 }, (_, i) => `${prefix}${i + 1}`));
+	}
+	assert.equal(database.stats().calls, 2);
+	assert.equal(database.stats().lines, 240);
+});
+
+test("runner: delete racing an in-flight execute reports dbError without hanging", async (t) => {
+	const { database, dir } = newDB(t);
+
+	// Deletion after some lines were stored: subsequent appendLines and finishCall both fail.
+	const noisy = runOpts(database, dir, {
+		command: "echo first; sleep 0.2; echo second",
+	});
+	const noisyPromise = runCommand(noisy);
+	await waitFor(() => database.getCall(noisy.id) && database.getLines(noisy.id).total_lines === 1);
+	assert.equal(database.deleteCalls({ confirm: true, id: noisy.id, include_current: true }).deleted_calls, 1);
+	const noisyResult = await noisyPromise;
+	assert.equal(noisyResult.actualEc, 0);
+	assert.match(noisyResult.dbError ?? "", /appendLines|finishCall|not found/);
+	assert.equal(database.getCall(noisy.id), undefined);
+
+	// Deletion with no further lines: finishCall alone must detect the missing call row.
+	const quiet = runOpts(database, dir, {
+		command: "sleep 0.2",
+	});
+	const quietPromise = runCommand(quiet);
+	await waitFor(() => Boolean(database.getCall(quiet.id)));
+	assert.equal(database.deleteCalls({ confirm: true, id: quiet.id, include_current: true }).deleted_calls, 1);
+	const quietResult = await quietPromise;
+	assert.equal(quietResult.actualEc, 0);
+	assert.match(quietResult.dbError ?? "", /not found/);
+	assert.equal(database.getCall(quiet.id), undefined);
+	assert.equal(database.getLines(quiet.id).total_lines, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Encoding and control bytes
+// ---------------------------------------------------------------------------
+
+test("runner: CRLF line endings are normalized without trailing CR", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "printf 'a\\r\\nb\\r\\n'",
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.stdoutLines, 2);
+	assert.equal(result.stdoutBytes, 4);
+	assert.deepEqual(
+		database.getLines(result.id).lines.map((l) => [l.line_no, l.text]),
+		[[1, "a"], [2, "b"]],
+	);
+
+	// CR at the end of a chunk, LF in the next chunk.
+	const split = await runCommand(runOpts(database, dir, {
+		command: `node -e 'const b=Buffer.from("x\\r\\ny\\r\\n","utf8"); let i=0; const t=setInterval(()=>{process.stdout.write(b.subarray(i,i+1)); if(++i>=b.length) clearInterval(t);},1);'`,
+	}));
+	assert.equal(split.actualEc, 0);
+	assert.deepEqual(
+		database.getLines(split.id).lines.map((l) => l.text),
+		["x", "y"],
+	);
+});
+
+test("runner: non-ASCII codepoints split one byte at a time across chunks decode intact", async (t) => {
+	const { database, dir } = newDB(t);
+	const expected = "hello 🎉 中文 🚀";
+	const script = `const b=Buffer.from(${JSON.stringify(`${expected}\n`)},"utf8"); let i=0; const t=setInterval(()=>{process.stdout.write(b.subarray(i,i+1)); if(++i>=b.length) clearInterval(t);},1);`;
+	const result = await runCommand(runOpts(database, dir, {
+		command: `node -e '${script}'`,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.stdoutLines, 1);
+	assert.equal(result.binaryDetected, undefined);
+	assert.deepEqual(database.getLines(result.id).lines.map((l) => l.text), [expected]);
+});
+
+test("runner: clipUtf8 keeps stored text valid UTF-8 at the 64 KiB clip boundary", async (t) => {
+	const { database, dir } = newDB(t);
+	const cjk = await runCommand(runOpts(database, dir, {
+		command: "node -e 'process.stdout.write(\"中\".repeat(24000) + \"\\n\")'",
+		maxBytesPerStream: 1024 * 1024,
+	}));
+	assert.equal(cjk.actualEc, 0);
+	assert.equal(cjk.truncated, true);
+	assert.equal(cjk.stdoutLines, 1);
+	const cjkText = database.getLines(cjk.id).lines[0].text;
+	assert.equal(cjkText.includes("\uFFFD"), false);
+	assert.ok(Buffer.byteLength(cjkText) <= 64 * 1024);
+	assert.equal(cjkText, "中".repeat(21845));
+
+	// Leading ASCII shifts the 4-byte emoji boundary so maxLineBytes lands mid-codepoint.
+	const emoji = await runCommand(runOpts(database, dir, {
+		command: "node -e 'process.stdout.write(\"x\" + \"🎉\".repeat(20000) + \"\\n\")'",
+		maxBytesPerStream: 1024 * 1024,
+	}));
+	assert.equal(emoji.actualEc, 0);
+	assert.equal(emoji.truncated, true);
+	const emojiText = database.getLines(emoji.id).lines[0].text;
+	assert.equal(emojiText.includes("\uFFFD"), false);
+	assert.ok(Buffer.byteLength(emojiText) <= 64 * 1024);
+	assert.match(emojiText, /^x(🎉)*$/);
+});
+
+test("runner: NUL bytes and invalid UTF-8 are escaped and set binaryDetected", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "node -e 'process.stdout.write(Buffer.from([0x61,0x00,0x62,0xff,0xfe,0x63,0x0a]))'",
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.binaryDetected, true);
+	const lines = database.getLines(result.id).lines;
+	assert.equal(lines.length, 1);
+	const text = lines[0].text;
+	assert.equal(text, "a\\0b\\uFFFD\\uFFFDc");
+	assert.equal(text.includes("\0"), false);
+	assert.equal(text.includes("\uFFFD"), false);
+	assert.equal(result.stdoutBytes, Buffer.byteLength(text) + 1);
+
+	// Truncated UTF-8 at end of stream (StringDecoder.end) is escaped too.
+	const trailing = await runCommand(runOpts(database, dir, {
+		command: "node -e 'process.stdout.write(Buffer.from([0x61,0xe4,0xb8]))'",
+	}));
+	assert.equal(trailing.binaryDetected, true);
+	assert.equal(database.getLines(trailing.id).lines[0].text, "a\\uFFFD");
+});
+
+test("runner: ANSI CSI, OSC, and 2-byte escapes are stripped and set ansiStripped", async (t) => {
+	const { database, dir } = newDB(t);
+	const payload = "\x1b[31mred\x1b[0m \x1b]0;title\x07\x1b]0;title2\x1b\\ok \x1bMdone\n";
+	const result = await runCommand(runOpts(database, dir, {
+		command: `node -e 'process.stdout.write(${JSON.stringify(payload)})'`,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.ansiStripped, true);
+	assert.equal(result.binaryDetected, undefined);
+	assert.deepEqual(database.getLines(result.id).lines.map((l) => l.text), ["red ok done"]);
+
+	// Escape sequences split one byte at a time across chunks.
+	const splitPayload = "\x1b[38;5;196mgreen\x1b[0m\n";
+	const splitScript = `const b=Buffer.from(${JSON.stringify(splitPayload)},"utf8"); let i=0; const t=setInterval(()=>{process.stdout.write(b.subarray(i,i+1)); if(++i>=b.length) clearInterval(t);},1);`;
+	const split = await runCommand(runOpts(database, dir, {
+		command: `node -e '${splitScript}'`,
+	}));
+	assert.equal(split.actualEc, 0);
+	assert.equal(split.ansiStripped, true);
+	assert.deepEqual(database.getLines(split.id).lines.map((l) => l.text), ["green"]);
+});

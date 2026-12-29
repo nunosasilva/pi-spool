@@ -849,6 +849,12 @@ export default function (pi: ExtensionAPI) {
 						);
 					}
 				}
+				if (run.binaryDetected) {
+					parts.push("Note: binary/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines.");
+				}
+				if (run.ansiStripped) {
+					parts.push("Note: ANSI escape sequences were stripped from stored lines.");
+				}
 				const details = {
 					id: run.id,
 					actualEc: run.actualEc,
@@ -862,6 +868,8 @@ export default function (pi: ExtensionAPI) {
 					killed: run.killed,
 					timedOut: run.timedOut,
 					inline: inlineOutput,
+					...(run.binaryDetected ? { binaryDetected: true } : {}),
+					...(run.ansiStripped ? { ansiStripped: true } : {}),
 				};
 				const finalText = dbErrorMessage !== undefined
 					? `${parts.filter(Boolean).join("\n")}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`

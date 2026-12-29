@@ -8,8 +8,16 @@ const BATCH_LINES = 100;
 const BATCH_MS = 100;
 const KILL_GRACE_MS = 2000;
 const MAX_STORED_LINE_BYTES = 64 * 1024;
+const MAX_PENDING_ESCAPE_CHARS = 4096;
 
 const SIGNAL_NUMBERS = osConstants.signals as unknown as Record<string, number>;
+
+/** Runner result extended with diagnostic fields not part of the shared CallRecord contract. */
+export type RunCommandResultWithExtras = RunCommandResult & {
+	dbError?: string;
+	binaryDetected?: boolean;
+	ansiStripped?: boolean;
+};
 
 function signalExitCode(signal: NodeJS.Signals): number {
 	return 128 + (SIGNAL_NUMBERS[signal] ?? 0);
@@ -25,6 +33,131 @@ function clipUtf8(text: string, maxBytes: number): string {
 	return buf.subarray(0, end).toString("utf8");
 }
 
+function stripCr(text: string, terminated: boolean): string {
+	return terminated && text.endsWith("\r") ? text.slice(0, -1) : text;
+}
+
+function escapeControlText(text: string, state: { binaryDetected: boolean }): string {
+	if (!text.includes("\0") && !text.includes("\uFFFD")) return text;
+	state.binaryDetected = true;
+	return text.replace(/\0/g, "\\0").replace(/\uFFFD/g, "\\uFFFD");
+}
+
+function isTwoByteEscape(ch: string): boolean {
+	const code = ch.charCodeAt(0);
+	return (code >= 0x40 && code <= 0x5a) || (code >= 0x5c && code <= 0x5f);
+}
+
+/**
+ * Per-stream ANSI/OSC stripper that carries incomplete escape sequences across chunks.
+ * Strips CSI (ESC [ params @-~), OSC (ESC ] ... BEL or ST=ESC \), and 2-byte ESC sequences,
+ * and escapes NUL and StringDecoder's U+FFFD invalid-UTF-8 marker for safe storage.
+ */
+class OutputSanitizer {
+	private pending = "";
+	binaryDetected = false;
+	ansiStripped = false;
+
+	private hold(fragment: string): string {
+		if (fragment.length > MAX_PENDING_ESCAPE_CHARS) {
+			// Pathological unterminated escape: emit literally instead of buffering forever.
+			return escapeControlText(fragment, this);
+		}
+		this.pending = fragment;
+		return "";
+	}
+
+	sanitize(input: string): string {
+		const text = this.pending + input;
+		this.pending = "";
+		let out = "";
+		let i = 0;
+		while (i < text.length) {
+			if (text[i] !== "\x1b") {
+				const nextEsc = text.indexOf("\x1b", i);
+				const end = nextEsc === -1 ? text.length : nextEsc;
+				out += escapeControlText(text.slice(i, end), this);
+				i = end;
+				continue;
+			}
+			const next = text[i + 1];
+			if (next === undefined) {
+				out += this.hold(text.slice(i));
+				break;
+			}
+			if (next === "[") {
+				let j = i + 2;
+				while (j < text.length && text.charCodeAt(j) >= 0x20 && text.charCodeAt(j) <= 0x3f) j++;
+				if (j >= text.length) {
+					out += this.hold(text.slice(i));
+					break;
+				}
+				const final = text[j];
+				if (final >= "@" && final <= "~") {
+					this.ansiStripped = true;
+					i = j + 1;
+					continue;
+				}
+				out += escapeControlText("\x1b", this);
+				i++;
+				continue;
+			}
+			if (next === "]") {
+				let j = i + 2;
+				let terminatedAt = -1;
+				let nextIndex = -1;
+				while (j < text.length) {
+					const ch = text[j];
+					if (ch === "\x07") {
+						terminatedAt = j;
+						nextIndex = j + 1;
+						break;
+					}
+					if (ch === "\x1b") {
+						if (j + 1 >= text.length) {
+							out += this.hold(text.slice(i));
+							terminatedAt = -2;
+							break;
+						}
+						if (text[j + 1] === "\\") {
+							terminatedAt = j;
+							nextIndex = j + 2;
+							break;
+						}
+					}
+					// Never swallow a line break inside an unterminated OSC sequence.
+					if (ch === "\n" || ch === "\r") break;
+					j++;
+				}
+				if (terminatedAt === -2) break;
+				if (terminatedAt >= 0) {
+					this.ansiStripped = true;
+					i = nextIndex;
+					continue;
+				}
+				out += escapeControlText("\x1b", this);
+				i++;
+				continue;
+			}
+			if (isTwoByteEscape(next)) {
+				this.ansiStripped = true;
+				i += 2;
+				continue;
+			}
+			out += escapeControlText("\x1b", this);
+			i++;
+		}
+		return out;
+	}
+
+	/** Flush a trailing incomplete escape plus decoder.end() bytes at end of stream. */
+	finish(tail: string): string {
+		const text = this.pending + tail;
+		this.pending = "";
+		return escapeControlText(text, this);
+	}
+}
+
 /** `YYYYMMDD_HHMMSS_ms_<8-char hex>` (UTC timestamp + pid + random entropy). */
 export function generateCallId(now = new Date()): string {
 	const pad = (n: number, width = 2) => String(n).padStart(width, "0");
@@ -38,7 +171,7 @@ export function generateCallId(now = new Date()): string {
 	return `${stamp}_${hex}`;
 }
 
-export async function runCommand(opts: RunCommandOptions): Promise<RunCommandResult> {
+export async function runCommand(opts: RunCommandOptions): Promise<RunCommandResultWithExtras> {
 	const startedMs = Date.now();
 	opts.db.createCall({
 		id: opts.id,
@@ -62,6 +195,10 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		};
 		const partial: Record<StreamName, string> = { stdout: "", stderr: "" };
 		const lineClipped: Record<StreamName, boolean> = { stdout: false, stderr: false };
+		const sanitizer: Record<StreamName, OutputSanitizer> = {
+			stdout: new OutputSanitizer(),
+			stderr: new OutputSanitizer(),
+		};
 		const maxLineBytes = Math.max(
 			1,
 			Math.min(
@@ -123,7 +260,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		const onChunk = (stream: StreamName, chunk: Buffer): void => {
 			// Keep draining even after caps so the child never blocks on a full pipe.
 			if (capped[stream] || finished) return;
-			const decoded = decoder[stream].write(chunk);
+			// Sanitize before line assembly, byte/line caps, and UTF-8 clipping.
+			const decoded = sanitizer[stream].sanitize(decoder[stream].write(chunk));
 			let start = 0;
 			while (start < decoded.length && !capped[stream]) {
 				if (lineClipped[stream]) {
@@ -142,7 +280,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				if (combinedBytes > maxLineBytes) {
 					const clipped =
 						prefix + clipUtf8(segment, Math.max(0, maxLineBytes - Buffer.byteLength(prefix)));
-					emitLine(stream, clipped, true, true);
+					emitLine(stream, stripCr(clipped, nl !== -1), true, true);
 					partial[stream] = "";
 					if (nl === -1) {
 						lineClipped[stream] = true;
@@ -155,7 +293,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 					partial[stream] = prefix + segment;
 					return;
 				}
-				emitLine(stream, prefix + segment, true);
+				// Normalize CRLF so stored lines never carry a trailing CR.
+				emitLine(stream, stripCr(prefix + segment, true), true);
 				partial[stream] = "";
 				start = nl + 1;
 			}
@@ -163,7 +302,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 
 		const onEnd = (stream: StreamName): void => {
 			if (finished || capped[stream]) return;
-			const tail = partial[stream] + decoder[stream].end();
+			const tail = partial[stream] + sanitizer[stream].finish(decoder[stream].end());
 			partial[stream] = "";
 			const wasClipped = lineClipped[stream];
 			lineClipped[stream] = false;
@@ -203,7 +342,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			const actualEc = spawnError ? -1 : exitCode;
 			const matched = actualEc === opts.expectedEc;
 			const durationMs = Date.now() - startedMs;
-			const result: RunCommandResult & { dbError?: string } = {
+			const result: RunCommandResultWithExtras = {
 				id: opts.id,
 				actualEc,
 				expectedEc: opts.expectedEc,
@@ -217,6 +356,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				timedOut,
 				durationMs,
 			};
+			if (sanitizer.stdout.binaryDetected || sanitizer.stderr.binaryDetected) result.binaryDetected = true;
+			if (sanitizer.stdout.ansiStripped || sanitizer.stderr.ansiStripped) result.ansiStripped = true;
 			try {
 				flushBatch();
 				if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);

@@ -135,7 +135,8 @@ export class ToolCallsDB {
 		if (keys.length === 0) return;
 		const assignments = keys.map((k) => `${k} = ?`).join(", ");
 		const values = keys.map((k) => (patch as Record<string, unknown>)[k]);
-		this.db.prepare(`UPDATE calls SET ${assignments} WHERE id = ?`).run(...values, id);
+		const info = this.db.prepare(`UPDATE calls SET ${assignments} WHERE id = ?`).run(...values, id);
+		if (info.changes === 0) throw new Error(`call ${id} not found`);
 	}
 
 	appendLines(id: string, lines: LineInput[]): void {

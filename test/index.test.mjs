@@ -640,6 +640,36 @@ test("execute no-match hint does not treat a # comment as a pipeline", async () 
 	assert.match(textOf(result), /stderr: \(empty\)/);
 });
 
+test("execute warns about escaped binary bytes and stripped ANSI sequences within the context cap", async () => {
+	const binary = await callTool("execute", {
+		command: "node -e 'process.stdout.write(Buffer.from([0x61,0x00,0x62,0xff,0x63,0x0a]))'",
+		purpose: "binary-note",
+	});
+	assert.equal(binary.isError, undefined);
+	assert.equal(binary.details.binaryDetected, true);
+	const binaryText = textOf(binary);
+	assert.match(
+		binaryText,
+		/Note: binary\/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines\./,
+	);
+	assert.ok(binaryText.length <= 10 * 1024);
+	const binaryStored = await callTool("query", { id: binary.details.id, mode: "lines" });
+	assert.match(textOf(binaryStored), /\[stdout:1\] a\\0b\\uFFFDc/);
+
+	const payload = "\x1b[31mred\x1b[0m \x1b]0;title\x07ok\n";
+	const ansi = await callTool("execute", {
+		command: `node -e 'process.stdout.write(${JSON.stringify(payload)})'`,
+		purpose: "ansi-note",
+	});
+	assert.equal(ansi.isError, undefined);
+	assert.equal(ansi.details.ansiStripped, true);
+	const ansiText = textOf(ansi);
+	assert.match(ansiText, /Note: ANSI escape sequences were stripped from stored lines\./);
+	assert.match(ansiText, /\[stdout:1\] red ok/);
+	assert.equal(ansiText.includes("\x1b"), false);
+	assert.ok(ansiText.length <= 10 * 1024);
+});
+
 test("execute accepts absolute and relative cwd and stores the resolved path", async () => {
 	const sub = join(dir, "sub", "nested");
 	mkdirSync(sub, { recursive: true });
