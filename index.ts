@@ -119,7 +119,7 @@ function truncate(text: string, max: number): string {
 }
 
 const QUERY_MENU =
-	'mode=lines|errors|head|tail|around|summary; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer';
+	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm)';
 const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
 const inlineHint = (): string =>
 	`Hint: output is already shown above; call query with this id later only if you need: ${QUERY_MENU}.`;
@@ -376,7 +376,12 @@ function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
 
 const executeParameters = Type.Object({
 	command: Type.String({ description: "Shell command to run via sh -c" }),
-	expected_ec: Type.Optional(Type.Integer({ description: "Expected exit code (default 0)" })),
+	expected_ec: Type.Optional(
+		Type.Integer({
+			description:
+				"Expected exit code (default 0). Set it to the code you actually expect, e.g. 1 for grep/rg/test pipelines where no match is normal, to avoid spurious MISMATCH warnings.",
+		}),
+	),
 	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in list" })),
 	timeout_ms: Type.Optional(
 		Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Override timeout in milliseconds (max 600000)" }),
@@ -653,10 +658,12 @@ export default function (pi: ExtensionAPI) {
 		name: "execute",
 		label: "execute (stored output)",
 		description:
-			"Run a shell command and store every stdout/stderr line in SQLite. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
-		promptSnippet: "Run command; small output inline, larger output stored in SQLite with compact stub ID",
+			"Run a shell command and store every stdout/stderr line in SQLite. Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
+		promptSnippet:
+			"Run command with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
+			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg/test pipelines where no match is normal, to avoid a spurious MISMATCH.",
 			"Include a short purpose so the call is easy to find later with list.",
 			"Use query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
 		],
@@ -793,7 +800,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Inspect stored command output by ID: exact line filters or ephemeral LLM question",
 		promptGuidelines: [
 			"Use query with an ID from execute or list to inspect stored output without loading full command output into context.",
-			"Prefer deterministic query modes (errors, pattern, stream, head, tail, around, lines) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
+			"Prefer deterministic query modes (lines, errors, head, tail, around, summary) with filters (pattern, regex, stream, start_line, end_line, limit, offset) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {

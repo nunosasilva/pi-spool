@@ -196,7 +196,7 @@ test("execute inlines small outputs with the full-output note", async () => {
 	assert.match(text, /\[stderr:1\] err/);
 	assert.match(text, /Hint: output is already shown above/);
 	assert.equal(text.includes("no query needed"), false);
-	for (const token of ["mode=lines|errors|head|tail|around|summary", "start_line|end_line|limit|offset", 'question="..."']) {
+	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
 		assert.ok(text.includes(token), `inline hint should advertise ${token}`);
 	}
 	assert.equal(text.includes("preview stdout"), false);
@@ -268,7 +268,7 @@ test("execute keeps compact stub when line count, byte count, or capture cap is 
 	assert.equal(byLines.details.inline, false);
 	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
 	assert.match(textOf(byLines), /Hint: stored output is in SQLite as .*; call query with this id/);
-	for (const token of ["mode=lines|errors|head|tail|around|summary", "start_line|end_line|limit|offset", 'question="..."']) {
+	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
 		assert.ok(textOf(byLines).includes(token), `stub hint should advertise ${token}`);
 	}
 	assert.equal(textOf(byLines).includes("full output included inline"), false);

@@ -152,6 +152,10 @@ test("registers 4 tools and /toolcalls command", () => {
 		assert.ok(tool.promptSnippet);
 		assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0);
 	}
+	const execute = tools.get("execute");
+	assert.match(execute.promptSnippet, /expected_ec/);
+	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("expected_ec")));
+	assert.match(execute.description, /expected_ec/);
 });
 
 test("session_start removes bash, preserves read/edit/write, and adds our 4 tools", async () => {
