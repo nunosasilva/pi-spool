@@ -10,8 +10,10 @@ SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tool
 | `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune` |
 
 The ephemeral LLM call uses the **exact active model** with a short, fixed system prompt and only
-selected lines of output, with `x-session-ephemeral: 1` in the HTTP headers so the local AI server
-can treat it as a cheap ephemeral session. It does not touch the main session context.
+a small bounded window of output (defaults: 160 lines / 16000 chars, further capped using the
+active model's `contextWindow` when available), with `x-session-ephemeral: 1` in the HTTP headers
+so the local AI server can treat it as a cheap ephemeral session. It does not touch the main session
+context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
 
 Install: `pi install ./pi-tool-calls-db` (or load with `pi -e ./pi-tool-calls-db`). Run `/reload`
 in an existing Pi session.

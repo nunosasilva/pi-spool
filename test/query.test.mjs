@@ -25,7 +25,7 @@ function findJiti() {
 
 const { createJiti } = require(findJiti());
 const jiti = createJiti(import.meta.url, { interopDefault: true });
-const { EPHEMERAL_SYSTEM_PROMPT, formatLines, queryLlm, selectLlmWindow } = await jiti.import("../query.ts");
+const { EPHEMERAL_SYSTEM_PROMPT, effectiveLlmBudget, formatLines, queryLlm, selectLlmWindow } = await jiti.import("../query.ts");
 
 const CALL_ID = "20260101_000000_000_deadbeef";
 
@@ -41,8 +41,8 @@ function makeConfig(overrides = {}) {
 		maxLinesPerStream: 50000,
 		previewLines: 5,
 		maxQueryLines: 200,
-		llmInputLines: 300,
-		llmInputChars: 60000,
+		llmInputLines: 160,
+		llmInputChars: 16000,
 		ephemeralModel: undefined,
 		ephemeralHeader: { "x-session-ephemeral": "1" },
 		ephemeralMaxTokens: 2048,
@@ -325,6 +325,7 @@ test("queryLlm throws when complete() reports stopReason error or errorMessage",
 		{ content: [{ type: "text", text: "" }], stopReason: "error" },
 		{ content: [{ type: "text", text: "bad" }], stopReason: "stop", errorMessage: "HTTP 503" },
 		{ content: [{ type: "text", text: "" }], stopReason: "aborted" },
+		{ content: [{ type: "text", text: "partial answer" }], stopReason: "aborted" },
 	];
 	for (const response of responses) {
 		const queryRecords = [];
@@ -421,4 +422,150 @@ test("queryLlm threads regex into db.getLines", async () => {
 		config: makeConfig(),
 	});
 	assert.deepEqual(capturedFilters[1], { pattern: "a.b", regex: true });
+});
+
+test("effectiveLlmBudget uses small-model-safe caps and bounds by contextWindow", () => {
+	assert.deepEqual(effectiveLlmBudget(makeConfig()), { llmInputLines: 160, llmInputChars: 16000 });
+	// Large config values are capped: lines <= 160, chars <= floor(contextWindow * 0.5 * 2.5).
+	const large = makeConfig({ llmInputLines: 999, llmInputChars: 99999 });
+	assert.deepEqual(effectiveLlmBudget(large, 8000), { llmInputLines: 160, llmInputChars: 10000 });
+	assert.deepEqual(effectiveLlmBudget(large, 4097), { llmInputLines: 160, llmInputChars: 5121 });
+	assert.deepEqual(effectiveLlmBudget(large), { llmInputLines: 160, llmInputChars: 99999 });
+	// Explicit smaller config values always win.
+	assert.deepEqual(
+		effectiveLlmBudget(makeConfig({ llmInputLines: 40, llmInputChars: 3000 }), 8000),
+		{ llmInputLines: 40, llmInputChars: 3000 },
+	);
+});
+
+test("queryLlm caps prompt lines and chars from ctx.model.contextWindow", async () => {
+	const storedLines = Array.from({ length: 200 }, (_, i) =>
+		line(i + 1, "stdout", i + 1, `row ${i + 1} ${"x".repeat(80)}`),
+	);
+	const db = {
+		getLines: () => ({ lines: storedLines, matched_count: 200, total_lines: 200, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	const promptFor = async (contextWindow, configOverrides = {}) => {
+		let content;
+		const ctx = {
+			model: { provider: "local", id: "small-model", contextWindow },
+			modelRegistry: {
+				find: () => undefined,
+				complete: async (_model, context) => {
+					content = context.messages[0].content;
+					return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+				},
+			},
+		};
+		await queryLlm(ctx, db, {
+			call: makeCall(),
+			question: "Summarize",
+			config: makeConfig(configOverrides),
+		});
+		const body = content.split("--- output ---\n")[1].split("\n--- end output ---")[0];
+		return { content, body, count: body.split("\n").length };
+	};
+	const tight = await promptFor(4000); // cap 5000 chars
+	const roomy = await promptFor(8000); // cap 10000 chars
+	assert.ok(tight.body.length <= 5000, `tight body too large: ${tight.body.length}`);
+	assert.ok(roomy.body.length <= 10000, `roomy body too large: ${roomy.body.length}`);
+	assert.ok(tight.count < roomy.count, "larger contextWindow should allow more lines");
+	assert.ok(roomy.count <= 160, "lines must stay <= 160");
+	const explicitSmaller = await promptFor(8000, { llmInputChars: 2000 });
+	assert.ok(explicitSmaller.body.length <= 2000, "explicit smaller char budget must be honored");
+	assert.ok(explicitSmaller.count < roomy.count);
+});
+
+test("queryLlm drops case-variant x-session-ephemeral headers at call time", async () => {
+	let captured;
+	const queryRecords = [];
+	const overridden = {
+		"X-Session-Ephemeral": "0",
+		"X-SESSION-EPHEMERAL": "false",
+		"x-custom": "keep",
+	};
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (_model, _context, options) => {
+				captured = options;
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Summarize",
+		config: makeConfig({ ephemeralHeader: overridden }),
+	});
+	assert.deepEqual(captured.headers, { "x-custom": "keep", "x-session-ephemeral": "1" });
+	assert.equal(queryRecords[0].header_sent, JSON.stringify(captured.headers));
+	assert.equal(configUnchanged(overridden), true);
+});
+
+function configUnchanged(overridden) {
+	return overridden["X-Session-Ephemeral"] === "0" && overridden["X-SESSION-EPHEMERAL"] === "false";
+}
+
+test("queryLlm throws an explicit error when config.ephemeralModel cannot be resolved", async () => {
+	let completeCalls = 0;
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => {
+				completeCalls++;
+				return { content: [{ type: "text", text: "should not be called" }] };
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	await assert.rejects(
+		queryLlm(ctx, db, {
+			call: makeCall(),
+			question: "Summarize",
+			config: makeConfig({ ephemeralModel: "local/missing-model" }),
+		}),
+		/Configured ephemeral model not found: local\/missing-model/,
+	);
+	await assert.rejects(
+		queryLlm(ctx, db, {
+			call: makeCall(),
+			question: "Summarize",
+			config: makeConfig({ ephemeralModel: "missing-model" }),
+		}),
+		/Configured ephemeral model not found: missing-model/,
+	);
+	assert.equal(completeCalls, 0, "must not silently fall back to ctx.model");
+});
+
+test("queryLlm treats stopReason aborted with partial text as an error", async () => {
+	const queryRecords = [];
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => ({ content: [{ type: "text", text: "partial answer" }], stopReason: "aborted" }),
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	await assert.rejects(
+		queryLlm(ctx, db, { call: makeCall(), question: "Why?", config: makeConfig() }),
+		/ephemeral LLM query failed: model stopped with aborted/,
+	);
+	assert.equal(queryRecords.length, 1);
+	assert.match(queryRecords[0].error, /aborted/);
+	assert.equal(queryRecords[0].response_chars, 0);
 });

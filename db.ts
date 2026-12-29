@@ -78,18 +78,21 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 	"expected_ec_matched",
 ]);
 
-const MAX_PATTERN_CHARS = 500;
-const MAX_REGEX_INPUT_CHARS = 64 * 1024;
+export const MAX_PATTERN_CHARS = 500;
+export const MAX_REGEX_INPUT_CHARS = 64 * 1024;
 
 function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-function makePatternMatcher(filter?: LineFilter): ((text: string) => boolean) | undefined {
+/** Shared case-insensitive regex/substring matcher with identical caps for SQL and in-memory windows. */
+export function makePatternMatcher(
+	filter?: Pick<LineFilter, "pattern" | "regex">,
+): ((text: string) => boolean) | undefined {
 	const pattern = filter?.pattern;
 	if (pattern === undefined || pattern === "") return undefined;
 	if (pattern.length > MAX_PATTERN_CHARS) {
-		throw new Error(`getLines: pattern exceeds ${MAX_PATTERN_CHARS} characters`);
+		throw new Error(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
 	}
 	if (filter.regex === false) {
 		const needle = pattern.toLowerCase();

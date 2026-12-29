@@ -2,7 +2,7 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
-import { ToolCallsDB } from "./db.ts";
+import { makePatternMatcher, ToolCallsDB } from "./db.ts";
 import {
 	formatLines,
 	queryLlm,
@@ -74,22 +74,6 @@ function boundFormattedLines(lines: LineRecord[]): string {
 	return boundContext(formatLines(lines));
 }
 
-/** Mirror db.ts pattern semantics for in-memory context windows in around mode. */
-function makePatternMatcher(pattern?: string, regex?: boolean): ((text: string) => boolean) | undefined {
-	if (pattern === undefined || pattern === "") return undefined;
-	if (regex === false) {
-		const needle = pattern.toLowerCase();
-		return (text) => text.toLowerCase().includes(needle);
-	}
-	try {
-		const re = new RegExp(pattern, "i");
-		return (text) => re.test(text);
-	} catch {
-		const needle = pattern.toLowerCase();
-		return (text) => text.toLowerCase().includes(needle);
-	}
-}
-
 function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
 	if (!config.replaceBash) return;
 	const active = pi.getActiveTools();
@@ -123,8 +107,12 @@ const queryParameters = Type.Object({
 			{ description: "Deterministic mode (default lines), or llm for an ephemeral model answer" },
 		),
 	),
-	pattern: Type.Optional(Type.String({ description: "Regex or substring filter (hint for llm mode)" })),
-	regex: Type.Optional(Type.Boolean({ description: "Force regex interpretation of pattern" })),
+	pattern: Type.Optional(
+		Type.String({ description: "Regex or substring filter (prefilters lines in both deterministic and llm modes)" }),
+	),
+	regex: Type.Optional(
+		Type.Boolean({ description: "Regex match (falls back to literal substring if invalid); false forces literal substring" }),
+	),
 	stream: Type.Optional(
 		Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
 			description: "Filter by output stream (default both)",
@@ -141,9 +129,11 @@ const queryParameters = Type.Object({
 });
 
 const listParameters = Type.Object({
-	filter: Type.Optional(Type.String({ description: "Substring/LIKE filter over purpose, command, or id" })),
-	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id" })),
-	current_session_only: Type.Optional(Type.Boolean({ description: "Restrict to the current Pi session" })),
+	filter: Type.Optional(Type.String({ description: "Case-insensitive literal substring over purpose, command, or id" })),
+	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id (ignored when current_session_only is true)" })),
+	current_session_only: Type.Optional(
+		Type.Boolean({ description: "Restrict to the current Pi session (takes precedence over session_id)" }),
+	),
 	since: Type.Optional(Type.String({ description: "ISO timestamp lower bound" })),
 	until: Type.Optional(Type.String({ description: "ISO timestamp upper bound" })),
 	ec_mismatch_only: Type.Optional(Type.Boolean({ description: "Only calls whose EC did not match expected_ec" })),
@@ -152,9 +142,17 @@ const listParameters = Type.Object({
 
 const deleteParameters = Type.Object({
 	confirm: Type.Boolean({ description: "Must be true to delete anything" }),
-	id: Type.Optional(Type.String({ description: "Delete a single call id or unique prefix (ignores age)" })),
-	older_than_days: Type.Optional(Type.Number({ minimum: 0, description: "Delete calls older than this many days" })),
-	before: Type.Optional(Type.String({ description: "Delete calls before this date/ISO timestamp or id prefix" })),
+	id: Type.Optional(
+		Type.String({ description: "Delete a single call id or unique prefix (ignores age; takes precedence over older_than_days and before)" }),
+	),
+	older_than_days: Type.Optional(
+		Type.Number({ minimum: 0, description: "Delete calls older than this many days (ignored when id is given)" }),
+	),
+	before: Type.Optional(
+		Type.String({
+			description: "Delete calls before this date/ISO timestamp or id prefix; date/time cutoffs without an explicit timezone are UTC (Z) (ignored when id is given)",
+		}),
+	),
 	include_current: Type.Optional(Type.Boolean({ description: "Allow deleting current session's calls (default false)" })),
 });
 
@@ -229,7 +227,7 @@ function deterministicQuery(
 		const context = Math.max(0, Math.min(params.around ?? 2, Math.floor(maxLines / 2)));
 		// Fetch all lines of the call ONCE instead of one query per match.
 		const all = db.getLines(call.id);
-		const matcher = makePatternMatcher(params.pattern, params.regex);
+		const matcher = makePatternMatcher({ pattern: params.pattern, regex: params.regex });
 		const matches = all.lines.filter(
 			(line) =>
 				(stream === undefined || stream === "both" || line.stream === stream) &&
@@ -339,16 +337,18 @@ export default function (pi: ExtensionAPI) {
 					killed: run.killed,
 					timedOut: run.timedOut,
 				};
-				if (dbError !== undefined) {
-					const dbErrorMessage = dbError instanceof Error ? dbError.message : String(dbError);
-					return errorResult(
-						`${boundContext(parts.join("\n"))}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`,
-						{ ...details, dbError: dbErrorMessage },
-					);
-				}
-				return textResult(boundContext(parts.join("\n")), details);
+				const dbErrorMessage = dbError !== undefined
+					? (dbError instanceof Error ? dbError.message : String(dbError))
+					: undefined;
+				const finalText = dbErrorMessage !== undefined
+					? `${parts.join("\n")}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
+					: parts.join("\n");
+				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
+				return dbErrorMessage !== undefined
+					? errorResult(boundContext(finalText), { ...details, dbError: dbErrorMessage })
+					: textResult(boundContext(finalText), details);
 			} catch (err) {
-				return errorResult(`execute failed: ${err instanceof Error ? err.message : String(err)}`);
+				return errorResult(boundContext(`execute failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -369,10 +369,25 @@ export default function (pi: ExtensionAPI) {
 			const hasQuestion = Boolean(params.question?.trim());
 			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
 				return errorResult(
-					`question cannot be combined with deterministic mode "${params.mode}"; use mode "llm" or omit mode`,
+					boundContext(
+						`question cannot be combined with deterministic mode "${params.mode}"; use mode "llm" or omit mode`,
+					),
 				);
 			}
 			const isLlm = params.mode === "llm" || hasQuestion;
+			if (isLlm) {
+				const sliceKeys = (["start_line", "end_line", "limit", "offset", "around"] as const).filter(
+					(key) => params[key] !== undefined,
+				);
+				if (sliceKeys.length > 0) {
+					return errorResult(
+						boundContext(
+							`llm mode does not support ${sliceKeys.join(", ")}; use a deterministic mode for line slices, ` +
+								`or pattern/stream to prefilter the LLM input`,
+						),
+					);
+				}
+			}
 			try {
 				if (isLlm) {
 					const resolved = db.getCall(params.id);
@@ -409,7 +424,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				const out = deterministicQuery(db, config, params);
-				if ("error" in out) return errorResult(out.error);
+				if ("error" in out) return errorResult(boundContext(out.error));
 				const { call, result } = out;
 				if (!call) return errorResult(`Call not found: ${params.id}`);
 				const header = [
@@ -427,7 +442,7 @@ export default function (pi: ExtensionAPI) {
 					truncated: result.truncated,
 				});
 			} catch (err) {
-				return errorResult(`query failed: ${err instanceof Error ? err.message : String(err)}`);
+				return errorResult(boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -464,7 +479,7 @@ export default function (pi: ExtensionAPI) {
 					{ count: calls.length },
 				);
 			} catch (err) {
-				return errorResult(`list failed: ${err instanceof Error ? err.message : String(err)}`);
+				return errorResult(boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -500,7 +515,7 @@ export default function (pi: ExtensionAPI) {
 					result,
 				);
 			} catch (err) {
-				return errorResult(`delete refused: ${err instanceof Error ? err.message : String(err)}`);
+				return errorResult(boundContext(`delete refused: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -511,9 +526,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		loadedDb?.close();
-		loadedDb = undefined;
-		loadedConfig = undefined;
+		try {
+			loadedDb?.close();
+		} catch (err) {
+			console.error(`tool-calls-db: close failed: ${err instanceof Error ? err.message : String(err)}`);
+		} finally {
+			loadedDb = undefined;
+			loadedConfig = undefined;
+		}
 	});
 
 	pi.registerCommand("toolcalls", {

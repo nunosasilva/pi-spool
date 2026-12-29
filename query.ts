@@ -23,6 +23,7 @@ const ERROR_HINT =
 export interface ModelLike {
 	provider: string;
 	id: string;
+	contextWindow?: number;
 }
 
 export interface AssistantResponseLike {
@@ -75,6 +76,25 @@ export interface QueryLlmArgs {
 const COMMAND_CAP = 1000;
 const PURPOSE_CAP = 300;
 const QUESTION_CAP = 1000;
+const MAX_LLM_INPUT_LINES = 160;
+// ~2.5 chars per token, with half the context window reserved for prompt/answer overhead.
+const CONTEXT_WINDOW_CHAR_FACTOR = 0.5 * 2.5;
+
+/** Effective bounded LLM input budget: config caps plus active model's contextWindow when known. */
+export function effectiveLlmBudget(
+	config: ToolCallsConfig,
+	contextWindow?: number,
+): { llmInputLines: number; llmInputChars: number } {
+	let lines = Math.min(config.llmInputLines, MAX_LLM_INPUT_LINES);
+	let chars = config.llmInputChars;
+	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+		chars = Math.min(chars, Math.floor(contextWindow * CONTEXT_WINDOW_CHAR_FACTOR));
+	}
+	return {
+		llmInputLines: Math.max(0, Math.floor(lines)),
+		llmInputChars: Math.max(0, Math.floor(chars)),
+	};
+}
 
 function clipText(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
@@ -180,6 +200,7 @@ function resolveModel(
 			const found = ctx.modelRegistry.find?.(ctx.model.provider, spec);
 			if (found) return found;
 		}
+		throw new Error(`Configured ephemeral model not found: ${spec}`);
 	}
 	if (ctx.model) return ctx.model;
 	throw new Error("No active model available for ephemeral query");
@@ -201,11 +222,13 @@ export async function queryLlm(
 ): Promise<QueryLlmResult> {
 	const { call, question, pattern, regex, stream, signal } = args;
 	const config = args.config;
-	// Merge at call time so config.ephemeralHeader can never drop the ephemeral marker (or override its value).
-	const headers: Record<string, string> = {
-		...(config.ephemeralHeader ?? {}),
-		"x-session-ephemeral": "1",
-	};
+	// Merge at call time so config.ephemeralHeader can never drop the ephemeral marker (or override its value),
+	// including case-variant spellings of the header name.
+	const headers: Record<string, string> = {};
+	for (const [key, value] of Object.entries(config.ephemeralHeader ?? {})) {
+		if (key.toLowerCase() !== "x-session-ephemeral") headers[key] = value;
+	}
+	headers["x-session-ephemeral"] = "1";
 	const model = resolveModel(ctx, config);
 	const modelLabel = `${model.provider}/${model.id}`;
 
@@ -214,10 +237,7 @@ export async function queryLlm(
 	if (pattern) lineFilter.pattern = pattern;
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
-	const selected = selectLlmWindow(lineResult, {
-		llmInputLines: config.llmInputLines,
-		llmInputChars: config.llmInputChars,
-	});
+	const selected = selectLlmWindow(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
 
 	const metadata = [
 		`call_id: ${call.id}`,
@@ -275,11 +295,14 @@ export async function queryLlm(
 	const stopReason = response?.stopReason;
 	const isErrorStop =
 		stopReason === "error" ||
+		stopReason === "aborted" ||
 		(stopReason !== undefined && stopReason !== "stop" && stopReason !== "length" && text.length === 0);
 	if (isErrorStop || response?.errorMessage) {
 		const detail =
 			response?.errorMessage ||
-			`model stopped with ${stopReason ?? "error"} without an answer`;
+			(stopReason === "aborted"
+				? "model stopped with aborted (partial answer discarded)"
+				: `model stopped with ${stopReason ?? "error"} without an answer`);
 		record("", detail);
 		throw new Error(`ephemeral LLM query failed: ${detail}`);
 	}

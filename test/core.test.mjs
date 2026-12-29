@@ -65,8 +65,8 @@ test("config: defaults with isolated agentDir and cwd", () => {
 		assert.equal(cfg.maxLinesPerStream, 50000);
 		assert.equal(cfg.previewLines, 5);
 		assert.equal(cfg.maxQueryLines, 200);
-		assert.equal(cfg.llmInputLines, 300);
-		assert.equal(cfg.llmInputChars, 60000);
+		assert.equal(cfg.llmInputLines, 160);
+		assert.equal(cfg.llmInputChars, 16000);
 		assert.equal(cfg.ephemeralModel, undefined);
 		assert.deepEqual(cfg.ephemeralHeader, { "x-session-ephemeral": "1" });
 		assert.equal(cfg.ephemeralMaxTokens, 2048);
@@ -584,6 +584,30 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 		() => database.getLines(id, { pattern: "a".repeat(501), regex: false }),
 		/500/,
 	);
+});
+
+test("db: makePatternMatcher and MAX_PATTERN_CHARS are shared with identical caps", () => {
+	const { makePatternMatcher, MAX_PATTERN_CHARS } = dbMod;
+	assert.equal(MAX_PATTERN_CHARS, 500);
+	const regex = makePatternMatcher({ pattern: "a.b" });
+	assert.equal(regex("AXB"), true);
+	assert.equal(regex("axxb"), false);
+	const literal = makePatternMatcher({ pattern: "a.b", regex: false });
+	assert.equal(literal("A.B"), true);
+	assert.equal(literal("AXB"), false);
+	const fallback = makePatternMatcher({ pattern: "a[broken" });
+	assert.equal(fallback("A[BROKEN"), true);
+	assert.equal(makePatternMatcher({ pattern: "" }), undefined);
+	assert.equal(makePatternMatcher(), undefined);
+	assert.throws(() => makePatternMatcher({ pattern: "x".repeat(MAX_PATTERN_CHARS + 1) }), /500/);
+	assert.throws(
+		() => makePatternMatcher({ pattern: "x".repeat(MAX_PATTERN_CHARS + 1), regex: false }),
+		/500/,
+	);
+	// Regex input is bounded identically to db.ts.
+	const bounded = makePatternMatcher({ pattern: "^a+$" });
+	assert.equal(bounded("a".repeat(100 * 1024)), true);
+	assert.equal(bounded("short"), false);
 });
 
 test("db: regex matching is bounded on very long lines", (t) => {

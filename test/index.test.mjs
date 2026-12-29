@@ -391,6 +391,157 @@ test("execute surfaces runCommand dbError as an error result", async () => {
 	}
 });
 
+test("query LLM mode rejects slice parameters with guidance", async () => {
+	const run = await callTool("execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
+	const id = run.details.id;
+	const local = makeCtx(env.pi);
+	const sliceParams = [
+		{ start_line: 1 },
+		{ end_line: 2 },
+		{ limit: 1 },
+		{ offset: 1 },
+		{ around: 1 },
+	];
+	for (const slice of sliceParams) {
+		for (const modeParams of [{ mode: "llm" }, { question: "What failed?" }]) {
+			const result = await callTool("query", { id, ...modeParams, ...slice }, local.ctx);
+			assert.equal(result.isError, true, `expected rejection for ${JSON.stringify({ ...modeParams, ...slice })}`);
+			const text = textOf(result);
+			assert.match(text, /deterministic mode/);
+			assert.match(text, /pattern\/stream/);
+		}
+	}
+	assert.equal(local.completeCalls.length, 0, "no ephemeral LLM call should be made");
+});
+
+test("around mode rejects oversized patterns using the shared db.ts cap", async () => {
+	const run = await callTool("execute", { command: "printf 'alpha one\\nbeta two\\n'" });
+	const id = run.details.id;
+	const oversized = await callTool("query", { id, mode: "around", pattern: "a".repeat(501) });
+	assert.equal(oversized.isError, true);
+	assert.match(textOf(oversized), /pattern exceeds 500 characters/);
+	const atCap = await callTool("query", { id, mode: "around", pattern: "a".repeat(500) });
+	assert.equal(atCap.isError, undefined);
+	assert.equal(atCap.details.matched, 0);
+});
+
+test("tool parameter descriptions document matcher semantics, UTC cutoffs, and precedence", () => {
+	const queryProps = tools.get("query").parameters.properties;
+	assert.match(queryProps.pattern.description, /prefilters lines in both deterministic and llm modes/);
+	assert.match(queryProps.regex.description, /falls back to literal substring if invalid/);
+	assert.match(queryProps.regex.description, /false forces literal substring/);
+
+	const listProps = tools.get("list").parameters.properties;
+	assert.match(listProps.filter.description, /Case-insensitive literal substring over purpose, command, or id/);
+	assert.match(listProps.current_session_only.description, /takes precedence over session_id/);
+	assert.match(listProps.session_id.description, /ignored when current_session_only is true/);
+
+	const deleteProps = tools.get("delete").parameters.properties;
+	assert.match(deleteProps.id.description, /takes precedence over older_than_days and before/);
+	assert.match(deleteProps.before.description, /UTC \(Z\)/);
+});
+
+test("session_shutdown recovers when close() throws", async () => {
+	const originalClose = dbModule.ToolCallsDB.prototype.close;
+	let closes = 0;
+	let failNextClose = true;
+	dbModule.ToolCallsDB.prototype.close = function () {
+		closes++;
+		if (failNextClose) {
+			failNextClose = false;
+			throw new Error("close: simulated failure");
+		}
+		return originalClose.call(this);
+	};
+	const origError = console.error;
+	const errors = [];
+	console.error = (...args) => errors.push(args.join(" "));
+	try {
+		await fire("session_start");
+		const first = await callTool("execute", { command: "echo before-close-failure" });
+		assert.ok(first.details.id);
+		await fire("session_shutdown");
+		assert.equal(closes, 1);
+		assert.ok(errors.some((e) => e.includes("close: simulated failure")));
+
+		// State was cleared in finally, so the next tool call reopens a fresh DB handle.
+		const reopened = await callTool("execute", { command: "echo after-close-failure" });
+		assert.equal(reopened.isError, undefined);
+		assert.match(textOf(reopened), /after-close-failure/);
+		await fire("session_shutdown");
+		assert.equal(closes, 2);
+	} finally {
+		dbModule.ToolCallsDB.prototype.close = originalClose;
+		console.error = origError;
+	}
+});
+
+test("execute bounds final dbError text and error catch messages", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	let dbErrorText = null;
+	let thrownError = null;
+	const jitiBoundErrors = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				generateCallId: runnerModule.generateCallId,
+				runCommand: async (opts) => {
+					if (thrownError) throw new Error(thrownError);
+					return {
+						...(await runnerModule.runCommand(opts)),
+						...(dbErrorText !== null ? { dbError: dbErrorText } : {}),
+					};
+				},
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithBoundErrors = (await jitiBoundErrors.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithBoundErrors(isolated.pi);
+	const origError = console.error;
+	console.error = () => {};
+	try {
+		dbErrorText = Array.from({ length: 40 }, (_, i) => `dbError line ${i}: ${"q".repeat(700)}`).join("\n");
+		const dbErrorRes = await isolated.tools.get("execute").execute(
+			"call-huge-db-error",
+			{ command: "printf 'partial\\n'" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		const text = textOf(dbErrorRes);
+		assert.equal(dbErrorRes.isError, true);
+		assert.ok(text.length <= 24 * 1024, `dbError result too large: ${text.length}`);
+		for (const line of text.split("\n")) assert.ok(line.length <= 800, `dbError line too long: ${line.length}`);
+		assert.match(text, /dbError: dbError line 0/);
+		assert.match(text, /… \[result clipped\]/);
+		assert.match(dbErrorRes.details.dbError, /dbError line 39/);
+
+		dbErrorText = null;
+		thrownError = "E".repeat(30000);
+		const catchRes = await isolated.tools.get("execute").execute(
+			"call-huge-catch",
+			{ command: "true" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		const catchText = textOf(catchRes);
+		assert.equal(catchRes.isError, true);
+		assert.match(catchText, /execute failed:/);
+		assert.ok(catchText.length <= 24 * 1024, `catch result too large: ${catchText.length}`);
+		for (const line of catchText.split("\n")) assert.ok(line.length <= 800, `catch line too long: ${line.length}`);
+	} finally {
+		console.error = origError;
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+});
+
 test("main-context output clips long lines and total characters", async () => {
 	const run = await callTool("execute", {
 		command: "node -e 'for (let i = 0; i < 60; i++) console.log(\"z\".repeat(4000))'",

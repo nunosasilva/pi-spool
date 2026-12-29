@@ -8,7 +8,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Precedence: env > project `<cwd>/.pi/tool-calls-db.json` > global `<agentDir>/tool-calls-db.json` > defaults.
 - Defaults: `dbPath = <agentDir>/tool-calls-db/calls.sqlite` (agentDir default `~/.pi/agent`),
   `timeoutMs = 120000`, `maxBytesPerStream = 5 * 1024 * 1024`, `maxLinesPerStream = 50000`,
-  `previewLines = 5`, `maxQueryLines = 200`, `llmInputLines = 300`, `llmInputChars = 60000`,
+  `previewLines = 5`, `maxQueryLines = 200`, `llmInputLines = 160`, `llmInputChars = 16000`
+  (small-model-safe defaults; `queryLlm` further caps effective input from `ctx.model.contextWindow` — see below),
   `ephemeralModel = undefined` (use active `ctx.model`),
   `ephemeralHeader = { "x-session-ephemeral": "1" }`, `ephemeralMaxTokens = 2048`,
   `deleteEnabled = true`, `replaceBash = true`.
@@ -18,6 +19,12 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Config file may set any of the same keys (camelCase).
 
 ## db.ts
+`export const MAX_PATTERN_CHARS = 500`, `export const MAX_REGEX_INPUT_CHARS = 64 * 1024`.
+`export function makePatternMatcher(filter?: Pick<LineFilter, "pattern" | "regex">): ((text: string) => boolean) | undefined`
+- Shared case-insensitive regex/substring matcher (invalid regex falls back to literal substring);
+  throws if `pattern.length > MAX_PATTERN_CHARS` and bounds regex input to `MAX_REGEX_INPUT_CHARS`.
+- Used by both `ToolCallsDB.getLines` and `index.ts` around mode so limits and semantics stay identical.
+
 `export class ToolCallsDB` with constructor `(dbPath: string)`.
 - Creates parent dir, opens SQLite with WAL + `foreign_keys = ON` + `busy_timeout = 5000`.
 - Tables: `calls` (PK `id`, columns per `CallRecord`), `lines` (autoincrement `id`, `call_id` FK ON DELETE CASCADE,
@@ -28,17 +35,18 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   - `finishCall(id: string, patch: CallPatch): void`
   - `appendLines(id: string, lines: LineInput[]): void` (transaction)
   - `getCall(idOrPrefix: string): CallRecord | undefined` (exact match first; else unique prefix; throws on ambiguous prefix)
-  - `listCalls(opts: ListOptions): CallRecord[]` (newest first, `filter` matches purpose OR command OR id via LIKE)
+  - `listCalls(opts: ListOptions): CallRecord[]` (newest first, case-insensitive literal substring `filter` matches purpose OR command OR id via LIKE; `current_session_only` takes precedence over `session_id` in `index.ts`)
   - `getLines(id: string, filter?: LineFilter): LineQueryResult`
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
     - Regex is JS RegExp (try case-insensitive plain pattern first, fall back to literal substring if invalid regex).
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
     - Requires `opts.confirm === true`, else throws.
-    - If `opts.id` given: deletes that single call (prefix allowed) regardless of age, unless it belongs to
-      `current_session_id` and `!include_current` (throw with clear message).
+    - If `opts.id` given: takes precedence over `older_than_days`/`before`; deletes that single call (prefix allowed)
+      regardless of age, unless it belongs to `current_session_id` and `!include_current` (throw with clear message).
     - Else deletes calls matching `older_than_days` (compare `started_at` to now) and/or `before` (compare `id`/started_at prefix/ISO date),
-      excluding current session unless `include_current`.
+      excluding current session unless `include_current`. `before` date/timestamp cutoffs are interpreted as UTC (`Z`)
+      when no explicit timezone offset is supplied (e.g. `2026-01-05` → `2026-01-05T00:00:00.000Z`).
   - `recordEphemeralQuery(row: EphemeralQueryRecord): void`
   - `stats(): { calls: number; lines: number; ephemeral_queries: number; dbPath: string }`
   - `close(): void`
@@ -63,9 +71,16 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Deterministic prefilter to bound LLM input: prioritize stderr lines + lines matching error/warning-ish patterns
   + head/tail of stdout, preserving `seq` order; hard cap on lines and chars.
 `export const EPHEMERAL_SYSTEM_PROMPT: string` — short, fixed system prompt (cache-friendly).
-`export async function queryLlm(ctx, db, args: { call: CallRecord; question: string; pattern?: string; stream?: string; config: ToolCallsConfig; signal?: AbortSignal }): Promise<{ text: string; linesProvided: number; model: string; usage?: unknown }>`
-- Uses `ctx.modelRegistry.complete(model, { systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] }, { headers: config.ephemeralHeader, signal, maxTokens: config.ephemeralMaxTokens })`
-  where `model` = config.ephemeralModel resolved via `ctx.modelRegistry.find(provider, id)` or `ctx.model`.
+`export function effectiveLlmBudget(config: ToolCallsConfig, contextWindow?: number): { llmInputLines: number; llmInputChars: number }`
+- Caps config values to `llmInputLines <= 160` and, when `ctx.model.contextWindow` is available,
+  `llmInputChars <= floor(contextWindow * 0.5 * 2.5)`; smaller explicit config values are honored.
+
+`export async function queryLlm(ctx, db, args: { call: CallRecord; question: string; pattern?: string; regex?: boolean; stream?: string; config: ToolCallsConfig; signal?: AbortSignal }): Promise<{ text: string; linesProvided: number; model: string; usage?: unknown }>`
+- Uses `ctx.modelRegistry.complete(model, { systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] }, { headers, signal, maxTokens: config.ephemeralMaxTokens })`
+  where `model` = config.ephemeralModel resolved via `ctx.modelRegistry.find(provider, id)` or `ctx.model`;
+  if `config.ephemeralModel` is set but cannot be resolved, throws `Configured ephemeral model not found: <spec>`.
+- `headers` always merges `config.ephemeralHeader` (dropping any case-variant `x-session-ephemeral` key) with `"x-session-ephemeral": "1"`.
+- Bounds selected lines with `effectiveLlmBudget(config, ctx.model?.contextWindow)`; treats `stopReason === "error"` or `"aborted"` as a failure even when partial text exists.
 - Formats user content with call metadata (id, purpose, command, EC expected/actual) + formatted candidate lines with line numbers + the question.
 - Calls `pi.appendUsage({ kind: "ephemeral", provider, model, usage, note: "tool-calls-db query" })` when usage is available,
   and `db.recordEphemeralQuery(...)` including `header_sent`.
@@ -76,9 +91,9 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - `loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd ... })` lazily on `session_start` / first tool call; keep one DB handle per Pi process.
 - Register tools: `execute`, `query`, `list`, `delete` (TypeBox schemas).
 - `execute`: runs `runCommand`, returns compact stub: ID, EC vs expected, line/byte counts, bounded preview (first `previewLines` of stdout/stderr; on EC mismatch also last `previewLines` of stderr), and explicit hint to use `query`.
-- `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `summary`) with exact `[stream:line_no]` lines; LLM mode when `mode: "llm"` or `question` given. Always bounded by `maxQueryLines` with "showing X of Y" note.
-- `list`: compact rows of matching calls (`id | ec | lines | purpose`).
-- `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id`; never deletes current session's calls unless `include_current: true`.
+- `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `summary`) with exact `[stream:line_no]` lines; LLM mode when `mode: "llm"` or `question` given. LLM mode rejects `start_line`, `end_line`, `limit`, `offset`, `around` (use deterministic mode for slices or `pattern`/`stream` to prefilter LLM input). Always bounded by `maxQueryLines` with "showing X of Y" note in deterministic modes, and `boundContext` on every result/error.
+- `list`: compact rows of matching calls (`id | ec | lines | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id.
+- `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - Register `/toolcalls` command with `stats`, `prune`, `path`, `help`.
 - `promptSnippet` and `promptGuidelines` on each tool to teach the model the compact protocol.
