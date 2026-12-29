@@ -1479,3 +1479,72 @@ test("execute script_path passes canonical realpaths to runCommand to close the 
 	assert.equal(fromRoot.details.reason, "outside_cwd");
 	assert.match(textOf(fromRoot), /script_path must resolve inside cwd/);
 });
+
+test("list with output_regex: false does not flag budgetExceeded or partial snippets for literal scans", async () => {
+	await callTool("execute", {
+		command: "printf 'LITERAL-CANARY\\n'",
+		purpose: "literal-budget-seed",
+	});
+	// Simulate a literal scan that takes longer than the 500ms shared deadline while
+	// still finding every match and snippet (literal mode has no regex deadline).
+	const realNow = Date.now;
+	let extraMs = 0;
+	Date.now = () => realNow() + extraMs;
+	const originalList = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
+	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
+		const result = originalList.call(this, opts);
+		assert.equal(result.budgetExceeded, false);
+		assert.equal(result.calls.length, 1);
+		extraMs = 1000;
+		return result;
+	};
+	try {
+		const listed = await callTool("list", {
+			output_pattern: "LITERAL-CANARY",
+			output_regex: false,
+			filter: "literal-budget-seed",
+		});
+		assert.equal(listed.isError, undefined);
+		assert.equal(listed.details.count, 1);
+		assert.equal(listed.details.budgetExceeded, undefined);
+		const text = textOf(listed);
+		const header = text.split("\n")[0];
+		assert.match(text, /\| match \[stdout:1\] LITERAL-CANARY/);
+		assert.equal(header.includes("regex budget exceeded"), false);
+		assert.equal(header.includes("partial snippets"), false);
+	} finally {
+		dbModule.ToolCallsDB.prototype.listCallsWithMatches = originalList;
+		Date.now = realNow;
+	}
+});
+
+test("delete rejects blank id instead of letting it bypass age selectors", async () => {
+	await fire("session_shutdown");
+	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	const blankIdDbPath = join(dir, "blank-id.sqlite");
+	process.env.PI_TOOL_CALLS_DB_PATH = blankIdDbPath;
+	try {
+		const seeded = await callTool("execute", {
+			command: "printf 'recent\\n'",
+			purpose: "blank-id-seed",
+		});
+		assert.ok(seeded.details.id);
+		for (const id of ["", "   "]) {
+			const res = await callTool("delete", { id, confirm: true, older_than_days: 30 });
+			assert.equal(res.isError, true, `expected rejection for ${JSON.stringify(id)}`);
+			assert.equal(res.details.reason, "blank_id");
+			assert.match(textOf(res), /delete id must not be blank/);
+		}
+		await fire("session_shutdown");
+		const check = new dbModule.ToolCallsDB(blankIdDbPath);
+		try {
+			assert.ok(check.getCall(seeded.details.id), "blank id must never select a single call for deletion");
+		} finally {
+			check.close();
+		}
+	} finally {
+		if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
+		else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+		await fire("session_shutdown");
+	}
+});

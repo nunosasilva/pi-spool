@@ -47,12 +47,17 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   call and inside long NFA simulations (before starting and every 256 characters). Defaults: 300ms
   for a single `getLines`/`findFirstMatch`/around scan, 500ms shared across an entire `list`
   operation (`listCallsWithMatches` scan + all `findFirstMatch` snippets via one `regex_budget`,
-  also accepted by `listCallsWithMatches` as `opts.regex_budget`). Budget expiry is **not** a hard
-  error: `getLines`, `findFirstMatch`, and `listCallsWithMatches` stop scanning and return partial
-  results with `budgetExceeded: true` (and propagate `regexFallback` / `inputTruncated` when set).
+  also accepted by `listCallsWithMatches` as `opts.regex_budget`). `regex: false` literal mode has
+  no regex deadline. Budget expiry is **not** a hard error: `getLines` and `listCallsWithMatches`
+  stop scanning and return partial results with `budgetExceeded: true`, whereas `findFirstMatch`
+  returns `LineRecord | undefined` and reports `budgetExceeded` (and `regexFallback`) through its
+  optional 4th `out` argument when a regex matcher threw `REGEX_BUDGET_ERROR`. `index.ts` relies
+  solely on that `out` argument for snippet-phase budget disclosure.
 - `LineQueryResult` and `CallListResult` gain optional `regexFallback?: boolean`,
   `budgetExceeded?: boolean`, `inputTruncated?: boolean` so `index.ts` can loudly disclose
-  degradation in tool text, `details`, and `structuredContent`.
+  degradation in tool text, `details`, and `structuredContent`. `inputTruncated` is vestigial and
+  always `false` now that the 2048-char regex input cap is gone (kept for schema and backward
+  compatibility).
 - Used by `ToolCallsDB.getLines`, `ToolCallsDB.findFirstMatch`, `ToolCallsDB.listCallsWithMatches`,
   and `index.ts` around mode so limits and semantics stay identical.
 
@@ -120,7 +125,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Case-insensitive boolean-only matcher for a JS regex subset: literals and escaped metachars, `.`,
   `[...]`/`[^...]` classes (ranges, shorthand escapes, control escapes), `\d\D\w\W\s\S`, `\n\r\t\0`,
   `^`/`$`, `\b`/`\B`, `(...)`/`(?:...)`, `|`, concatenation, and `*`/`+`/`?`/`{n}`/`{n,}`/`{n,m}`
-  (optional lazy `?` ignored). Compiled to a Thompson NFA with epsilon/zero-width-assertion
+  (optional lazy `?` ignored; `MAX_REPEAT = 1000` caps explicit `{n}`/`{n,}`/`{n,m}` bounds).
+  Compiled to a Thompson NFA with epsilon/zero-width-assertion
   transitions and simulated via epsilon-closure over active-state sets (visited set prevents epsilon
   cycles from looping); O(text.length × states), no recursion over text, cached in a bounded Map
   (max 32 patterns; NFAs with > 500 states are not cached to bound memory).
@@ -128,7 +134,9 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   256 characters in the simulation loop, throwing `REGEX_BUDGET_ERROR` on expiry so a single heavy
   NFA cannot run past the caller's wall-clock budget.
 - Throws `SyntaxError` for backreferences, lookaround, named groups, invalid syntax, nesting depth
-  > 32, or > 4000 compiled states (the 4000-state cap fires before any `{n,m}` repeat bound).
+  > 32, explicit quantifier bounds > `MAX_REPEAT = 1000` (`a{1001}` → `quantifier exceeds 1000`),
+  or > 4000 compiled states. The Parser enforces the `MAX_REPEAT` bound before compilation, so
+  `a{1001}` fails on the repeat bound before the 4000-state cap can fire.
 
 ## runner.ts
 `export function generateCallId(now?: Date): string`
@@ -185,7 +193,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - Returns `selectionNote` stating the exact selection policy and counts: `all N stored lines provided` when complete and unclipped, or `ephemeral selection: X of N lines (stderr and error-like lines prioritized, plus stdout head/tail)` plus pattern/stream filter, character-clipping, runner-cap, and degradation caveats (`; invalid regex treated as literal substring`, `; regex budget exceeded — partial results`, `; input truncated`) when applicable.
 - Calls `pi.appendUsage({ kind: "ephemeral", provider, model, usage, note: "tool-calls-db query" })` when usage is available,
   and `db.recordEphemeralQuery(...)` including `header_sent`.
-- Propagates `regexFallback`, `budgetExceeded`, and `inputTruncated` from `db.getLines` on its `QueryLlmResult`, appends them to `selectionNote`, and includes explicit metadata lines (`regex_fallback`, `regex_budget_exceeded`, `input_truncated`) in the ephemeral prompt so `index.ts` can consume the flags directly and disclose degradation in LLM mode.
+- Propagates `regexFallback`, `budgetExceeded`, and vestigial `inputTruncated` (always `false`) from `db.getLines` on its `QueryLlmResult`, appends them to `selectionNote`, and includes explicit metadata lines (`regex_fallback`, `regex_budget_exceeded`, `input_truncated`) in the ephemeral prompt so `index.ts` can consume the flags directly and disclose degradation in LLM mode.
 - Does NOT mutate main session history/messages.
 
 ## index.ts
@@ -198,8 +206,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   `{ id: string, mode: string, matched_line_nos: number[], shown_line_nos: number[], matched: number, total: number, truncated: boolean, ephemeral?: boolean, answer?: string, regexFallback?: boolean, budgetExceeded?: boolean, inputTruncated?: boolean }`.
   In deterministic modes `matched_line_nos` are deduped per-stream line numbers of matched lines (using `result.lines`, or matched IDs from around mode), capped at 200; `shown_line_nos` are the deduped line numbers of actually rendered lines (`rendered.shown`), also capped at 200; `matched` = `result.matched_count`, `total` = `result.total_lines`, `truncated` = `details.truncated`. In LLM mode: `mode: "llm"`, empty line-number arrays, `matched` = `answer.linesProvided`, `total` = `stdout_lines + stderr_lines`, `truncated` = `answer.linesProvided < (stdout_lines + stderr_lines)`, `ephemeral: true`, `answer` = `answer.text` (so codemode scripts receive the ephemeral answer text). Text results remain bounded by `bounder.boundContext`.
   Loud degradation: whenever `regexFallback`, `budgetExceeded`, or `inputTruncated` is true (consumed directly from `QueryLlmResult` in LLM mode, or from `db.getLines` / around mode in deterministic mode), `query` appends `; invalid regex treated as literal substring`, `; regex budget exceeded — partial results`, and/or `; input truncated` to the header/LLM stub and sets the matching boolean flags in `details` and `structuredContent`. Regex modes do not hard-fail on budget expiry; partial results are returned.
-- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex }, regexBudget, snippetFlags)` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. A single 500ms `regexBudget` is created for the `list` call and shared by the scan and every snippet lookup; budget expiry returns partial results with `budgetExceeded: true` rather than an error. `snippetFlags` (`out` 4th arg) and a direct `Date.now() > regexBudget.deadlineMs` belt-and-suspenders check merge snippet-phase degradation into the list flags, so dropped matches/snippets are never silent: `budgetExceeded` discloses `; regex budget exceeded — partial results` and `; partial snippets` in the header and is set in `details` alongside `regexFallback`/`inputTruncated`. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
-- `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
+- `list`: compact rows of matching calls (`id | ec | lines (out/err) | purpose`); `current_session_only` takes precedence over `session_id`, and `filter` is a case-insensitive literal substring over purpose, command, or id. Optional non-blank `output_pattern` (with `output_regex`, default regex) searches stored stdout/stderr line text only — not purpose/command — via `db.listCallsWithMatches`, rejects patterns over 500 chars with a structured error, appends a bounded ` | match [stream:line_no] <first 120 chars>` snippet from `db.findFirstMatch(call.id, { pattern, regex }, regexBudget, snippetFlags)` (bounded 5000-line per-call scan), and adds a `[scan capped]` header marker plus `scanCapped`/`scannedCalls`/`scannedLines` in `details` when the DB scan hit its budget. A single 500ms `regexBudget` is created for the `list` call and shared by the scan and every snippet lookup; budget expiry returns partial results with `budgetExceeded: true` rather than an error. `snippetFlags` (`out` 4th arg) from `db.findFirstMatch` is the sole signal for snippet-phase budget expiry, so `budgetExceeded` / `; partial snippets` are reported only when a regex matcher actually threw `REGEX_BUDGET_ERROR`; `output_regex: false` literal mode has no regex deadline and is never flagged as budget-exceeded. `budgetExceeded` discloses `; regex budget exceeded — partial results` and `; partial snippets` in the header and is set in `details` alongside `regexFallback`/`inputTruncated`. Blank/empty `output_pattern` performs no output search and emits no snippets. All output goes through `bounder.boundContext`.
+- `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; blank/whitespace-only `id` is rejected with a structured `errorResult` before calling `db.deleteCalls`; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - `on("session_shutdown")`: calls `loadedDb?.close()` inside `try/catch`, logs `tool-calls-db: close failed: ...` if `close()` throws, and clears cached `loadedDb`, `loadedConfig`, and `loadedBounder` in `finally` so the next call recovers with a fresh state.
 - Tool and command handlers initialize state via `safeEnsureState` so an unwritable `dbPath` returns a structured error (`<tool> failed: ...`) or `/toolcalls failed: ...` notification instead of throwing a raw exception; `session_start` logs initialization errors instead of throwing.

@@ -9,6 +9,7 @@ import {
 	LIST_REGEX_SCAN_BUDGET_MS,
 	makePatternMatcher,
 	MAX_PATTERN_CHARS,
+	REGEX_BUDGET_ERROR,
 	ToolCallsDB,
 } from "./db.ts";
 import {
@@ -832,7 +833,7 @@ function deterministicQuery(
 				try {
 					if (!matcher(line.text)) continue;
 				} catch (err) {
-					if (/budget/i.test(String(err))) {
+					if (String(err).includes(REGEX_BUDGET_ERROR)) {
 						aroundFlags.budgetExceeded = true;
 						break;
 					}
@@ -1356,11 +1357,6 @@ export default function (pi: ExtensionAPI) {
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
 				});
-				// Belt-and-suspenders: the shared deadline may expire without the matcher setting out flags.
-				if (withOutput && Date.now() > regexBudget.deadlineMs) {
-					listFlags.budgetExceeded = true;
-					snippetBudgetExceeded = true;
-				}
 				const header =
 					`id | ec | lines (out/err) | purpose` +
 					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
@@ -1398,6 +1394,11 @@ export default function (pi: ExtensionAPI) {
 			const { config, db, bounder } = ready.state;
 			if (!config.deleteEnabled) return errorResult(bounder.boundContext("delete is disabled by configuration"));
 			if (params.confirm !== true) return errorResult(bounder.boundContext("delete requires confirm: true"));
+			// Blank IDs must never reach db.deleteCalls: an empty string resolves as a prefix
+			// of every ID and would bypass age/cutoff selectors.
+			if (params.id?.trim() === "") {
+				return errorResult(bounder.boundContext("delete id must not be blank"), { reason: "blank_id" });
+			}
 			if (!params.id && params.older_than_days === undefined && !params.before) {
 				return errorResult(bounder.boundContext("delete requires one of id, older_than_days, or before"));
 			}

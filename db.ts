@@ -245,6 +245,9 @@ export class ToolCallsDB {
 	}
 
 	getCall(idOrPrefix: string): CallRecord | undefined {
+		if (typeof idOrPrefix !== "string" || idOrPrefix.trim().length === 0) {
+			throw new Error("Invalid call ID");
+		}
 		const exact = this.db.prepare("SELECT * FROM calls WHERE id = ?").get(idOrPrefix) as
 			| CallRecord
 			| undefined;

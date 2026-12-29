@@ -7,7 +7,7 @@ import { config as configMod, db as dbMod, findJiti, runner as runnerMod, tempDi
 
 const { createJiti } = createRequire(import.meta.url)(findJiti());
 const safeRegexMod = await createJiti(import.meta.url, { interopDefault: true }).import("../safe-regex.ts");
-const { compileSafeRegex } = safeRegexMod;
+const { compileSafeRegex, isNativeSafeRegex, requiredLiteral } = safeRegexMod;
 
 const { loadConfig } = configMod;
 const { ToolCallsDB } = dbMod;
@@ -1393,6 +1393,152 @@ test("db: listCallsWithMatches and findFirstMatch share regex_budget", (t) => {
 	assert.equal(database.findFirstMatch(id, { pattern: "needle" }, budget), undefined);
 	assert.equal(budget.calls, 1);
 	assert.equal(database.findFirstMatch(id, { pattern: "needle" })?.line_no, 1);
+});
+
+test("db: getCall rejects empty and blank IDs instead of matching LIKE '%%'", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_blankcheck";
+	database.createCall(callRec(id));
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "only call" }]);
+
+	for (const blank of ["", " ", "\t\n ", "   "]) {
+		assert.throws(() => database.getCall(blank), /Invalid call ID/, `getCall(${JSON.stringify(blank)})`);
+		assert.throws(() => database.getLines(blank, { pattern: "only" }), /Invalid call ID/);
+		assert.throws(() => database.findFirstMatch(blank, { pattern: "only" }), /Invalid call ID/);
+	}
+	// With multiple calls, a blank ID must not trigger ambiguity either.
+	database.createCall(callRec("20260111_100000_000_another1"));
+	assert.throws(() => database.getCall(""), /Invalid call ID/);
+	assert.equal(database.getCall(id).id, id);
+});
+
+test("db: bounded outer repetition over variable inner quantifiers is routed to the linear NFA", (t) => {
+	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_expansion";
+	database.createCall(callRec(id));
+	const cases = [
+		["(a?){20}b", "a".repeat(5000), false],
+		["(a{0,2}){12}b", "a".repeat(5000), false],
+		["(a|b?){20}c", "a".repeat(5000), false],
+		["^(?:(a|)a)+b", "a".repeat(100), false],
+		["^(?:(a|)a)+b", "a".repeat(60 * 1024), false],
+	];
+	for (const [pattern, line, expected] of cases) {
+		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
+		const matcher = makePatternMatcher({ pattern });
+		assert.equal(matcher.engine, "nfa", pattern);
+		const started = Date.now();
+		assert.equal(matcher(line), expected, `${pattern} on ${line.length} chars`);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 300, `${pattern} on ${line.length} chars took ${elapsed}ms`);
+	}
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(5000) },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "a".repeat(5000) + "b" },
+	]);
+	const result = database.getLines(id, { pattern: "(a?){20}b" });
+	assert.equal(result.budgetExceeded, false);
+	assert.deepEqual(result.lines.map((l) => l.line_no), [2]);
+
+	// Fixed or absent inner quantifiers stay on the native fast path.
+	for (const pattern of [
+		"(?:\\d{2}:){2}\\d{2}",
+		"(?:foo|bar)+",
+		"(?:a{2})+b",
+		"(\\d{1,3}\\.){3}\\d{1,3}",
+	]) {
+		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
+		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+	}
+});
+
+test("db: requiredLiteral never produces false negatives for native-approved patterns", (t) => {
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_req_literal";
+	database.createCall(callRec(id));
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "ij" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "ok" },
+		{ seq: 3, stream: "stdout", line_no: 3, text: "a(b)cdefghij" },
+		{ seq: 4, stream: "stdout", line_no: 4, text: "x(y)ERROR ok" },
+	]);
+	assert.deepEqual(database.getLines(id, { pattern: "(a(b)cdefgh)?ij" }).lines.map((l) => l.line_no), [1, 3]);
+	assert.deepEqual(database.getLines(id, { pattern: "(x(y)ERROR)?ok" }).lines.map((l) => l.line_no), [2, 4]);
+	assert.equal(database.getLines(id, { pattern: "(a(b)cdefgh)?ij" }).regexFallback, false);
+	assert.equal(database.getLines(id, { pattern: "(x(y)ERROR)?ok" }).regexFallback, false);
+
+	// Nested groups must not leak inner mandatory text into requiredLiteral.
+	for (const [pattern, sample] of [
+		["(a(b)cdefgh)?ij", "ij"],
+		["(x(y)ERROR)?ok", "ok"],
+		["(a(b(c)XYZ)?1234)?mnop", "mnop"],
+		["(a(b)cdefgh)?ijklmn", "ijklmn"],
+	]) {
+		const literal = requiredLiteral(pattern);
+		if (literal !== undefined) {
+			assert.ok(sample.toLowerCase().includes(literal), `${pattern} literal ${literal} absent from ${sample}`);
+		}
+		assert.equal(new RegExp(pattern, "i").test(sample), true);
+	}
+
+	// Deterministic differential/fuzz check over native-approved patterns and candidate strings.
+	let seed = 0x5eed1234;
+	const rand = (n) => {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		return seed % n;
+	};
+	const atoms = [
+		"abc", "def", "foo", "bar", "INFO", "ok", "ij", "a", "b", "c", "\\d", "[ab]",
+		"(?:ab|cd)", "(a|b)", "(a?b)", "(a(b)cdefgh)?", "(x(y)ERROR)?", "\\.", "a\\+b", "[^x]",
+	];
+	const quants = ["", "", "", "", "?", "{2}", "{1,2}", "{0,2}"];
+	const alphabet = "abcdefghijko xyzINFO0123456789.+[]()|?*".split("");
+	const samples = [
+		"", "a", "ab", "ij", "ok", "ERROR", "cdefgh", "a(b)cdefghij", "x(y)ERROR ok",
+		"192.168.1.10", "a+b", "aab", "12:34:56", "foo", "bar", "ababab", "xyz",
+	];
+	for (let i = 0; i < 40; i++) {
+		let s = "";
+		const len = rand(12);
+		for (let j = 0; j < len; j++) s += alphabet[rand(alphabet.length)];
+		samples.push(s);
+	}
+	let checked = 0;
+	const checkPattern = (pattern) => {
+		if (!isNativeSafeRegex(pattern)) return;
+		const literal = requiredLiteral(pattern);
+		if (literal === undefined) return;
+		checked++;
+		const re = new RegExp(pattern, "i");
+		for (const sample of samples) {
+			if (re.test(sample)) {
+				assert.ok(
+					sample.toLowerCase().includes(literal),
+					`false negative: /${pattern}/i matches ${JSON.stringify(sample)} but requiredLiteral=${JSON.stringify(literal)}`,
+				);
+			}
+		}
+	};
+	for (const pattern of [
+		"INFO", "\\bERROR\\b", "status=ok", "module=svc_(3|17)\\b", "(?:foo|bar)+",
+		"(?:\\d{2}:){2}\\d{2}", "(?:a{2})+b", "(\\d{1,3}\\.){3}\\d{1,3}", "CANARY-[0-9]{3}",
+		"a.b", "^50$", "(a(b)cdefgh)?ij", "(x(y)ERROR)?ok", "(a(b(c)XYZ)?1234)?mnop",
+		"(a(b)cdefgh)?ijklmn", "foo\\(bar\\)baz", "abc\\*def", "[()](a(b)foo)?bar",
+	]) {
+		checkPattern(pattern);
+	}
+	for (let i = 0; i < 600; i++) {
+		const parts = [];
+		const count = 1 + rand(4);
+		for (let j = 0; j < count; j++) {
+			parts.push(atoms[rand(atoms.length)] + quants[rand(quants.length)]);
+		}
+		let pattern = parts.join("");
+		if (rand(5) === 0) pattern += "|" + atoms[rand(atoms.length)] + quants[rand(quants.length)];
+		checkPattern(pattern);
+	}
+	assert.ok(checked > 50, `expected many native patterns with requiredLiteral, got ${checked}`);
 });
 
 // ---------------------------------------------------------------------------

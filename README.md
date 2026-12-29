@@ -23,19 +23,25 @@ without a second index to keep in sync.
 
 Regex matching is hybrid: native `RegExp` runs for screened-safe patterns, and risky patterns
 (nested/overlapping quantifiers like `(a+)+b` or `.*.*.*b`) use a linear-time Thompson NFA
-simulation (no backtracking) instead of being blacklisted. Regex modes test **full lines** (no
-per-line input cap) under a shared cumulative wall-clock scan budget (300ms for a query/around scan,
-500ms for a `list` output scan); budget expiry returns partial results with `budgetExceeded: true`
-rather than an error. Invalid or unsupported regex (backreferences, lookaround, named groups, or
-exceeding the 4000-state compilation cap) falls back to literal substring matching and sets
-`regexFallback: true`. `regex: false` forces native literal substring matching over full lines
-without a regex deadline (still bounded by the line-scan caps). Any degradation is disclosed loudly
-in the tool header/text (`; invalid regex treated as literal substring`, `; regex budget exceeded —
-partial results`, `; input truncated`) and in `details` / `structuredContent`.
+simulation (no backtracking) instead of being blacklisted. Explicit `{n}`/`{n,}`/`{n,m}` quantifier
+bounds are capped by `MAX_REPEAT = 1000` in the Parser (`a{1001}` → `quantifier exceeds 1000`,
+checked before the 4000-state compilation cap); invalid or unsupported regex (backreferences,
+lookaround, named groups, quantifier bounds > 1000, nesting depth > 32, or more than 4000 compiled
+states) falls back to literal substring matching and sets `regexFallback: true`. Regex modes test
+**full lines** (no per-line input cap) under a shared cumulative wall-clock scan budget (300ms for a
+query/around scan, 500ms for a `list` output scan); budget expiry returns partial results with
+`budgetExceeded: true` rather than an error. `regex: false` forces native literal substring matching
+over full lines without a regex deadline (still bounded by the line-scan caps) and is never flagged
+as budget-exceeded. Any degradation is disclosed loudly in the tool header/text (`; invalid regex
+treated as literal substring`, `; regex budget exceeded — partial results`, `; input truncated`) and
+in `details` / `structuredContent`. The `inputTruncated` flag (and its `; input truncated` note) is
+vestigial and always `false` now that the 2048-char regex input cap is gone; it is kept only for
+schema and backward compatibility.
 
 `script_path` is confined to the effective `cwd` tree: both the script and cwd are resolved with
-`realpathSync`, symlinks escaping cwd are rejected, and scripts larger than 1 MiB are rejected with
-structured errors. The default `purpose` for `script_path` is clipped to 120 chars.
+`realpathSync`, symlinks escaping cwd are rejected, `cwd` resolving to `/` is rejected
+conservatively (a root prefix cannot prove strict containment), and scripts larger than 1 MiB are
+rejected with structured errors. The default `purpose` for `script_path` is clipped to 120 chars.
 
 `query` declares `outputSchema` and returns `structuredContent` with `matched_line_nos` / `shown_line_nos`,
 `matched`, `total`, `truncated`, `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), and

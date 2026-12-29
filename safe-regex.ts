@@ -563,6 +563,8 @@ const NATIVE_MAX_LIGHT_SPAN = 32;
 const NATIVE_MAX_LIGHT_MAX = 16;
 const NATIVE_MAX_FIXED_GROUP_REPS = 20;
 const NATIVE_MAX_GROUP_DEPTH = 32;
+const NATIVE_MAX_EXPANSION = 64;
+const EXPANSION_CAP = NATIVE_MAX_EXPANSION + 1;
 
 interface FirstSet {
 	any: boolean;
@@ -582,6 +584,10 @@ interface NativeInfo {
 	heavyHere: boolean;
 	heavyAtomFixed: boolean;
 	variableQuant: boolean;
+	/** Capped product of (max - min + 1) over bounded variable quantifiers in this subtree. */
+	varChoices: number;
+	/** True when this subtree contains an alternation with a nullable branch. */
+	nullableAlt: boolean;
 }
 
 function emptyFirst(): FirstSet {
@@ -616,6 +622,21 @@ function firstOverlap(a: FirstSet, b: FirstSet): boolean {
 	return false;
 }
 
+/** Cap variable-quantifier choice counts; any value above NATIVE_MAX_EXPANSION is equivalent. */
+function capChoices(n: number): number {
+	return Number.isFinite(n) ? Math.min(n, EXPANSION_CAP) : EXPANSION_CAP;
+}
+
+function mulChoices(a: number, b: number): number {
+	return capChoices(a * b);
+}
+
+function powChoices(base: number, exp: number): number {
+	if (base <= 1 || exp <= 0) return 1;
+	if (exp > 6) return EXPANSION_CAP; // 2^7 = 128 > 64
+	return capChoices(base ** exp);
+}
+
 function baseInfo(): NativeInfo {
 	return {
 		first: emptyFirst(),
@@ -630,6 +651,8 @@ function baseInfo(): NativeInfo {
 		heavyHere: false,
 		heavyAtomFixed: false,
 		variableQuant: false,
+		varChoices: 1,
+		nullableAlt: false,
 	};
 }
 
@@ -648,6 +671,8 @@ function mergeInfos(infos: NativeInfo[], overrides: Partial<NativeInfo>): Native
 		merged.hasHeavy ||= info.hasHeavy;
 		merged.lightVar += info.lightVar;
 		merged.lightSpan += info.lightSpan;
+		merged.varChoices = mulChoices(merged.varChoices, info.varChoices);
+		merged.nullableAlt ||= info.nullableAlt;
 	}
 	return { ...merged, ...overrides };
 }
@@ -707,6 +732,7 @@ class NativeScreen {
 			first: unionFirst(branches.map((b) => b.first)),
 			nullable: branches.some((b) => b.nullable),
 			fixedLength,
+			nullableAlt: branches.some((b) => b.nullable) || branches.some((b) => b.nullableAlt),
 		});
 	}
 
@@ -753,19 +779,49 @@ class NativeScreen {
 		if (this.src[this.pos] === "+") {
 			this.unsafe = true; // Possessive quantifiers are not supported in JS.
 		}
-		const heavy = max === Infinity || max > 100;
-		const lightVar = !heavy && max > min;
+		if (atom.isAssert) this.unsafe = true;
+		// A nullable alternation inside a quantified group multiplies empty/non-empty paths per iteration.
+		if (atom.isGroup && atom.nullableAlt) this.unsafe = true;
+		const innerChoices = atom.varChoices;
+		const fixedOuter = min === max;
+		const heavyOuter = max === Infinity || max > 100;
+		const lightVar = !heavyOuter && max > min;
+		// A quantified group whose body repeats a fixed-length, choice-free step (e.g. (?:a{2})+b)
+		// has no variable inner choices, so an unbounded outer repeat stays deterministic.
+		const fixedStepHeavy =
+			heavyOuter &&
+			atom.hasQuant &&
+			atom.isGroup &&
+			atom.fixedLength !== undefined &&
+			atom.fixedLength > 0 &&
+			!atom.hasHeavy &&
+			innerChoices === 1 &&
+			!atom.nullableAlt;
+		const heavy = heavyOuter && !fixedStepHeavy;
 		if (heavy) this.heavyCount++;
 		if (lightVar) this.lightVarCount++;
-		if (atom.isAssert) this.unsafe = true;
 		if (lightVar && max > NATIVE_MAX_LIGHT_MAX) this.unsafe = true;
+
+		// Expansion factor: product of inner variable-quantifier choices raised to the outer repeat count.
+		let expansionFactor = 1;
+		if (fixedOuter) {
+			expansionFactor = powChoices(innerChoices, min);
+		} else if (innerChoices > 1) {
+			// Unbounded or variable outer repeat over inner variable quantifiers multiplies choices.
+			this.unsafe = true;
+		}
 		if (atom.hasQuant) {
 			// A quantified group containing quantifiers is unsafe unless the outer count is a
-			// small fixed number and the inner quantifiers are bounded (e.g. (\d{1,3}\.){3}).
-			const fixedOuter = min === max && min <= NATIVE_MAX_FIXED_GROUP_REPS;
-			if (heavy || lightVar || !fixedOuter || atom.hasHeavy) this.unsafe = true;
+			// small fixed number and the inner choices stay under NATIVE_MAX_EXPANSION
+			// (e.g. (\d{1,3}\.){3} -> 3^3 = 27, (?:a{2})+b -> deterministic).
+			if (atom.hasHeavy) this.unsafe = true;
+			else if (innerChoices > 1 || atom.nullableAlt) {
+				const fixedSmallOuter = fixedOuter && min <= NATIVE_MAX_FIXED_GROUP_REPS;
+				if (!fixedSmallOuter || heavy || lightVar) this.unsafe = true;
+				else if (expansionFactor > NATIVE_MAX_EXPANSION) this.unsafe = true;
+			}
 		}
-		const fixedOuter = min === max;
+		if (expansionFactor > NATIVE_MAX_EXPANSION) this.unsafe = true;
 		const childSpan = atom.lightSpan * (fixedOuter ? min : 1);
 		return {
 			first: atom.first,
@@ -774,12 +830,17 @@ class NativeScreen {
 			isAssert: false,
 			isGroup: false,
 			hasQuant: true,
-			hasHeavy: atom.hasHeavy || heavy,
+			hasHeavy: atom.hasHeavy || heavy || fixedStepHeavy,
 			lightVar: atom.lightVar + (lightVar ? 1 : 0),
 			lightSpan: childSpan + (lightVar ? max - min : 0),
 			heavyHere: heavy,
 			heavyAtomFixed: atom.fixedLength !== undefined && !atom.hasQuant,
 			variableQuant: heavy || lightVar,
+			varChoices: mulChoices(
+				powChoices(innerChoices, fixedOuter ? min : 1),
+				lightVar ? max - min + 1 : 1,
+			),
+			nullableAlt: atom.nullableAlt,
 		};
 	}
 
@@ -1061,6 +1122,13 @@ export function requiredLiteral(pattern: string): string | undefined {
 	let depth = 0;
 	for (let i = 0; i < pattern.length; i++) {
 		const ch = pattern[i];
+		if (ch === "(") {
+			// Count every opening paren, including nested groups inside another group, so
+			// only genuinely top-level literal runs are collected.
+			flush();
+			depth++;
+			continue;
+		}
 		if (ch === ")") {
 			flush();
 			if (depth > 0) depth--;
@@ -1090,11 +1158,6 @@ export function requiredLiteral(pattern: string): string | undefined {
 		if (ch === "|") {
 			// Alternatives may match disjoint literals; no single substring is mandatory.
 			return undefined;
-		}
-		if (ch === "(") {
-			flush();
-			depth++;
-			continue;
 		}
 		if (ch === "{") {
 			const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
