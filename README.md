@@ -7,7 +7,7 @@ SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tool
 | `execute` | Run a shell command with `command`, `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
 | `query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window |
 | `list` | Find call IDs by purpose, command, date, session, or exit-code mismatch |
-| `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune` |
+| `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
 
 The ephemeral LLM call uses the **exact active model** with a short, fixed system prompt and only
 a small bounded window of output (defaults: 160 lines / 16000 chars, further capped using the

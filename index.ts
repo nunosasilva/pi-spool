@@ -146,6 +146,8 @@ let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
 let loadedBounder: ContextBounder | undefined;
 
+const FALLBACK_BOUNDER = new ContextBounder(10 * 1024);
+
 function ensureState(cwd?: string): {
 	config: ToolCallsConfig;
 	db: ToolCallsDB;
@@ -155,6 +157,17 @@ function ensureState(cwd?: string): {
 	if (!loadedDb) loadedDb = new ToolCallsDB(loadedConfig.dbPath);
 	if (!loadedBounder) loadedBounder = new ContextBounder(loadedConfig.maxContextChars);
 	return { config: loadedConfig, db: loadedDb, bounder: loadedBounder };
+}
+
+/** Never let DB initialization failures escape a tool handler as raw exceptions. */
+function safeEnsureState(toolName: string, cwd?: string):
+	| { state: ReturnType<typeof ensureState>; error?: undefined }
+	| { state?: undefined; error: string } {
+	try {
+		return { state: ensureState(cwd) };
+	} catch (err) {
+		return { error: `${toolName} failed: ${err instanceof Error ? err.message : String(err)}` };
+	}
 }
 
 function sessionIdOf(ctx: { sessionManager?: { getSessionId?: () => string } }): string {
@@ -751,7 +764,9 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db, bounder } = ensureState(ctx.cwd);
+			const ready = safeEnsureState("execute", ctx.cwd);
+			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			const { config, db, bounder } = ready.state;
 			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
 				return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
 			}
@@ -898,7 +913,9 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: queryParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db, bounder } = ensureState(ctx.cwd);
+			const ready = safeEnsureState("query", ctx.cwd);
+			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			const { config, db, bounder } = ready.state;
 			const hasQuestion = Boolean(params.question?.trim());
 			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
 				return errorResult(
@@ -1019,7 +1036,9 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: ["Use list to recover a call ID when you need to query earlier command output."],
 		parameters: listParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const { db, bounder } = ensureState(ctx.cwd);
+			const ready = safeEnsureState("list", ctx.cwd);
+			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			const { db, bounder } = ready.state;
 			try {
 				const limit = Math.min(Math.max(1, params.limit ?? 50), 200);
 				const calls = db.listCalls({
@@ -1059,7 +1078,9 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: deleteParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const { config, db, bounder } = ensureState(ctx.cwd);
+			const ready = safeEnsureState("delete", ctx.cwd);
+			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			const { config, db, bounder } = ready.state;
 			if (!config.deleteEnabled) return errorResult(bounder.boundContext("delete is disabled by configuration"));
 			if (params.confirm !== true) return errorResult(bounder.boundContext("delete requires confirm: true"));
 			if (!params.id && params.older_than_days === undefined && !params.before) {
@@ -1085,8 +1106,12 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		const { config } = ensureState(ctx.cwd);
-		applyToolSet(pi, config);
+		try {
+			const { config } = ensureState(ctx.cwd);
+			applyToolSet(pi, config);
+		} catch (err) {
+			console.error(`tool-calls-db: session_start failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -1102,11 +1127,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("toolcalls", {
-		description: "Inspect tool-calls-db: stats, prune [days], path, help",
+		description: "Inspect tool-calls-db: stats, prune [days] [--yes], path, help",
 		handler: async (args, ctx) => {
-			const { config, db } = ensureState(ctx.cwd);
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			try {
+				const { config, db } = ensureState(ctx.cwd);
 				if (sub === "stats") {
 					const stats = db.stats();
 					ctx.ui.notify(
@@ -1114,7 +1139,10 @@ export default function (pi: ExtensionAPI) {
 						"info",
 					);
 				} else if (sub === "prune") {
-					const days = Number(rest[0] ?? 7);
+					const tokens = rest.filter(Boolean);
+					const confirmed = tokens.some((token) => token === "--yes" || token === "-y");
+					const dayToken = tokens.find((token) => /^\d+(\.\d+)?$/.test(token));
+					const days = dayToken !== undefined ? Number(dayToken) : 7;
 					if (!Number.isFinite(days) || days < 0) {
 						ctx.ui.notify(`Invalid days: ${rest[0]}`, "error");
 						return;
@@ -1123,10 +1151,25 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify("delete is disabled by configuration", "warning");
 						return;
 					}
+					const currentSessionId = sessionIdOf(ctx);
+					const preview = db.previewDelete({
+						older_than_days: days,
+						current_session_id: currentSessionId,
+						include_current: false,
+					});
+					if (!confirmed) {
+						ctx.ui.notify(
+							`/toolcalls prune ${days}: would delete ${preview.deleted_calls} calls ` +
+								`(${preview.deleted_lines} lines) outside the current session; ` +
+								`run "/toolcalls prune ${days} --yes" to confirm`,
+							"info",
+						);
+						return;
+					}
 					const result = db.deleteCalls({
 						confirm: true,
 						older_than_days: days,
-						current_session_id: sessionIdOf(ctx),
+						current_session_id: currentSessionId,
 						include_current: false,
 					});
 					ctx.ui.notify(
@@ -1137,7 +1180,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(config.dbPath, "info");
 				} else {
 					ctx.ui.notify(
-						"/toolcalls stats | /toolcalls prune [days] (default 7, current session protected) | /toolcalls path | /toolcalls help",
+						"/toolcalls stats | /toolcalls prune [days] [--yes] (default 7 days; preview first, current session protected) | /toolcalls path | /toolcalls help",
 						"info",
 					);
 				}

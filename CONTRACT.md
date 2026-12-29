@@ -44,6 +44,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
     - Regex is JS RegExp (try case-insensitive plain pattern first, fall back to literal substring if invalid regex).
+  - `previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult` (dry-run using the same selection logic, no mutation)
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
     - Requires `opts.confirm === true`, else throws.
     - If `opts.id` given: takes precedence over `older_than_days`/`before`; deletes that single call (prefix allowed)
@@ -119,5 +120,6 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 - `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id` (`id` takes precedence over other selectors; `before` date cutoffs are UTC `Z`); never deletes current session's calls unless `include_current: true`.
 - `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
 - `on("session_shutdown")`: calls `loadedDb?.close()` inside `try/catch`, logs `tool-calls-db: close failed: ...` if `close()` throws, and clears cached `loadedDb`, `loadedConfig`, and `loadedBounder` in `finally` so the next call recovers with a fresh state.
-- Register `/toolcalls` command with `stats`, `prune`, `path`, `help`.
+- Tool and command handlers initialize state via `safeEnsureState` so an unwritable `dbPath` returns a structured error (`<tool> failed: ...`) or `/toolcalls failed: ...` notification instead of throwing a raw exception; `session_start` logs initialization errors instead of throwing.
+- Register `/toolcalls` command with `stats`, `prune [days] [--yes]`, `path`, `help`. `prune` previews affected calls via `db.previewDelete` (`would delete N calls (M lines) outside the current session; run "/toolcalls prune <days> --yes" to confirm`) and only deletes when `--yes`/`-y` is present; `prune 0` is a no-op without confirmation.
 - `promptSnippet` and `promptGuidelines` on each tool to teach the model the compact protocol.

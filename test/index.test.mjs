@@ -670,6 +670,84 @@ test("execute warns about escaped binary bytes and stripped ANSI sequences withi
 	assert.ok(ansiText.length <= 10 * 1024);
 });
 
+test("/toolcalls prune previews affected calls and requires --yes", async () => {
+	await fire("session_shutdown");
+	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	const pruneDbPath = join(dir, "prune.sqlite");
+	process.env.PI_TOOL_CALLS_DB_PATH = pruneDbPath;
+	const seed = new dbModule.ToolCallsDB(pruneDbPath);
+	const old = "20200101_000000_000_aaaaaaaa";
+	const current = "20200101_000000_001_bbbbbbbb";
+	seed.createCall({
+		id: old,
+		pi_session_id: "session-OTHER",
+		cwd: dir,
+		command: "echo old",
+		expected_ec: 0,
+		purpose: "old call",
+		started_at: "2020-01-01T00:00:00.000Z",
+	});
+	seed.createCall({
+		id: current,
+		pi_session_id: "session-A",
+		cwd: dir,
+		command: "echo current",
+		expected_ec: 0,
+		purpose: "current call",
+		started_at: "2020-01-01T00:00:00.000Z",
+	});
+	seed.close();
+
+	const command = commands.get("toolcalls");
+	const previewCtx = makeCtx(env.pi);
+	await command.handler("prune 0", previewCtx.ctx);
+	assert.ok(
+		previewCtx.notifications.some((n) => n.message.includes("would delete 1 calls") && n.message.includes("--yes")),
+		JSON.stringify(previewCtx.notifications),
+	);
+	const check1 = new dbModule.ToolCallsDB(pruneDbPath);
+	assert.ok(check1.getCall(old), "preview must not delete anything");
+	assert.ok(check1.getCall(current));
+	check1.close();
+
+	const confirmCtx = makeCtx(env.pi);
+	await command.handler("prune 0 --yes", confirmCtx.ctx);
+	assert.ok(confirmCtx.notifications.some((n) => n.message.includes("pruned 1 calls")));
+	const check2 = new dbModule.ToolCallsDB(pruneDbPath);
+	assert.equal(check2.getCall(old), undefined);
+	assert.ok(check2.getCall(current), "current session call must be protected");
+	check2.close();
+	if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
+	else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+	await fire("session_shutdown");
+});
+
+test("unwritable DB path returns structured tool errors instead of throwing", async () => {
+	await fire("session_shutdown");
+	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	// Directories cannot be opened as SQLite DBs; use an existing directory path for a deterministic failure.
+	process.env.PI_TOOL_CALLS_DB_PATH = dir;
+	try {
+		for (const [name, params] of [
+			["execute", { command: "echo hi" }],
+			["query", { id: "20200101_000000_000_aaaaaaaa" }],
+			["list", {}],
+			["delete", { confirm: true, older_than_days: 1 }],
+		]) {
+			const res = await callTool(name, params);
+			assert.equal(res.isError, true, `${name} should return a structured error`);
+			assert.match(textOf(res), new RegExp(`${name} failed:`));
+		}
+		const cmdCtx = makeCtx(env.pi);
+		await commands.get("toolcalls").handler("stats", cmdCtx.ctx);
+		assert.ok(cmdCtx.notifications.some((n) => n.level === "error" && n.message.includes("/toolcalls failed:")));
+	} finally {
+		if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
+		else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+		await fire("session_shutdown");
+	}
+});
+
 test("execute accepts absolute and relative cwd and stores the resolved path", async () => {
 	const sub = join(dir, "sub", "nested");
 	mkdirSync(sub, { recursive: true });

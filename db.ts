@@ -370,61 +370,74 @@ export class ToolCallsDB {
 		throw invalid();
 	}
 
-	deleteCalls(opts: DeleteOptions): DeleteResult {
-		if (opts.confirm !== true) throw new Error("deleteCalls requires confirm: true");
+	private deleteSelection(opts: Omit<DeleteOptions, "confirm">): { where: string; params: unknown[] } | undefined {
 		const hasSelector =
 			opts.id !== undefined || opts.older_than_days !== undefined || opts.before !== undefined;
 		if (!hasSelector) {
 			throw new Error("deleteCalls requires id, older_than_days, or before");
 		}
-		let where: string;
-		let params: unknown[];
 		if (opts.id !== undefined) {
 			const call = this.getCall(opts.id);
-			if (!call) return { deleted_calls: 0, deleted_lines: 0 };
+			if (!call) return undefined;
 			if (call.pi_session_id === opts.current_session_id && !opts.include_current) {
 				throw new Error(
 					`Refusing to delete call ${call.id} from the current session; pass include_current: true to override`,
 				);
 			}
-			where = "id = ?";
-			params = [call.id];
-		} else {
-			const conditions: string[] = [];
-			params = [];
-			if (opts.current_session_id !== undefined && !opts.include_current) {
-				conditions.push("pi_session_id != ?");
-				params.push(opts.current_session_id);
-			}
-			if (opts.older_than_days !== undefined) {
-				if (!Number.isFinite(opts.older_than_days) || opts.older_than_days < 0) {
-					throw new Error("deleteCalls: older_than_days must be a non-negative number");
-				}
-				const cutoff = new Date(Date.now() - opts.older_than_days * 86400000).toISOString();
-				conditions.push("started_at < ?");
-				params.push(cutoff);
-			}
-			if (opts.before !== undefined) {
-				const pred = this.beforePredicate(opts.before);
-				conditions.push(pred.sql);
-				params.push(...pred.params);
-			}
-			if (conditions.length === 0) return { deleted_calls: 0, deleted_lines: 0 };
-			where = conditions.join(" AND ");
+			return { where: "id = ?", params: [call.id] };
 		}
+		const conditions: string[] = [];
+		const params: unknown[] = [];
+		if (opts.current_session_id !== undefined && !opts.include_current) {
+			conditions.push("pi_session_id != ?");
+			params.push(opts.current_session_id);
+		}
+		if (opts.older_than_days !== undefined) {
+			if (!Number.isFinite(opts.older_than_days) || opts.older_than_days < 0) {
+				throw new Error("deleteCalls: older_than_days must be a non-negative number");
+			}
+			const cutoff = new Date(Date.now() - opts.older_than_days * 86400000).toISOString();
+			conditions.push("started_at < ?");
+			params.push(cutoff);
+		}
+		if (opts.before !== undefined) {
+			const pred = this.beforePredicate(opts.before);
+			conditions.push(pred.sql);
+			params.push(...pred.params);
+		}
+		if (conditions.length === 0) return undefined;
+		return { where: conditions.join(" AND "), params };
+	}
+
+	private countDeletedSelection(where: string, params: unknown[]): DeleteResult {
+		const ids = (
+			this.db.prepare(`SELECT id FROM calls WHERE ${where}`).all(...params) as { id: string }[]
+		).map((r) => r.id);
+		const countStmt = this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?");
+		let deletedLines = 0;
+		for (const id of ids) {
+			deletedLines += (countStmt.get(id) as { n: number }).n;
+		}
+		return { deleted_calls: ids.length, deleted_lines: deletedLines };
+	}
+
+	/** Dry-run preview for guarded deleteConfirmation flows; never mutates the database. */
+	previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult {
+		const selection = this.deleteSelection(opts);
+		if (!selection) return { deleted_calls: 0, deleted_lines: 0 };
+		return this.countDeletedSelection(selection.where, selection.params);
+	}
+
+	deleteCalls(opts: DeleteOptions): DeleteResult {
+		if (opts.confirm !== true) throw new Error("deleteCalls requires confirm: true");
+		const selection = this.deleteSelection(opts);
+		if (!selection) return { deleted_calls: 0, deleted_lines: 0 };
 		this.db.exec("BEGIN");
 		try {
-			const ids = (
-				this.db.prepare(`SELECT id FROM calls WHERE ${where}`).all(...params) as { id: string }[]
-			).map((r) => r.id);
-			const countStmt = this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?");
-			let deletedLines = 0;
-			for (const id of ids) {
-				deletedLines += (countStmt.get(id) as { n: number }).n;
-			}
-			this.db.prepare(`DELETE FROM calls WHERE ${where}`).run(...params);
+			const result = this.countDeletedSelection(selection.where, selection.params);
+			this.db.prepare(`DELETE FROM calls WHERE ${selection.where}`).run(...selection.params);
 			this.db.exec("COMMIT");
-			return { deleted_calls: ids.length, deleted_lines: deletedLines };
+			return result;
 		} catch (error) {
 			try {
 				this.db.exec("ROLLBACK");
