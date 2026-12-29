@@ -1,0 +1,164 @@
+/** Shared types and contracts for pi-tool-calls-db. */
+
+export type StreamName = "stdout" | "stderr";
+
+export interface CallRecord {
+  id: string;
+  pi_session_id: string;
+  cwd: string;
+  command: string;
+  expected_ec: number;
+  actual_ec: number | null;
+  purpose: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  stdout_lines: number;
+  stderr_lines: number;
+  stdout_bytes: number;
+  stderr_bytes: number;
+  truncated: number;
+  killed: number;
+  timed_out: number;
+  expected_ec_matched: number | null;
+}
+
+export interface NewCallRecord {
+  id: string;
+  pi_session_id: string;
+  cwd: string;
+  command: string;
+  expected_ec: number;
+  purpose: string;
+  started_at: string;
+}
+
+export type CallPatch = Partial<
+  Pick<
+    CallRecord,
+    | "actual_ec"
+    | "ended_at"
+    | "duration_ms"
+    | "stdout_lines"
+    | "stderr_lines"
+    | "stdout_bytes"
+    | "stderr_bytes"
+    | "truncated"
+    | "killed"
+    | "timed_out"
+    | "expected_ec_matched"
+  >
+>;
+
+export interface LineInput {
+  seq: number;
+  stream: StreamName;
+  line_no: number;
+  text: string;
+}
+
+export interface LineRecord extends LineInput {
+  id: number;
+  call_id: string;
+}
+
+export interface ListOptions {
+  filter?: string;
+  session_id?: string;
+  since?: string;
+  until?: string;
+  ec_mismatch_only?: boolean;
+  limit?: number;
+}
+
+export interface LineFilter {
+  stream?: StreamName | "both";
+  pattern?: string;
+  regex?: boolean;
+  start_line?: number;
+  end_line?: number;
+  limit?: number;
+  offset?: number;
+  tail?: number;
+}
+
+export interface LineQueryResult {
+  lines: LineRecord[];
+  matched_count: number;
+  total_lines: number;
+  truncated: boolean;
+}
+
+export interface DeleteOptions {
+  id?: string;
+  older_than_days?: number;
+  before?: string;
+  confirm: boolean;
+  current_session_id?: string;
+  include_current?: boolean;
+}
+
+export interface DeleteResult {
+  deleted_calls: number;
+  deleted_lines: number;
+}
+
+export interface EphemeralQueryRecord {
+  id: string;
+  call_id: string;
+  pi_session_id: string;
+  question: string;
+  mode: string;
+  model: string;
+  lines_provided: number;
+  header_sent: string;
+  created_at: string;
+  response_chars: number;
+  error?: string;
+}
+
+export interface ToolCallsConfig {
+  dbPath: string;
+  timeoutMs: number;
+  maxBytesPerStream: number;
+  maxLinesPerStream: number;
+  previewLines: number;
+  maxQueryLines: number;
+  llmInputLines: number;
+  llmInputChars: number;
+  ephemeralModel: string | undefined;
+  ephemeralHeader: Record<string, string>;
+  ephemeralMaxTokens: number;
+  deleteEnabled: boolean;
+  replaceBash: boolean;
+}
+
+export interface RunCommandOptions {
+  db: import("./db.ts").ToolCallsDB;
+  id: string;
+  command: string;
+  cwd: string;
+  piSessionId: string;
+  expectedEc: number;
+  purpose: string;
+  timeoutMs: number;
+  maxBytesPerStream: number;
+  maxLinesPerStream: number;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+export interface RunCommandResult {
+  id: string;
+  actualEc: number | null;
+  expectedEc: number;
+  matched: boolean;
+  stdoutLines: number;
+  stderrLines: number;
+  stdoutBytes: number;
+  stderrBytes: number;
+  truncated: boolean;
+  killed: boolean;
+  timedOut: boolean;
+  durationMs: number;
+}

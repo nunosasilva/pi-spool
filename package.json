@@ -1,0 +1,22 @@
+{
+  "name": "pi-tool-calls-db",
+  "version": "0.1.0",
+  "description": "SQLite-backed tool output buffer with deterministic grep-like and ephemeral-LLM querying for Pi.",
+  "keywords": ["pi-package", "pi", "extension", "sqlite", "tool-output"],
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

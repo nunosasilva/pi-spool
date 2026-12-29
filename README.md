@@ -1,0 +1,21 @@
+# pi-tool-calls-db
+
+SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tools:
+
+| Tool | Purpose |
+|---|---|
+| `execute` | Run a shell command with `command`, `expected_ec`, `purpose`; store every stdout/stderr line in SQLite and return a compact stub with a call ID |
+| `query` | Inspect a stored call's output — deterministic grep-like filters (`pattern`, `stream`, `around`, `head`, `tail`, `summary`) **or** `question` for an ephemeral LLM over a small bounded window |
+| `list` | Find call IDs by purpose, command, date, session, or exit-code mismatch |
+| `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune` |
+
+The ephemeral LLM call uses the **exact active model** with a short, fixed system prompt and only
+selected lines of output, with `x-session-ephemeral: 1` in the HTTP headers so the local AI server
+can treat it as a cheap ephemeral session. It does not touch the main session context.
+
+Install: `pi install ./pi-tool-calls-db` (or load with `pi -e ./pi-tool-calls-db`). Run `/reload`
+in an existing Pi session.
+
+Configuration: env > `<cwd>/.pi/tool-calls-db.json` > `~/.pi/agent/tool-calls-db.json` > defaults.
+See `CONTRACT.md` for all keys. `PI_TOOL_CALLS_MODEL` selects an alternative model for ephemeral
+queries if desired.

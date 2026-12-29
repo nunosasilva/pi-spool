@@ -1,0 +1,84 @@
+# Module contracts (v0.1)
+
+Shared types live in `./types.ts`. All modules are ESM TypeScript, loaded by Pi via jiti.
+Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps).
+
+## config.ts
+`export function loadConfig(opts?: { agentDir?: string; cwd?: string; env?: NodeJS.ProcessEnv }): ToolCallsConfig`
+- Precedence: env > project `<cwd>/.pi/tool-calls-db.json` > global `<agentDir>/tool-calls-db.json` > defaults.
+- Defaults: `dbPath = <agentDir>/tool-calls-db/calls.sqlite` (agentDir default `~/.pi/agent`),
+  `timeoutMs = 120000`, `maxBytesPerStream = 5 * 1024 * 1024`, `maxLinesPerStream = 50000`,
+  `previewLines = 5`, `maxQueryLines = 200`, `llmInputLines = 300`, `llmInputChars = 60000`,
+  `ephemeralModel = undefined` (use active `ctx.model`),
+  `ephemeralHeader = { "x-session-ephemeral": "1" }`, `ephemeralMaxTokens = 2048`,
+  `deleteEnabled = true`, `replaceBash = true`.
+- Env overrides: `PI_TOOL_CALLS_DB_PATH`, `PI_TOOL_CALLS_TIMEOUT_MS`, `PI_TOOL_CALLS_MAX_BYTES`,
+  `PI_TOOL_CALLS_MAX_LINES`, `PI_TOOL_CALLS_MODEL`, `PI_TOOL_CALLS_EPHEMERAL_HEADER` (JSON object),
+  `PI_TOOL_CALLS_DELETE_ENABLED`, `PI_TOOL_CALLS_REPLACE_BASH`.
+- Config file may set any of the same keys (camelCase).
+
+## db.ts
+`export class ToolCallsDB` with constructor `(dbPath: string)`.
+- Creates parent dir, opens SQLite with WAL + `foreign_keys = ON` + `busy_timeout = 5000`.
+- Tables: `calls` (PK `id`, columns per `CallRecord`), `lines` (autoincrement `id`, `call_id` FK ON DELETE CASCADE,
+  `seq`, `stream`, `line_no`, `text`), `ephemeral_queries` (columns per `EphemeralQueryRecord`).
+- Indexes: `calls(started_at)`, `calls(pi_session_id)`, `lines(call_id, stream, line_no)`.
+- Methods:
+  - `createCall(rec: NewCallRecord): void`
+  - `finishCall(id: string, patch: CallPatch): void`
+  - `appendLines(id: string, lines: LineInput[]): void` (transaction)
+  - `getCall(idOrPrefix: string): CallRecord | undefined` (exact match first; else unique prefix; throws on ambiguous prefix)
+  - `listCalls(opts: ListOptions): CallRecord[]` (newest first, `filter` matches purpose OR command OR id via LIKE)
+  - `getLines(id: string, filter?: LineFilter): LineQueryResult`
+    - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
+      `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
+    - Regex is JS RegExp (try case-insensitive plain pattern first, fall back to literal substring if invalid regex).
+  - `deleteCalls(opts: DeleteOptions): DeleteResult`
+    - Requires `opts.confirm === true`, else throws.
+    - If `opts.id` given: deletes that single call (prefix allowed) regardless of age, unless it belongs to
+      `current_session_id` and `!include_current` (throw with clear message).
+    - Else deletes calls matching `older_than_days` (compare `started_at` to now) and/or `before` (compare `id`/started_at prefix/ISO date),
+      excluding current session unless `include_current`.
+  - `recordEphemeralQuery(row: EphemeralQueryRecord): void`
+  - `stats(): { calls: number; lines: number; ephemeral_queries: number; dbPath: string }`
+  - `close(): void`
+
+## runner.ts
+`export function generateCallId(now?: Date): string`
+- Format `YYYYMMDD_HHMMSS_ms_<8-char hex>` where hex derives from time + pid + random bytes (collision-resistant).
+
+`export async function runCommand(opts: RunCommandOptions): Promise<RunCommandResult>`
+- `db.createCall` at start; spawn `sh -c <command>` with `cwd`, `env`, `detached: true` (own process group).
+- Stream stdout and stderr separately, preserving shared `seq` arrival order; store lines with per-stream `line_no`
+  (1-based) via batched `db.appendLines` (at most 100 lines or 100ms per batch).
+- Enforce `maxBytesPerStream` and `maxLinesPerStream`: after cap, keep draining stream (discard data) and set `truncated`.
+- Enforce `timeoutMs` and `opts.signal`: kill entire process group (SIGTERM, then SIGKILL after 2s); set `killed`, `timedOut`.
+- Exit code: `code` from close, or `128 + signal` if signaled, or -1 on spawn error (write error text into stderr line).
+- Always `db.finishCall` with actual EC, duration, counts, flags, `expected_ec_matched`.
+- Never rejects on nonzero exit code (that's a normal result to report).
+
+## query.ts
+`export function formatLines(lines: LineRecord[]): string` → `[stdout:12] text` per line.
+`export function selectLlmWindow(result: LineQueryResult, opts: { llmInputLines: number; llmInputChars: number }): LineRecord[]`
+- Deterministic prefilter to bound LLM input: prioritize stderr lines + lines matching error/warning-ish patterns
+  + head/tail of stdout, preserving `seq` order; hard cap on lines and chars.
+`export const EPHEMERAL_SYSTEM_PROMPT: string` — short, fixed system prompt (cache-friendly).
+`export async function queryLlm(ctx, db, args: { call: CallRecord; question: string; pattern?: string; stream?: string; config: ToolCallsConfig; signal?: AbortSignal }): Promise<{ text: string; linesProvided: number; model: string; usage?: unknown }>`
+- Uses `ctx.modelRegistry.complete(model, { systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] }, { headers: config.ephemeralHeader, signal, maxTokens: config.ephemeralMaxTokens })`
+  where `model` = config.ephemeralModel resolved via `ctx.modelRegistry.find(provider, id)` or `ctx.model`.
+- Formats user content with call metadata (id, purpose, command, EC expected/actual) + formatted candidate lines with line numbers + the question.
+- Calls `pi.appendUsage({ kind: "ephemeral", provider, model, usage, note: "tool-calls-db query" })` when usage is available,
+  and `db.recordEphemeralQuery(...)` including `header_sent`.
+- Does NOT mutate main session history/messages.
+
+## index.ts
+- Default export `function (pi: ExtensionAPI)`.
+- `loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd ... })` lazily on `session_start` / first tool call; keep one DB handle per Pi process.
+- Register tools: `execute`, `query`, `list`, `delete` (TypeBox schemas).
+- `execute`: runs `runCommand`, returns compact stub: ID, EC vs expected, line/byte counts, bounded preview (first `previewLines` of stdout/stderr; on EC mismatch also last `previewLines` of stderr), and explicit hint to use `query`.
+- `query`: deterministic modes (`lines`, `around`, `head`, `tail`, `summary`) with exact `[stream:line_no]` lines; LLM mode when `mode: "llm"` or `question` given. Always bounded by `maxQueryLines` with "showing X of Y" note.
+- `list`: compact rows of matching calls (`id | ec | lines | purpose`).
+- `delete`: requires `confirm: true`, guarded by `deleteEnabled`, `older_than_days` / `before` / `id`; never deletes current session's calls unless `include_current: true`.
+- `on("session_start")`: if `config.replaceBash`, remove `bash` from `pi.getActiveTools()` and ensure our tools are active (keep `read`, `edit`, `write`).
+- Register `/toolcalls` command with `stats`, `prune`, `path`, `help`.
+- `promptSnippet` and `promptGuidelines` on each tool to teach the model the compact protocol.
