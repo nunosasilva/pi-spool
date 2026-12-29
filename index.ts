@@ -1357,16 +1357,17 @@ export default function (pi: ExtensionAPI) {
 					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
 				});
+				const scannedCalls = matchResult ? matchResult.scannedCalls : calls.length;
 				const header =
-					`id | ec | lines (out/err) | purpose` +
+					`id | ec | lines (out/err) | purpose [scanned ${scannedCalls} calls]` +
 					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
 					`${snippetBudgetExceeded ? "; partial snippets" : ""}`;
 				return textResult(bounder.boundContext([header, ...rows].join("\n")), {
 					count: calls.length,
+					scannedCalls,
 					...(matchResult
 						? {
 								scanCapped: matchResult.scanCapped,
-								scannedCalls: matchResult.scannedCalls,
 								scannedLines: matchResult.scannedLines,
 							}
 						: {}),

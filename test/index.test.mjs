@@ -335,6 +335,8 @@ test("list filters by purpose, current session, and EC mismatch", async () => {
 
 	const filtered = await callTool("list", { filter: "seed-alpha" });
 	assert.equal(filtered.details.count, 1);
+	assert.equal(filtered.details.scannedCalls, 1);
+	assert.match(textOf(filtered).split("\n")[0], /\[scanned 1 calls\]/);
 	assert.match(textOf(filtered), new RegExp(first.details.id));
 	assert.equal(textOf(filtered).includes(second.details.id), false);
 
