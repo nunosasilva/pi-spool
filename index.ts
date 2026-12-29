@@ -118,6 +118,12 @@ function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
+const inlineHint = (id: string): string =>
+	`Hint: full output is already shown above (also stored in SQLite as ${id}); call query with this id later only for filtered views or an ephemeral LLM answer.`;
+const stubHint = (id: string): string =>
+	`Hint: full output is stored in SQLite as ${id}; call query with this id for exact lines (pattern/errors/head/tail/around) or an ephemeral LLM answer.`;
+
 function clipFormattedLine(line: string): { text: string; clipped: boolean } {
 	if (line.length <= MAX_CONTEXT_LINE_CHARS) return { text: line, clipped: false };
 	return {
@@ -697,9 +703,9 @@ export default function (pi: ExtensionAPI) {
 				const inlineStub = rawInlineEligible
 					? [
 							...parts,
-							`(full output included inline; also stored in SQLite as ID ${run.id})`,
+							inlineNote(run.id),
 							...(inlineBody.text ? [inlineBody.text] : []),
-							`Hint: full output is in SQLite (no query needed here); use query with id "${run.id}" for filtered views or question "..." for an ephemeral LLM answer.`,
+							inlineHint(run.id),
 						].join("\n")
 					: "";
 				const inlineBound = rawInlineEligible ? boundContextDetailed(inlineStub) : undefined;
@@ -707,11 +713,9 @@ export default function (pi: ExtensionAPI) {
 					rawInlineEligible && inlineBound && !inlineBody.clipped && !inlineBound.clipped,
 				);
 				if (inlineOutput) {
-					parts.push(`(full output included inline; also stored in SQLite as ID ${run.id})`);
+					parts.push(inlineNote(run.id));
 					if (inlineBody.text) parts.push(inlineBody.text);
-					parts.push(
-						`Hint: full output is in SQLite (no query needed here); use query with id "${run.id}" for filtered views or question "..." for an ephemeral LLM answer.`,
-					);
+					parts.push(inlineHint(run.id));
 				} else {
 					const outPreviewLines = preview > 0 ? db.getLines(id, { stream: "stdout", limit: preview }).lines : [];
 					const errPreviewLines = preview > 0 ? db.getLines(id, { stream: "stderr", limit: preview }).lines : [];
@@ -741,9 +745,7 @@ export default function (pi: ExtensionAPI) {
 							`preview stdout (additional last ${outAdditionalLines.length}):\n${boundFormattedLines(outAdditionalLines)}`,
 						);
 					}
-					parts.push(
-						`Hint: full output is in SQLite. Use query with id "${run.id}" for exact lines (pattern/errors/head/tail/around) or question "..." for an ephemeral LLM answer.`,
-					);
+					parts.push(stubHint(run.id));
 				}
 				if (!run.matched) {
 					if (run.stderrLines === 0) parts.push("stderr: (empty)");
@@ -858,7 +860,7 @@ export default function (pi: ExtensionAPI) {
 				const { call, result } = out;
 				if (!call) return errorResult(`Call not found: ${params.id}`);
 				const mode = params.mode ?? "lines";
-				const hint = `Hint: use query with question "..." on id "${call.id}" for an ephemeral LLM answer.`;
+				const hint = `Hint: refine with pattern/stream/around/limit on id "${call.id}", or call query with question "..." for an ephemeral LLM answer.`;
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;

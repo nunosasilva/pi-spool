@@ -194,7 +194,8 @@ test("execute inlines small outputs with the full-output note", async () => {
 	assert.match(text, /\[stdout:1\] one/);
 	assert.match(text, /\[stdout:2\] two/);
 	assert.match(text, /\[stderr:1\] err/);
-	assert.match(text, /no query needed here/);
+	assert.match(text, /full output is already shown above/);
+	assert.equal(text.includes("no query needed"), false);
 	assert.equal(text.includes("preview stdout"), false);
 	assert.equal(text.includes("preview stderr"), false);
 
@@ -263,7 +264,7 @@ test("execute keeps compact stub when line count, byte count, or capture cap is 
 	const byLines = await callTool("execute", { command: "seq 1 1200" });
 	assert.equal(byLines.details.inline, false);
 	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
-	assert.match(textOf(byLines), /Hint: full output is in SQLite\. Use query/);
+	assert.match(textOf(byLines), /Hint: full output is stored in SQLite as .*; call query with this id/);
 	assert.equal(textOf(byLines).includes("full output included inline"), false);
 	assert.equal(textOf(byLines).includes("[stdout:1200]"), false);
 
@@ -590,7 +591,7 @@ test("query mode errors keeps recent tail stderr and reports truthful counts und
 	const errLines = numberedLines(errText);
 	const errHeader = errText.split("\n")[1];
 	assert.ok(errText.includes("FATAL_FINAL"), "recent tail stderr line must survive display clipping");
-	assert.ok(errText.includes('Hint: use query with question "..."'), "hint must be present");
+	assert.ok(errText.includes('Hint: refine with pattern/stream/around/limit'), "hint must be present");
 	assert.ok(errText.indexOf("Hint:") < errText.indexOf(errLines[0]), "hint must precede rendered body");
 	assert.equal(stderrOnly.details.showing, errLines.length);
 	assert.equal(stderrOnly.details.truncated, true);
@@ -640,7 +641,7 @@ test("query mode errors balances long stdout and 301 long stderr lines with trut
 	const shownStdout = lines.filter((line) => line.startsWith("[stdout:")).length;
 	const header = text.split("\n")[1];
 	assert.ok(text.includes("FATAL_FINAL"), "recent tail stderr line must survive with long stdout present");
-	assert.ok(text.includes('Hint: use query with question "..."'));
+	assert.ok(text.includes('Hint: refine with pattern/stream/around/limit'));
 	assert.ok(text.indexOf("Hint:") < text.indexOf(lines[0]));
 	assert.equal(result.details.showing, lines.length);
 	assert.equal(result.details.truncated, true);
@@ -668,7 +669,7 @@ test("deterministic query headers disclose display clipping and keep hint before
 	assertBoundedResult(headText);
 	const headLines = numberedLines(headText);
 	assert.ok(headLines.length < 60);
-	assert.ok(headText.includes('Hint: use query with question "..."'));
+	assert.ok(headText.includes('Hint: refine with pattern/stream/around/limit'));
 	assert.ok(headText.indexOf("Hint:") < headText.indexOf(headLines[0]));
 	assert.equal(head.details.showing, headLines.length);
 	assert.equal(head.details.displayClipped, true);
