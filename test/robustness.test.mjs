@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
 
@@ -237,4 +238,65 @@ test("runner: ANSI CSI, OSC, and 2-byte escapes are stripped and set ansiStrippe
 	const danglingLine = database.getLines(dangling.id).lines[0]?.text ?? "";
 	assert.equal(danglingLine.includes("\x1b"), false);
 	assert.equal(danglingLine.includes("\x07"), false);
+});
+
+// ---------------------------------------------------------------------------
+// scriptPath execution
+// ---------------------------------------------------------------------------
+
+test("runner: missing scriptPath yields EC -1 and a spawn-error stderr line", async (t) => {
+	const { database, dir } = newDB(t);
+	const missing = join(dir, "missing.sh");
+	const result = await runCommand(runOpts(database, dir, {
+		command: `[script:${missing}]`,
+		scriptPath: missing,
+	}));
+	assert.equal(result.actualEc, -1);
+	assert.equal(result.matched, false);
+	assert.equal(result.stderrLines, 1);
+	assert.match(database.getLines(result.id, { stream: "stderr" }).lines[0].text, /^\[spawn error\]/i);
+	const call = database.getCall(result.id);
+	assert.equal(call.actual_ec, -1);
+	assert.equal(call.expected_ec_matched, 0);
+});
+
+test("runner: relative scriptPath resolves against cwd, not the parent process cwd", async (t) => {
+	const { database, dir } = newDB(t);
+	writeFileSync(join(dir, "rel.sh"), "printf 'relative ok\\n'\n");
+	const result = await runCommand(runOpts(database, dir, {
+		command: "[script:rel.sh]",
+		scriptPath: "rel.sh",
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.deepEqual(database.getLines(result.id).lines.map((l) => l.text), ["relative ok"]);
+});
+
+test("runner: scriptPath respects abort and concurrent executions stay isolated", async (t) => {
+	const { database, dir } = newDB(t);
+	const scriptA = join(dir, "a.sh");
+	const scriptB = join(dir, "b.sh");
+	const hang = join(dir, "hang.sh");
+	writeFileSync(scriptA, "printf \"A $HOME \\\"quoted\\\"\\n\"\n");
+	writeFileSync(scriptB, "printf 'B '\\''single'\\''\\n' >&2; exit 3\n");
+	writeFileSync(hang, "sleep 30\n");
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), 100);
+	try {
+		const [a, b, aborted] = await Promise.all([
+			runCommand(runOpts(database, dir, { command: `[script:${scriptA}]`, scriptPath: scriptA })),
+			runCommand(runOpts(database, dir, { command: `[script:${scriptB}]`, scriptPath: scriptB, expectedEc: 3 })),
+			runCommand(runOpts(database, dir, { command: `[script:${hang}]`, scriptPath: hang, signal: controller.signal })),
+		]);
+		assert.equal(a.actualEc, 0);
+		assert.deepEqual(database.getLines(a.id).lines.map((l) => l.text), [`A ${process.env.HOME ?? ""} "quoted"`]);
+		assert.equal(b.actualEc, 3);
+		assert.equal(b.matched, true);
+		assert.deepEqual(database.getLines(b.id, { stream: "stderr" }).lines.map((l) => l.text), ["B 'single'"]);
+		assert.equal(aborted.killed, true);
+		assert.equal(aborted.timedOut, false);
+		assert.ok([143, 137].includes(aborted.actualEc));
+	} finally {
+		clearTimeout(timer);
+	}
 });

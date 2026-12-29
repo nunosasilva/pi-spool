@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import type { LineInput, RunCommandOptions, RunCommandResult, StreamName } from "./types.ts";
@@ -403,8 +405,24 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			}
 		};
 
+		const spawnArgs = opts.scriptPath !== undefined ? [opts.scriptPath] : ["-c", opts.command];
+		if (opts.scriptPath !== undefined) {
+			// Validate up front so a missing/unreadable script produces the same EC -1 spawn-error line
+			// as an ENOENT on spawn, rather than relying on `sh`'s stderr wording.
+			const resolvedScript = resolvePath(opts.cwd, opts.scriptPath);
+			try {
+				const stat = statSync(resolvedScript);
+				if (!stat.isFile()) throw new Error(`script is not a regular file: ${opts.scriptPath}`);
+				accessSync(resolvedScript, fsConstants.R_OK);
+			} catch (error) {
+				spawnError = error instanceof Error ? error : new Error(String(error));
+				emitLine("stderr", `[spawn error] ${spawnError.message}`, true);
+				finish(-1);
+				return;
+			}
+		}
 		try {
-			child = spawn("sh", ["-c", opts.command], {
+			child = spawn("sh", spawnArgs, {
 				cwd: opts.cwd,
 				env: opts.env ?? process.env,
 				detached: true,

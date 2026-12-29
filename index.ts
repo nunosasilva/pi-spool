@@ -1,9 +1,10 @@
 /** Pi extension entry: compact SQLite-backed shell tools and ephemeral querying. */
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
-import { makePatternMatcher, ToolCallsDB } from "./db.ts";
+import { makePatternMatcher, MAX_PATTERN_CHARS, ToolCallsDB } from "./db.ts";
 import {
 	formatLines,
 	queryLlm,
@@ -25,6 +26,8 @@ const MISMATCH_STDERR_TAIL = 10;
 const MISMATCH_STDOUT_TAIL = 5;
 const ERROR_MODE_HEAD = 10;
 const ERROR_MODE_TAIL = 10;
+const MAX_STRUCTURED_LINE_NOS = 200;
+const MAX_LIST_MATCH_SNIPPET_CHARS = 120;
 const NO_MATCH_STAGES = new Set(["grep", "egrep", "fgrep", "rg", "test", "["]);
 
 /** Conservatively detect a final pipeline stage whose nonzero EC often means "no match". */
@@ -174,10 +177,15 @@ function sessionIdOf(ctx: { sessionManager?: { getSessionId?: () => string } }):
 	return ctx.sessionManager?.getSessionId?.() ?? "unknown";
 }
 
-function textResult(text: string, details?: Record<string, unknown>) {
+function textResult(
+	text: string,
+	details?: Record<string, unknown>,
+	structuredContent?: Record<string, unknown>,
+) {
 	return {
 		content: [{ type: "text" as const, text }],
 		...(details ? { details } : {}),
+		...(structuredContent ? { structuredContent } : {}),
 	};
 }
 
@@ -191,6 +199,11 @@ function errorResult(text: string, details?: Record<string, unknown>) {
 
 function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** Dedupe line numbers for structuredContent (no stream tag in a plain number array). */
+function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
+	return [...new Set(nos)].slice(0, cap);
 }
 
 const QUERY_MENU =
@@ -345,6 +358,7 @@ function bodyGroupsForMode(
 interface AroundMeta {
 	matchedIds: Set<number>;
 	matchedTotal: number;
+	matchedLineNos: number[];
 }
 
 interface SummaryMeta {
@@ -445,7 +459,14 @@ function applyToolSet(pi: ExtensionAPI, config: ToolCallsConfig): void {
 }
 
 const executeParameters = Type.Object({
-	command: Type.String({ description: "Shell command to run via sh -c" }),
+	command: Type.Optional(
+		Type.String({ description: "Shell command to run via sh -c; provide exactly one of command or script_path" }),
+	),
+	script_path: Type.Optional(
+		Type.String({
+			description: "Path to a shell script file to run with sh (relative to cwd or absolute); use instead of command to avoid shell quoting",
+		}),
+	),
 	expected_ec: Type.Optional(
 		Type.Integer({
 			description:
@@ -498,8 +519,36 @@ const queryParameters = Type.Object({
 	),
 });
 
+/** Machine-readable query result for codemode scripts (Pi passes structuredContent instead of text). */
+const queryOutputSchema = Type.Object({
+	id: Type.String({ description: "Call ID" }),
+	mode: Type.String({ description: "Query mode used (deterministic mode name or llm)" }),
+	matched_line_nos: Type.Array(Type.Integer(), {
+		description: "Per-stream line numbers of matched lines (deduped, capped at 200; empty in llm mode)",
+	}),
+	shown_line_nos: Type.Array(Type.Integer(), {
+		description: "Per-stream line numbers of actually rendered lines (empty in llm mode)",
+	}),
+	matched: Type.Integer({ description: "Number of matched lines (lines provided in llm mode)" }),
+	total: Type.Integer({ description: "Total stored lines" }),
+	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
+	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
+});
+
 const listParameters = Type.Object({
 	filter: Type.Optional(Type.String({ description: "Case-insensitive literal substring over purpose, command, or id" })),
+	output_pattern: Type.Optional(
+		Type.String({
+			description:
+				"Search stored stdout/stderr line text (not purpose/command); shows one bounded match snippet per call. Case-insensitive regex by default, or literal substring when output_regex is false (max 500 chars)",
+		}),
+	),
+	output_regex: Type.Optional(
+		Type.Boolean({
+			description:
+				"Regex match for output_pattern (default true; invalid regex falls back to literal substring); false forces literal substring",
+		}),
+	),
 	session_id: Type.Optional(Type.String({ description: "Restrict to a Pi session id (ignored when current_session_only is true)" })),
 	current_session_only: Type.Optional(
 		Type.Boolean({ description: "Restrict to the current Pi session (takes precedence over session_id)" }),
@@ -723,6 +772,7 @@ function deterministicQuery(
 		aroundMeta = {
 			matchedIds: new Set(matchSlice.map((match) => match.id)),
 			matchedTotal: matches.length,
+			matchedLineNos: matchSlice.map((match) => match.line_no),
 		};
 	} else {
 		result = db.getLines(call.id, {
@@ -753,11 +803,12 @@ export default function (pi: ExtensionAPI) {
 		name: "execute",
 		label: "execute (stored output)",
 		description:
-			"Run a shell command and store every stdout/stderr line in SQLite. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
+			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
 		promptSnippet:
-			"Run command with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
+			"Run command (or script_path via write for multi-line scripts) with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
+			"For multi-line scripts, use write to create a script file and pass script_path to execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; provide exactly one of command or script_path.",
 			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
 			"Include a short purpose with execute so the call is easy to find later with list.",
 			"Use query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
@@ -770,18 +821,40 @@ export default function (pi: ExtensionAPI) {
 			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
 				return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
 			}
+			const hasCommand = params.command !== undefined;
+			const hasScript = params.script_path !== undefined;
+			if (hasCommand === hasScript) {
+				return errorResult(bounder.boundContext("execute requires exactly one of command or script_path"));
+			}
 			const expectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
 			try {
 				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
+				let resolvedScript: string | undefined;
+				if (hasScript) {
+					resolvedScript = resolve(runCwd, params.script_path!);
+					try {
+						const stat = statSync(resolvedScript);
+						if (!stat.isFile()) throw new Error("not a regular file");
+						accessSync(resolvedScript, fsConstants.R_OK);
+					} catch (err) {
+						return errorResult(
+							bounder.boundContext(
+								`script_path not found or not readable: ${resolvedScript} (${err instanceof Error ? err.message : String(err)})`,
+							),
+						);
+					}
+				}
+				const commandText = hasScript ? `[script:${resolvedScript}]` : params.command!;
 				const run = await runCommand({
 					db,
 					id,
-					command: params.command,
+					command: commandText,
+					...(resolvedScript !== undefined ? { scriptPath: resolvedScript } : {}),
 					cwd: runCwd,
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
-					purpose: params.purpose ?? truncate(params.command, 120),
+					purpose: params.purpose ?? (hasScript ? `script: ${params.script_path}` : truncate(commandText, 120)),
 					timeoutMs: Math.min(params.timeout_ms ?? config.timeoutMs, MAX_TIMEOUT_MS),
 					maxBytesPerStream: config.maxBytesPerStream,
 					maxLinesPerStream: config.maxLinesPerStream,
@@ -859,7 +932,7 @@ export default function (pi: ExtensionAPI) {
 					if (run.stderrLines === 0) parts.push("stderr: (empty)");
 					// A timeout or abort kills the pipeline before grep/test can report a real "no match".
 					// Capture truncation does not affect the exit code, so it does not suppress the note.
-					const stage = !run.timedOut && !run.killed ? noMatchPipelineStage(params.command) : undefined;
+					const stage = !run.timedOut && !run.killed ? noMatchPipelineStage(commandText) : undefined;
 					if (stage) {
 						parts.push(
 							`Note: final pipeline stage is ${stage}; a nonzero EC can mean "no match" rather than an error.`,
@@ -912,6 +985,7 @@ export default function (pi: ExtensionAPI) {
 			"Prefer deterministic query modes (lines, errors, head, tail, around, summary) with filters (pattern, regex, stream, start_line, end_line, limit, offset) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
+		outputSchema: queryOutputSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("query", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
@@ -972,6 +1046,16 @@ export default function (pi: ExtensionAPI) {
 							selectionNote: answer.selectionNote,
 							ephemeral: true,
 						},
+						{
+							id: resolved.id,
+							mode: "llm",
+							matched_line_nos: [],
+							shown_line_nos: [],
+							matched: answer.linesProvided,
+							total: resolved.stdout_lines + resolved.stderr_lines,
+							truncated: false,
+							ephemeral: true,
+						},
 					);
 				}
 
@@ -1013,15 +1097,35 @@ export default function (pi: ExtensionAPI) {
 					});
 				}
 				const displayClipped = rendered.omitted > 0 || rendered.lineClipped;
-				return textResult(bounder.boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")), {
-					id: call.id,
-					mode,
-					showing: rendered.shown.length,
-					matched: result.matched_count,
-					total: result.total_lines,
-					truncated: Boolean(result.truncated || rendered.omitted > 0 || rendered.shown.length < result.lines.length),
-					displayClipped,
-				});
+				const truncated = Boolean(
+					result.truncated || rendered.omitted > 0 || rendered.shown.length < result.lines.length,
+				);
+				const matchedLineNos = dedupeLineNos(
+					out.aroundMeta
+						? out.aroundMeta.matchedLineNos
+						: result.lines.map((line) => line.line_no),
+				);
+				return textResult(
+					bounder.boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")),
+					{
+						id: call.id,
+						mode,
+						showing: rendered.shown.length,
+						matched: result.matched_count,
+						total: result.total_lines,
+						truncated,
+						displayClipped,
+					},
+					{
+						id: call.id,
+						mode,
+						matched_line_nos: matchedLineNos,
+						shown_line_nos: dedupeLineNos(rendered.shown.map((line) => line.line_no)),
+						matched: result.matched_count,
+						total: result.total_lines,
+						truncated,
+					},
+				);
 			} catch (err) {
 				return errorResult(bounder.boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
@@ -1031,36 +1135,69 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "list",
 		label: "list (stored calls)",
-		description: "Find stored call IDs by purpose, command, date, session, or exit-code mismatch.",
-		promptSnippet: "Find stored command call IDs by purpose, command, date, session, or EC mismatch",
-		promptGuidelines: ["Use list to recover a call ID when you need to query earlier command output."],
+		description:
+			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored stdout/stderr output text and show a matching line snippet per call.",
+		promptSnippet:
+			"Find call IDs by purpose/command/date/session/EC, or search stored output text with output_pattern to turn the DB into a searchable memory",
+		promptGuidelines: [
+			"Use list to recover a call ID when you need to query earlier command output.",
+			"Pass output_pattern (with optional output_regex) to list to search stored stdout/stderr line text — not purpose/command — and get a bounded matching snippet per call; this turns the DB into a searchable memory.",
+		],
 		parameters: listParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("list", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { db, bounder } = ready.state;
+			if (params.output_pattern !== undefined && params.output_pattern.length > MAX_PATTERN_CHARS) {
+				return errorResult(bounder.boundContext(`output_pattern exceeds ${MAX_PATTERN_CHARS} characters`));
+			}
 			try {
 				const limit = Math.min(Math.max(1, params.limit ?? 50), 200);
-				const calls = db.listCalls({
+				const opts = {
 					filter: params.filter,
 					session_id: params.current_session_only ? sessionIdOf(ctx) : params.session_id,
 					since: params.since,
 					until: params.until,
 					ec_mismatch_only: params.ec_mismatch_only,
 					limit,
-				});
-				const rows = calls.map((call) =>
-					[
+				};
+				const matchResult = params.output_pattern !== undefined
+					? db.listCallsWithMatches({
+							...opts,
+							output_pattern: params.output_pattern,
+							output_regex: params.output_regex,
+						})
+					: undefined;
+				const calls = matchResult ? matchResult.calls : db.listCalls(opts);
+				const withOutput = matchResult !== undefined;
+				const rows = calls.map((call) => {
+					const row = [
 						call.id,
 						`${call.actual_ec ?? "?"} (exp ${call.expected_ec})`,
 						`${call.stdout_lines}/${call.stderr_lines}`,
 						truncate(call.purpose || call.command, 100),
-					].join(" | "),
-				);
-				return textResult(
-					bounder.boundContext([`id | ec | lines (out/err) | purpose`, ...rows].join("\n")),
-					{ count: calls.length },
-				);
+					].join(" | ");
+					if (!withOutput) return row;
+					const first = db.getLines(call.id, {
+						pattern: params.output_pattern,
+						regex: params.output_regex,
+						limit: 1,
+					}).lines[0];
+					if (!first) return row;
+					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
+					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
+				});
+				const header = `id | ec | lines (out/err) | purpose${matchResult?.scanCapped ? " [scan capped]" : ""}`;
+				return textResult(bounder.boundContext([header, ...rows].join("\n")), {
+					count: calls.length,
+					...(matchResult
+						? {
+								scanCapped: matchResult.scanCapped,
+								scannedCalls: matchResult.scannedCalls,
+								scannedLines: matchResult.scannedLines,
+							}
+						: {}),
+				});
 			} catch (err) {
 				return errorResult(bounder.boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));
 			}

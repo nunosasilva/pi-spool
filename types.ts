@@ -69,6 +69,17 @@ export interface ListOptions {
   until?: string;
   ec_mismatch_only?: boolean;
   limit?: number;
+  output_pattern?: string;
+  output_regex?: boolean;
+  output_max_lines?: number;
+  output_max_lines_per_call?: number;
+}
+
+export interface CallListResult {
+  calls: CallRecord[];
+  scanCapped: boolean;
+  scannedCalls: number;
+  scannedLines: number;
 }
 
 export interface LineFilter {
@@ -147,6 +158,7 @@ export interface RunCommandOptions {
   timeoutMs: number;
   maxBytesPerStream: number;
   maxLinesPerStream: number;
+  scriptPath?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }

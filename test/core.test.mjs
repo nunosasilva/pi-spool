@@ -360,6 +360,185 @@ test("db: listCalls filters and newest-first ordering", (t) => {
 	);
 });
 
+test("db: listCallsWithMatches searches output content with regex, literal fallback, and call filters", (t) => {
+	const { database } = newDB(t);
+	const ids = {
+		purposeOnly: "20260101_000000_000_aaaa1111",
+		stderrCanary: "20260102_000000_000_bbbb2222",
+		brokenRegex: "20260103_000000_000_cccc3333",
+		regexWild: "20260104_000000_000_dddd4444",
+		literalDot: "20260105_000000_000_eeee5555",
+	};
+	database.createCall(callRec(ids.purposeOnly, {
+		purpose: "canary in purpose only",
+		command: "echo canary",
+		started_at: "2026-01-01T00:00:00.000Z",
+	}));
+	database.finishCall(ids.purposeOnly, { expected_ec_matched: 0 });
+	database.createCall(callRec(ids.stderrCanary, {
+		pi_session_id: "session-2",
+		purpose: "plain",
+		command: "run b",
+		started_at: "2026-01-02T00:00:00.000Z",
+	}));
+	database.finishCall(ids.stderrCanary, { expected_ec_matched: 1 });
+	database.createCall(callRec(ids.brokenRegex, {
+		purpose: "plain",
+		command: "run c",
+		started_at: "2026-01-03T00:00:00.000Z",
+	}));
+	database.finishCall(ids.brokenRegex, { expected_ec_matched: 0 });
+	database.createCall(callRec(ids.regexWild, {
+		purpose: "plain",
+		command: "run d",
+		started_at: "2026-01-04T00:00:00.000Z",
+	}));
+	database.finishCall(ids.regexWild, { expected_ec_matched: 1 });
+	database.createCall(callRec(ids.literalDot, {
+		purpose: "plain",
+		command: "run e",
+		started_at: "2026-01-05T00:00:00.000Z",
+	}));
+	database.finishCall(ids.literalDot, { expected_ec_matched: 1 });
+
+	database.appendLines(ids.purposeOnly, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "nothing here" },
+	]);
+	database.appendLines(ids.stderrCanary, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "hello" },
+		{ seq: 2, stream: "stderr", line_no: 1, text: "SENTINEL-42 detected" },
+	]);
+	database.appendLines(ids.brokenRegex, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "canary[broken three" },
+	]);
+	database.appendLines(ids.regexWild, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "axb" },
+	]);
+	database.appendLines(ids.literalDot, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "a.b literal" },
+	]);
+
+	// Only output lines match, never purpose/command; case-insensitive by default.
+	assert.deepEqual(database.listCallsWithMatches({ output_pattern: "SENTINEL" }), {
+		calls: [database.getCall(ids.stderrCanary)],
+		scanCapped: false,
+		scannedCalls: 5,
+		scannedLines: 6,
+	});
+	assert.deepEqual(database.listCalls({ output_pattern: "SENTINEL" }).map((c) => c.id), [ids.stderrCanary]);
+
+	// Regex mode, plus literal fallback when the regex is invalid.
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "sentinel-[0-9]+", output_regex: true }).calls.map((c) => c.id),
+		[ids.stderrCanary],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "canary[" }).calls.map((c) => c.id),
+		[ids.brokenRegex],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "canary[", output_regex: false }).calls.map((c) => c.id),
+		[ids.brokenRegex],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "a.b" }).calls.map((c) => c.id),
+		[ids.literalDot, ids.regexWild],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "a.b", output_regex: false }).calls.map((c) => c.id),
+		[ids.literalDot],
+	);
+
+	// Call-level filters and newest-first ordering still apply, and limit stops early.
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "a.b", limit: 1 }),
+		{ calls: [database.getCall(ids.literalDot)], scanCapped: false, scannedCalls: 1, scannedLines: 1 },
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "SENTINEL", session_id: "session-2" }).calls.map((c) => c.id),
+		[ids.stderrCanary],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "SENTINEL", ec_mismatch_only: true }).calls,
+		[],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "SENTINEL", filter: "run b", since: "2026-01-02" }).calls.map((c) => c.id),
+		[ids.stderrCanary],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "SENTINEL", until: "2026-01-01T23:59:59Z" }).calls,
+		[],
+	);
+	assert.deepEqual(
+		database.listCallsWithMatches({ output_pattern: "SENTINEL", limit: 0 }),
+		{ calls: [], scanCapped: false, scannedCalls: 0, scannedLines: 0 },
+	);
+
+	assert.throws(() => database.listCallsWithMatches({ output_pattern: "x".repeat(501) }), /500/);
+	assert.throws(() => database.listCallsWithMatches({ output_pattern: "x".repeat(501), output_regex: false }), /500/);
+});
+
+test("db: listCallsWithMatches caps the output scan without hanging on a large seeded DB", (t) => {
+	const { database } = newDB(t);
+	const callCount = 30;
+	const linesPerCall = 400; // 12,000 stored lines
+	for (let c = 0; c < callCount; c++) {
+		const id = `20260101_000000_${String(c).padStart(3, "0")}_${String(c).padStart(8, "0")}`;
+		database.createCall(callRec(id, {
+			started_at: new Date(Date.UTC(2026, 0, 1, 0, 0, c)).toISOString(),
+		}));
+		const lines = [];
+		for (let i = 0; i < linesPerCall; i++) {
+			lines.push({
+				seq: i + 1,
+				stream: "stdout",
+				line_no: i + 1,
+				text: i === 350 && c === 0
+					? "NEEDLE_LATE"
+					: i === 350 && c === callCount - 1
+						? "NEEDLE_FAST"
+						: `call${c} line${i}`,
+			});
+		}
+		database.appendLines(id, lines);
+	}
+	assert.equal(database.stats().lines, callCount * linesPerCall);
+
+	const started = Date.now();
+	const capped = database.listCallsWithMatches({
+		output_pattern: "NEEDLE_LATE",
+		output_max_lines: 1000,
+		output_max_lines_per_call: 500,
+	});
+	assert.equal(capped.scanCapped, true);
+	assert.deepEqual(capped.calls, []);
+	assert.equal(capped.scannedLines, 1000);
+	assert.ok(capped.scannedCalls <= 3);
+	assert.ok(Date.now() - started < 5000, "capped output scan took too long");
+
+	// Per-call cap stops before a late canary even with a large global budget.
+	const perCallCapped = database.listCallsWithMatches({
+		output_pattern: "NEEDLE_LATE",
+		output_max_lines: 100000,
+		output_max_lines_per_call: 50,
+	});
+	assert.equal(perCallCapped.scanCapped, true);
+	assert.deepEqual(perCallCapped.calls, []);
+	assert.equal(perCallCapped.scannedLines, 50);
+
+	// Within caps the canary is found, and limit stops without scanning the whole DB.
+	const found = database.listCallsWithMatches({
+		output_pattern: "NEEDLE_FAST",
+		output_max_lines_per_call: 400,
+		limit: 1,
+	});
+	assert.equal(found.scanCapped, false);
+	assert.equal(found.calls.length, 1);
+	assert.equal(found.calls[0].id, "20260101_000000_029_00000029");
+	assert.equal(found.scannedCalls, 1);
+});
+
 test("db: deleteCalls guardrails (confirm, current session, id, age, before)", (t) => {
 	const { database } = newDB(t);
 	const ids = {
@@ -877,4 +1056,62 @@ test("runner: DB write failures are logged and reported without hanging", async 
 	} finally {
 		console.error = origError;
 	}
+});
+
+test("runner: scriptPath executes a multi-line script file without shell quoting", async (t) => {
+	const { database, dir } = newDB(t);
+	const scriptPath = join(dir, "task.sh");
+	writeFileSync(scriptPath, [
+		"#!/bin/sh",
+		"NAME='world of $HOME \"quotes\"'",
+		"printf 'single: %s\\n' \"$NAME\"",
+		"printf \"double: $HOME\\n\"",
+		"cat <<'EOF'",
+		"heredoc $UNEXPANDED 'literal' \"quoted\"",
+		"EOF",
+		"printf 'oops %s\\n' \"$NAME\" >&2",
+		"exit 7",
+		"",
+	].join("\n"));
+	const command = `[script:${scriptPath}]`;
+	const result = await runCommand(runOpts(database, dir, {
+		command,
+		scriptPath,
+		expectedEc: 7,
+		env: { ...process.env, HOME: "/fake/home" },
+	}));
+	assert.equal(result.actualEc, 7);
+	assert.equal(result.matched, true);
+	assert.equal(result.stdoutLines, 3);
+	assert.equal(result.stderrLines, 1);
+	assert.equal(database.getCall(result.id).command, command);
+	assert.deepEqual(
+		database.getLines(result.id, { stream: "stdout" }).lines.map((l) => l.text),
+		[
+			'single: world of $HOME "quotes"',
+			"double: /fake/home",
+			'heredoc $UNEXPANDED \'literal\' "quoted"',
+		],
+	);
+	assert.deepEqual(
+		database.getLines(result.id, { stream: "stderr" }).lines.map((l) => l.text),
+		['oops world of $HOME "quotes"'],
+	);
+});
+
+test("runner: timeout kills the process group started from scriptPath", async (t) => {
+	const { database, dir } = newDB(t);
+	const scriptPath = join(dir, "hang.sh");
+	writeFileSync(scriptPath, "sleep 30 | cat\n");
+	const result = await runCommand(runOpts(database, dir, {
+		command: `[script:${scriptPath}]`,
+		scriptPath,
+		timeoutMs: 250,
+	}));
+	assert.equal(result.timedOut, true);
+	assert.equal(result.killed, true);
+	assert.ok([143, 137].includes(result.actualEc), `unexpected EC ${result.actualEc}`);
+	assert.ok(result.durationMs < 3000, `timeout took too long: ${result.durationMs}ms`);
+	assert.equal(database.getCall(result.id).timed_out, 1);
+	assert.equal(database.getCall(result.id).killed, 1);
 });

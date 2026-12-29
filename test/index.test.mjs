@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -41,6 +41,7 @@ const minimalType = {
 	Optional: (schema) => schema,
 	Union: (anyOf) => ({ anyOf }),
 	Literal: (constValue) => ({ type: "literal", const: constValue }),
+	Array: (items) => ({ type: "array", items }),
 };
 
 const { createJiti } = require(jitiPath);
@@ -789,4 +790,199 @@ test("execute accepts absolute and relative cwd and stores the resolved path", a
 	} finally {
 		check.close();
 	}
+});
+
+test("list output_pattern searches stored output text only, with bounded snippets and regex", async () => {
+	const inOutput = await callTool("execute", {
+		command: "printf 'before\\nCANARY-789: hidden in output\\nafter\\n'",
+		purpose: "plain-output-search",
+	});
+	const inPurposeOnly = await callTool("execute", {
+		command: "printf 'nothing here\\n'",
+		purpose: "mentions CANARY-789 in purpose",
+	});
+	const found = await callTool("list", { output_pattern: "CANARY-789" });
+	assert.equal(found.isError, undefined);
+	assert.equal(found.details.count, 1);
+	assert.match(textOf(found), new RegExp(inOutput.details.id));
+	assert.equal(textOf(found).includes(inPurposeOnly.details.id), false);
+	assert.match(textOf(found), /\| match \[stdout:2\] CANARY-789: hidden in output/);
+
+	const regex = await callTool("list", { output_pattern: "CANARY-[0-9]{3}", output_regex: true });
+	assert.equal(regex.details.count, 1);
+	const literal = await callTool("list", { output_pattern: "CANARY-[0-9]{3}", output_regex: false });
+	assert.equal(literal.details.count, 0);
+	assert.equal(literal.details.scanCapped, false);
+
+	const longLine = await callTool("execute", {
+		command: 'node -e \'console.log("prefix CANARY-789 " + "x".repeat(300))\'',
+		purpose: "long-canary-line",
+	});
+	const long = await callTool("list", { output_pattern: "CANARY-789", filter: "long-canary-line" });
+	assert.equal(long.details.count, 1);
+	const longRow = textOf(long).split("\n").find((row) => row.startsWith(longLine.details.id));
+	assert.ok(longRow);
+	const matchIndex = longRow.indexOf("| match [stdout:1] ");
+	assert.ok(matchIndex >= 0);
+	const snippet = longRow.slice(matchIndex + "| match [stdout:1] ".length);
+	assert.ok(snippet.length <= 120, `snippet too long: ${snippet.length}`);
+	assert.match(snippet, /^prefix CANARY-789 /);
+	assert.match(snippet, /…$/);
+
+	const oversized = await callTool("list", { output_pattern: "a".repeat(501) });
+	assert.equal(oversized.isError, true);
+	assert.match(textOf(oversized), /output_pattern exceeds 500 characters/);
+
+	const listTool = tools.get("list");
+	assert.match(listTool.promptSnippet, /output_pattern/);
+	assert.ok(listTool.promptGuidelines.some((rule) => rule.includes("output_pattern")));
+	assert.match(listTool.parameters.properties.output_pattern.description, /stdout\/stderr/);
+	assert.match(listTool.parameters.properties.output_regex.description, /false forces literal substring/);
+});
+
+test("list output_pattern marks a bounded scan in the header and details", async () => {
+	const seeded = await callTool("execute", { command: "printf 'needle\\n'", purpose: "scan-capped-seed" });
+	assert.ok(seeded.details.id);
+	const original = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
+	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
+		return {
+			...original.call(this, opts),
+			scanCapped: true,
+			scannedCalls: 7,
+			scannedLines: 5000,
+		};
+	};
+	try {
+		const res = await callTool("list", { output_pattern: "needle" });
+		assert.equal(res.isError, undefined);
+		assert.match(textOf(res).split("\n")[0], /\[scan capped\]/);
+		assert.equal(res.details.scanCapped, true);
+		assert.equal(res.details.scannedCalls, 7);
+		assert.equal(res.details.scannedLines, 5000);
+		assert.match(textOf(res), /\| match \[stdout:1\] needle/);
+	} finally {
+		dbModule.ToolCallsDB.prototype.listCallsWithMatches = original;
+	}
+});
+
+test("execute script_path runs a multi-line script file without shell quoting", async () => {
+	const scriptDir = join(dir, "script-dir");
+	mkdirSync(scriptDir, { recursive: true });
+	const scriptRel = "script-dir/run.sh";
+	const scriptAbs = join(dir, scriptRel);
+	const script = [
+		"#!/bin/sh",
+		`printf 'single: %s\\n' '$HOME "quotes"'`,
+		'printf \'double: %s\\n\' "$HOME"',
+		"cat <<'EOF'",
+		"heredoc $UNEXPANDED 'literal' \"quoted\"",
+		"EOF",
+	].join("\n") + "\n";
+	writeFileSync(scriptAbs, script);
+
+	const ok = await callTool("execute", { script_path: scriptRel, purpose: "script-purpose" });
+	assert.equal(ok.isError, undefined);
+	assert.equal(ok.details.matched, true);
+	const out = textOf(ok);
+	assert.match(out, /\[stdout:1\] single: \$HOME "quotes"/);
+	assert.ok(out.includes(`[stdout:2] double: ${process.env.HOME}`));
+	assert.match(out, /\[stdout:3\] heredoc \$UNEXPANDED 'literal' "quoted"/);
+
+	const defaultPurpose = await callTool("execute", { script_path: scriptAbs });
+	assert.equal(defaultPurpose.isError, undefined);
+	assert.equal(defaultPurpose.details.matched, true);
+
+	await fire("session_shutdown");
+	const check = new DatabaseSync(dbPath);
+	try {
+		const row = check.prepare("SELECT command, purpose FROM calls WHERE id = ?").get(ok.details.id);
+		assert.equal(row.command, `[script:${scriptAbs}]`);
+		assert.equal(row.purpose, "script-purpose");
+		const row2 = check.prepare("SELECT command, purpose FROM calls WHERE id = ?").get(defaultPurpose.details.id);
+		assert.equal(row2.command, `[script:${scriptAbs}]`);
+		assert.equal(row2.purpose, `script: ${scriptAbs}`);
+	} finally {
+		check.close();
+	}
+
+	for (const badPath of ["script-dir/no-such.sh", "script-dir"]) {
+		const missing = await callTool("execute", { script_path: badPath });
+		assert.equal(missing.isError, true, `expected error for ${badPath}`);
+		assert.match(textOf(missing), /script_path not found or not readable/);
+	}
+	for (const params of [{}, { command: "echo hi", script_path: scriptRel }]) {
+		const bad = await callTool("execute", params);
+		assert.equal(bad.isError, true);
+		assert.match(textOf(bad), /exactly one of command or script_path/);
+	}
+	assert.match(tools.get("execute").promptGuidelines.join(" "), /script_path/);
+	assert.match(tools.get("execute").description, /script_path/);
+	assert.match(tools.get("execute").parameters.properties.script_path.description, /relative to cwd or absolute/);
+});
+
+test("query declares outputSchema and returns structuredContent with accurate line numbers", async () => {
+	const schema = tools.get("query").outputSchema;
+	assert.ok(schema, "query tool should declare outputSchema");
+	for (const key of ["id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated", "ephemeral"]) {
+		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
+	}
+	assert.ok(schema.required.includes("matched_line_nos"));
+	assert.equal(schema.required.includes("ephemeral"), false);
+
+	const run = await callTool("execute", {
+		command: "printf 'alpha\\nERROR one\\nbeta\\nERROR two\\nlast\\n'",
+		purpose: "structured-query-seed",
+	});
+	const id = run.details.id;
+	const lines = await callTool("query", { id, pattern: "ERROR" });
+	assert.deepEqual(lines.structuredContent, {
+		id,
+		mode: "lines",
+		matched_line_nos: [2, 4],
+		shown_line_nos: [2, 4],
+		matched: 2,
+		total: 5,
+		truncated: false,
+	});
+
+	const around = await callTool("query", { id, mode: "around", pattern: "ERROR", around: 1 });
+	assert.deepEqual(around.structuredContent, {
+		id,
+		mode: "around",
+		matched_line_nos: [2, 4],
+		shown_line_nos: [1, 2, 3, 4, 5],
+		matched: 2,
+		total: 5,
+		truncated: false,
+	});
+
+	const head = await callTool("query", { id, mode: "head", limit: 2 });
+	assert.deepEqual(head.structuredContent, {
+		id,
+		mode: "head",
+		matched_line_nos: [1, 2],
+		shown_line_nos: [1, 2],
+		matched: 5,
+		total: 5,
+		truncated: true,
+	});
+
+	const many = await callTool("execute", { command: "seq 1 250", purpose: "structured-cap" });
+	const capped = await callTool("query", { id: many.details.id, limit: 200 });
+	assert.equal(capped.structuredContent.matched_line_nos.length, 200);
+	assert.equal(capped.structuredContent.shown_line_nos.length, 200);
+	assert.equal(capped.structuredContent.matched, 250);
+	assert.equal(capped.structuredContent.total, 250);
+	assert.equal(capped.structuredContent.truncated, true);
+
+	const local = makeCtx(env.pi);
+	const llm = await callTool("query", { id, question: "What failed?" }, local.ctx);
+	assert.equal(llm.structuredContent.id, id);
+	assert.equal(llm.structuredContent.mode, "llm");
+	assert.deepEqual(llm.structuredContent.matched_line_nos, []);
+	assert.deepEqual(llm.structuredContent.shown_line_nos, []);
+	assert.equal(llm.structuredContent.matched, llm.details.linesProvided);
+	assert.equal(llm.structuredContent.total, 5);
+	assert.equal(llm.structuredContent.truncated, false);
+	assert.equal(llm.structuredContent.ephemeral, true);
 });

@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+	CallListResult,
 	CallPatch,
 	CallRecord,
 	DeleteOptions,
@@ -80,6 +81,12 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 
 export const MAX_PATTERN_CHARS = 500;
 export const MAX_REGEX_INPUT_CHARS = 64 * 1024;
+const DEFAULT_OUTPUT_MAX_LINES = 100000;
+const DEFAULT_OUTPUT_MAX_LINES_PER_CALL = 5000;
+
+function normalizeCap(value: number | undefined, fallback: number): number {
+	return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
 
 function escapeLike(value: string): string {
 	return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -180,7 +187,7 @@ export class ToolCallsDB {
 		return matches[0];
 	}
 
-	listCalls(opts: ListOptions = {}): CallRecord[] {
+	private callFilterSql(opts: ListOptions): { where: string; params: unknown[] } {
 		const conditions: string[] = [];
 		const params: unknown[] = [];
 		if (opts.filter) {
@@ -205,12 +212,79 @@ export class ToolCallsDB {
 		if (opts.ec_mismatch_only) {
 			conditions.push("expected_ec_matched = 0");
 		}
-		const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-		const limitSql = opts.limit !== undefined && opts.limit >= 0 ? " LIMIT ?" : "";
-		if (limitSql) params.push(Math.floor(opts.limit!));
-		return this.db
-			.prepare(`SELECT * FROM calls ${where} ORDER BY started_at DESC, id DESC${limitSql}`)
-			.all(...params) as CallRecord[];
+		return { where: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "", params };
+	}
+
+	listCalls(opts: ListOptions = {}): CallRecord[] {
+		return this.listCallsWithMatches(opts).calls;
+	}
+
+	/**
+	 * List calls newest-first with optional cross-call output content search.
+	 * Scans lines per call under bounded line budgets so large DBs never load all lines at once;
+	 * `scanCapped` signals that the budget stopped the scan before satisfying `limit` or exhausting candidates.
+	 */
+	listCallsWithMatches(opts: ListOptions = {}): CallListResult {
+		// Reuses the shared matcher so pattern length and regex/literal semantics match getLines exactly.
+		const matcher = opts.output_pattern
+			? makePatternMatcher({ pattern: opts.output_pattern, regex: opts.output_regex })
+			: undefined;
+		const { where, params } = this.callFilterSql(opts);
+		const limit = opts.limit !== undefined && opts.limit >= 0 ? Math.floor(opts.limit) : undefined;
+		const order = "ORDER BY started_at DESC, id DESC";
+		if (!matcher) {
+			const limitSql = limit !== undefined ? " LIMIT ?" : "";
+			const calls = this.db
+				.prepare(`SELECT * FROM calls ${where} ${order}${limitSql}`)
+				.all(...params, ...(limit !== undefined ? [limit] : [])) as CallRecord[];
+			return { calls, scanCapped: false, scannedCalls: calls.length, scannedLines: 0 };
+		}
+		if (limit === 0) {
+			return { calls: [], scanCapped: false, scannedCalls: 0, scannedLines: 0 };
+		}
+		const globalCap = normalizeCap(opts.output_max_lines, DEFAULT_OUTPUT_MAX_LINES);
+		const perCallCap = normalizeCap(opts.output_max_lines_per_call, DEFAULT_OUTPUT_MAX_LINES_PER_CALL);
+		let remaining = globalCap;
+		let scannedCalls = 0;
+		let scannedLines = 0;
+		let scanCapped = false;
+		const calls: CallRecord[] = [];
+		const callStmt = this.db.prepare(`SELECT * FROM calls ${where} ${order}`);
+		const lineStmt = this.db.prepare(
+			"SELECT text FROM lines WHERE call_id = ? ORDER BY seq ASC LIMIT ?",
+		);
+		for (const call of callStmt.iterate(...params) as Iterable<CallRecord>) {
+			if (limit !== undefined && calls.length >= limit) break;
+			if (remaining <= 0 && globalCap > 0) {
+				scanCapped = true;
+				break;
+			}
+			scannedCalls++;
+			const allowed = Math.min(perCallCap, remaining);
+			let matched = false;
+			let examined = 0;
+			// Ask for one extra row so we can tell a real cap hit from simply running out of lines.
+			for (const row of lineStmt.iterate(call.id, allowed + 1) as Iterable<{ text: string }>) {
+				if (examined >= allowed) {
+					scanCapped = true;
+					break;
+				}
+				examined++;
+				if (matcher(row.text)) {
+					matched = true;
+					break;
+				}
+			}
+			scannedLines += examined;
+			remaining -= examined;
+			if (matched) {
+				calls.push(call);
+				if (limit !== undefined && calls.length >= limit) break;
+				continue;
+			}
+			if (scanCapped) break;
+		}
+		return { calls, scanCapped, scannedCalls, scannedLines };
 	}
 
 	private lineWhere(callId: string, filter?: LineFilter): { sql: string; params: unknown[] } {

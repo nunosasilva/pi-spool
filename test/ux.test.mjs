@@ -41,6 +41,7 @@ const minimalType = {
 	Optional: (schema) => schema,
 	Union: (anyOf) => ({ anyOf }),
 	Literal: (constValue) => ({ type: "literal", const: constValue }),
+	Array: (items) => ({ type: "array", items }),
 };
 
 const { createJiti } = require(jitiPath);
@@ -881,4 +882,123 @@ test("query mode summary states its selection policy and char-clipped disclosure
 		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
 	}
+});
+
+test("list output_pattern snippets stay bounded under the main-context cap", async () => {
+	await fire("session_shutdown");
+	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
+	const seedDb = new dbModule.ToolCallsDB(dbPath);
+	try {
+		for (let i = 1; i <= 30; i++) {
+			const id = `20260201_000000_${String(i).padStart(3, "0")}_${String(i).padStart(8, "0")}`;
+			seedDb.createCall({
+				id,
+				pi_session_id: "session-ux",
+				cwd: dir,
+				command: `echo seed-${i}`,
+				expected_ec: 0,
+				purpose: `ux-list-output-${i}`,
+				started_at: `2026-02-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+			});
+			seedDb.appendLines(id, [
+				{ seq: 1, stream: "stdout", line_no: 1, text: `prefix UX-CANARY ${"y".repeat(600)}` },
+			]);
+		}
+	} finally {
+		seedDb.close();
+	}
+	try {
+		const res = await callTool("list", { output_pattern: "UX-CANARY" });
+		const text = textOf(res);
+		assert.equal(res.isError, undefined);
+		assert.ok(text.length <= 4096, `list result exceeds 4096: ${text.length}`);
+		assert.match(text.split("\n")[0], /^id \| ec \| lines \(out\/err\) \| purpose/);
+		assert.equal(text.includes("[scan capped]"), false);
+		assert.ok(text.includes("UX-CANARY"), "matching snippet must be visible");
+		assert.match(text, /… \[result clipped\]/);
+		for (const row of text.split("\n")) assert.ok(row.length <= 8 * 1024);
+		for (const row of text.split("\n").filter((line) => line.includes("| match [stdout:1] "))) {
+			const snippet = row.split("| match [stdout:1] ")[1];
+			assert.ok(snippet.length <= 120, `snippet exceeds 120 chars: ${snippet.length}`);
+		}
+	} finally {
+		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("execute script_path composes with a written script and resolves relative to cwd", async () => {
+	const scriptsDir = join(dir, "ux-scripts");
+	mkdirSync(scriptsDir, { recursive: true });
+	writeFileSync(
+		join(scriptsDir, "multi.sh"),
+		[
+			"#!/bin/sh",
+			`printf 'single %s\\n' '$HOME "quotes" & | ; # not a pipeline'`,
+			'printf \'expanded %s\\n\' "$HOME"',
+			"cat <<'LITERAL'",
+			"raw $UNEXPANDED 'quoted' \"double\"",
+			"LITERAL",
+		].join("\n") + "\n",
+	);
+	const res = await callTool("execute", {
+		cwd: "ux-scripts",
+		script_path: "multi.sh",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.matched, true);
+	assert.equal(res.details.inline, true);
+	assert.match(text, /\[stdout:1\] single \$HOME "quotes" & \| ; # not a pipeline/);
+	assert.ok(text.includes(`[stdout:2] expanded ${process.env.HOME}`));
+	assert.match(text, /\[stdout:3\] raw \$UNEXPANDED 'quoted' "double"/);
+	assert.equal(text.includes("final pipeline stage"), false);
+
+	const check = new dbModule.ToolCallsDB(dbPath);
+	try {
+		const row = check.getCall(res.details.id);
+		assert.equal(row.command, `[script:${join(scriptsDir, "multi.sh")}]`);
+		assert.equal(row.purpose, "script: multi.sh");
+	} finally {
+		check.close();
+	}
+
+	const both = await callTool("execute", { command: "echo hi", script_path: "multi.sh", cwd: "ux-scripts" });
+	assert.equal(both.isError, true);
+	assert.match(textOf(both), /exactly one of command or script_path/);
+});
+
+test("query structuredContent reports accurate line numbers under display clipping and in llm mode", async () => {
+	const seeded = await callTool("execute", {
+		command: 'node -e \'for (let i=1;i<=20;i++) console.log("row"+i+" "+"z".repeat(4000)+(i===20?" TAIL_MARKER":""))\'',
+		purpose: "ux-structured-content",
+	});
+	const id = seeded.details.id;
+	const clipped = await callTool("query", { id, limit: 20 });
+	const clippedText = textOf(clipped);
+	assertBoundedResult(clippedText);
+	assert.ok(clippedText.includes("TAIL_MARKER") === false, "tail line cannot fit under display budget");
+	assert.equal(clipped.structuredContent.id, id);
+	assert.equal(clipped.structuredContent.mode, "lines");
+	assert.equal(clipped.structuredContent.matched, 20);
+	assert.equal(clipped.structuredContent.total, 20);
+	assert.equal(clipped.structuredContent.truncated, true);
+	assert.equal(clipped.structuredContent.matched_line_nos.length, 20);
+	assert.equal(clipped.structuredContent.shown_line_nos.length, clipped.details.showing);
+	assert.ok(clipped.structuredContent.shown_line_nos.length < 20);
+	assert.equal(clipped.structuredContent.shown_line_nos[0], 1);
+
+	const schema = tools.get("query").outputSchema;
+	assert.ok(schema && schema.properties.matched_line_nos && schema.properties.shown_line_nos);
+
+	const llmCtx = makeCtx(env.pi);
+	const llm = await callTool("query", { id, question: "Summarize" }, llmCtx.ctx);
+	assert.equal(llm.structuredContent.id, id);
+	assert.equal(llm.structuredContent.mode, "llm");
+	assert.deepEqual(llm.structuredContent.matched_line_nos, []);
+	assert.deepEqual(llm.structuredContent.shown_line_nos, []);
+	assert.equal(llm.structuredContent.matched, llm.details.linesProvided);
+	assert.equal(llm.structuredContent.total, 20);
+	assert.equal(llm.structuredContent.truncated, false);
+	assert.equal(llm.structuredContent.ephemeral, true);
 });
