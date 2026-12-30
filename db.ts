@@ -502,10 +502,11 @@ export class ToolCallsDB {
 			| CallRecord
 			| undefined;
 		if (exact) return exact;
-		// LIMIT 2 is enough to detect ambiguity without materializing every matching call row.
+		// Case-sensitive prefix (consistent with the exact match above); LIMIT 2 detects
+		// ambiguity without materializing every matching call row.
 		const matches = this.db
-			.prepare("SELECT * FROM calls WHERE id LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 2")
-			.all(`${escapeLike(idOrPrefix)}%`) as CallRecord[];
+			.prepare("SELECT * FROM calls WHERE instr(id, ?) = 1 ORDER BY id ASC LIMIT 2")
+			.all(idOrPrefix) as CallRecord[];
 		if (matches.length === 0) return undefined;
 		if (matches.length > 1) {
 			throw new Error(
@@ -1075,7 +1076,7 @@ export class ToolCallsDB {
 	}
 
 	private countDeletedSelection(where: string, params: unknown[]): DeleteResult {
-		// Two aggregate statements instead of one COUNT per call (N+1 inside the write transaction).
+		// Three aggregate statements instead of one COUNT per call (N+1 inside the write transaction).
 		const deletedCalls = (
 			this.db.prepare(`SELECT COUNT(*) AS n FROM calls WHERE ${where}`).get(...params) as { n: number }
 		).n;
@@ -1086,23 +1087,41 @@ export class ToolCallsDB {
 				)
 				.get(...params) as { n: number }
 		).n;
-		return { deleted_calls: deletedCalls, deleted_lines: deletedLines };
+		const deletedEphemeralQueries = (
+			this.db
+				.prepare(
+					`SELECT COUNT(*) AS n FROM ephemeral_queries WHERE call_id IN (SELECT id FROM calls WHERE ${where})`,
+				)
+				.get(...params) as { n: number }
+		).n;
+		return {
+			deleted_calls: deletedCalls,
+			deleted_lines: deletedLines,
+			deleted_ephemeral_queries: deletedEphemeralQueries,
+		};
 	}
 
 	/** Dry-run preview for guarded deleteConfirmation flows; never mutates the database. */
 	previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult {
 		const selection = this.deleteSelection(opts);
-		if (!selection) return { deleted_calls: 0, deleted_lines: 0 };
+		if (!selection) return { deleted_calls: 0, deleted_lines: 0, deleted_ephemeral_queries: 0 };
 		return this.countDeletedSelection(selection.where, selection.params);
 	}
 
 	deleteCalls(opts: DeleteOptions): DeleteResult {
 		if (opts.confirm !== true) throw new Error("deleteCalls requires confirm: true");
 		const selection = this.deleteSelection(opts);
-		if (!selection) return { deleted_calls: 0, deleted_lines: 0 };
+		if (!selection) return { deleted_calls: 0, deleted_lines: 0, deleted_ephemeral_queries: 0 };
 		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = this.countDeletedSelection(selection.where, selection.params);
+			// ephemeral_queries has no FK cascade; delete audit rows for the same calls so
+			// questions/model names do not survive a "delete" (hygiene/privacy).
+			this.db
+				.prepare(
+					`DELETE FROM ephemeral_queries WHERE call_id IN (SELECT id FROM calls WHERE ${selection.where})`,
+				)
+				.run(...selection.params);
 			this.db.prepare(`DELETE FROM calls WHERE ${selection.where}`).run(...selection.params);
 			this.db.exec("COMMIT");
 			this.rangeCache.clear();

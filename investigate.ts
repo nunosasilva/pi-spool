@@ -288,7 +288,8 @@ function clipEphemeralLine(raw: string): { text: string; clipped: boolean } {
 
 /** Bound ephemeral tool-result text against an explicit char budget, never the main-session bounder. */
 function clipEphemeral(text: string, maxChars: number): string {
-	if (maxChars <= 0) return EPHEMERAL_RESULT_CLIP_NOTE;
+	if (maxChars <= 0) return "";
+	if (maxChars <= EPHEMERAL_RESULT_CLIP_NOTE.length) return EPHEMERAL_RESULT_CLIP_NOTE.slice(0, maxChars);
 	const kept: string[] = [];
 	let chars = 0;
 	for (const rawLine of text.split("\n")) {
@@ -299,7 +300,7 @@ function clipEphemeral(text: string, maxChars: number): string {
 				// Keep diagnostic text from an oversized first line (e.g. a failed read) instead
 				// of collapsing the entire result to the bare clip note.
 				const room = maxChars - EPHEMERAL_RESULT_CLIP_NOTE.length;
-				return room > 0 ? `${line.slice(0, room)}${EPHEMERAL_RESULT_CLIP_NOTE}` : EPHEMERAL_RESULT_CLIP_NOTE;
+				return `${line.slice(0, room)}${EPHEMERAL_RESULT_CLIP_NOTE}`;
 			}
 			return `${kept.join("\n")}\n${EPHEMERAL_RESULT_CLIP_NOTE}`;
 		}

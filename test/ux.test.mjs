@@ -1424,7 +1424,8 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 	assert.match(contract, /MIN_TOOL_RESULT_CHARS = 16/);
 	assert.match(contract, /non-positive values|parsePositiveNumber/);
 	assert.match(contract, /SELECT \.\.\. LIMIT 2/);
-	assert.match(contract, /two aggregate statements/);
+	assert.match(contract, /three aggregate statements/);
+	assert.match(contract, /Also deletes `ephemeral_queries` rows/);
 });
 
 test("CONTRACT.md and README.md document read-path storage failures and dbError classification", () => {

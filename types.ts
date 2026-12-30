@@ -138,6 +138,7 @@ export interface DeleteOptions {
 export interface DeleteResult {
   deleted_calls: number;
   deleted_lines: number;
+  deleted_ephemeral_queries: number;
 }
 
 export interface EphemeralQueryRecord {

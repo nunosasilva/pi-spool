@@ -901,7 +901,7 @@ test("db: deleteCalls guardrails (confirm, current session, id, age, before)", (
 		id: "20260101_000000_000_aaaa",
 		current_session_id: "current-session",
 	});
-	assert.deepEqual(single, { deleted_calls: 1, deleted_lines: 2 });
+	assert.deepEqual(single, { deleted_calls: 1, deleted_lines: 2, deleted_ephemeral_queries: 0 });
 	assert.equal(database.getCall(ids.old), undefined);
 	assert.equal(database.getLines(ids.old).total_lines, 0);
 
@@ -911,7 +911,7 @@ test("db: deleteCalls guardrails (confirm, current session, id, age, before)", (
 		older_than_days: 3,
 		current_session_id: "current-session",
 	});
-	assert.deepEqual(byAge, { deleted_calls: 1, deleted_lines: 2 });
+	assert.deepEqual(byAge, { deleted_calls: 1, deleted_lines: 2, deleted_ephemeral_queries: 0 });
 	assert.equal(database.getCall(ids.aged), undefined);
 	assert.equal(database.getCall(ids.current).id, ids.current);
 	assert.equal(database.getCall(ids.recent).id, ids.recent);
@@ -1034,6 +1034,7 @@ test("db: previewDelete and deleteCalls count many calls without N+1 line COUNT 
 		assert.deepEqual(database.previewDelete(selection), {
 			deleted_calls: callCount,
 			deleted_lines: callCount * linesPerCall,
+			deleted_ephemeral_queries: 0,
 		});
 		assert.equal(perCallCounts, 0, "selection counting must not issue one COUNT per call");
 		const started = Date.now();
@@ -1042,6 +1043,7 @@ test("db: previewDelete and deleteCalls count many calls without N+1 line COUNT 
 		assert.deepEqual(deleted, {
 			deleted_calls: callCount,
 			deleted_lines: callCount * linesPerCall,
+			deleted_ephemeral_queries: 0,
 		});
 		assert.ok(elapsed < 1000, `multi-call delete took ${elapsed}ms`);
 		assert.equal(perCallCounts, 0);
@@ -3136,6 +3138,73 @@ test("db: huge older_than_days is clamped instead of overflowing Date", (t) => {
 	const result = database.deleteCalls({ older_than_days: 1e300, include_current: true, confirm: true });
 	assert.equal(result.deleted_calls, 0);
 	assert.ok(database.getCall(id));
+});
+
+test("db: deleteCalls also removes ephemeral_queries audit rows for deleted calls", (t) => {
+	const { database } = newDB(t);
+	const id = "20260101_000000_000_ephemeral_del";
+	database.createCall(callRec(id));
+	database.recordEphemeralQuery({
+		id: "eq-1",
+		call_id: id,
+		pi_session_id: "session-1",
+		question: "secret question?",
+		mode: "llm",
+		model: "active-model",
+		lines_provided: 1,
+		header_sent: JSON.stringify({ "x-session-ephemeral": "1" }),
+		created_at: "2026-01-01T00:00:00.000Z",
+		response_chars: 5,
+	});
+	assert.equal(database.previewDelete({ id }).deleted_ephemeral_queries, 1);
+	const result = database.deleteCalls({ id, confirm: true });
+	assert.equal(result.deleted_ephemeral_queries, 1);
+	assert.equal(database.stats().ephemeral_queries, 0, "audit rows do not outlive their call");
+	assert.equal(database.db.prepare("SELECT COUNT(*) AS n FROM ephemeral_queries").get().n, 0);
+});
+
+test("db: getCall prefix lookup is case-sensitive", (t) => {
+	const { database } = newDB(t);
+	database.createCall(callRec("20260101_000000_000_ABBB1111"));
+	database.createCall(callRec("20260101_000000_000_abbb2222"));
+	assert.equal(database.getCall("20260101_000000_000_ABBB")?.id, "20260101_000000_000_ABBB1111");
+	assert.equal(database.getCall("20260101_000000_000_abbb")?.id, "20260101_000000_000_abbb2222");
+	assert.equal(database.getCall("20260101_000000_000_ABBB1111")?.id, "20260101_000000_000_ABBB1111");
+});
+
+test("safe-regex: NativeScreen bounds brace quantifiers symmetrically with the Parser", (t) => {
+	assert.equal(isNativeSafeRegex("a{1001}"), false, "excessive repeat is rejected by the screen too");
+	assert.throws(() => compileSafeRegex("a{1001}"), /quantifier exceeds 1000/);
+	assert.equal(isNativeSafeRegex("a{1000}"), true);
+});
+
+test("runner: non-finite and negative stream caps are sanitized", async (t) => {
+	const { database, dir } = newDB(t);
+	const defaults = await runCommand(runOpts(database, dir, {
+		command: "printf 'a\\nb\\n'",
+		maxBytesPerStream: NaN,
+		maxLinesPerStream: Infinity,
+	}));
+	assert.equal(defaults.stdoutLines, 2);
+	const zero = await runCommand(runOpts(database, dir, {
+		command: "printf 'a\\nb\\n'",
+		maxBytesPerStream: -1,
+		maxLinesPerStream: 0,
+	}));
+	assert.equal(zero.stdoutLines, 0);
+	assert.equal(zero.truncated, true);
+});
+
+test("runner: an unterminated clipped line does not add a phantom newline byte", async (t) => {
+	const { database, dir } = newDB(t);
+	const result = await runCommand(runOpts(database, dir, {
+		command: "head -c 70000 /dev/zero | tr '\\0' 'x'",
+		maxBytesPerStream: 1024 * 1024,
+		maxLinesPerStream: 10000,
+	}));
+	assert.equal(result.stdoutLines, 1);
+	assert.equal(result.stdoutBytes, 64 * 1024, "no phantom newline byte for an unterminated clipped line");
+	assert.equal(result.truncated, true);
 });
 
 test("db: getStreamRanges uses an incremental cache and detects external appends", (t) => {

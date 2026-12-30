@@ -15,6 +15,8 @@ const KILL_FALLBACK_MS = KILL_GRACE_MS + 250;
 /** Drain grace after the direct child exits before treating still-open pipes as escaped. */
 const EXIT_DRAIN_GRACE_MS = 1000;
 const MAX_STORED_LINE_BYTES = 64 * 1024;
+const DEFAULT_MAX_BYTES_PER_STREAM = 5 * 1024 * 1024;
+const DEFAULT_MAX_LINES_PER_STREAM = 50000;
 const MAX_PENDING_ESCAPE_CHARS = 4096;
 /** setTimeout delays > 2**31 - 1 overflow to 1ms in Node; clamp effective timeouts into [1, MAX]. */
 const MAX_TIMEOUT_MS = 2147483647;
@@ -323,15 +325,11 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			stdout: new OutputSanitizer(),
 			stderr: new OutputSanitizer(),
 		};
-		const maxLineBytes = Math.max(
-			1,
-			Math.min(
-				MAX_STORED_LINE_BYTES,
-				Number.isFinite(opts.maxBytesPerStream)
-					? Math.floor(opts.maxBytesPerStream)
-					: MAX_STORED_LINE_BYTES,
-			),
-		);
+		const safeCap = (value: number, fallback: number): number =>
+			Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+		const maxBytesPerStream = safeCap(opts.maxBytesPerStream, DEFAULT_MAX_BYTES_PER_STREAM);
+		const maxLinesPerStream = safeCap(opts.maxLinesPerStream, DEFAULT_MAX_LINES_PER_STREAM);
+		const maxLineBytes = Math.max(1, Math.min(MAX_STORED_LINE_BYTES, maxBytesPerStream));
 		let batch: LineInput[] = [];
 		let truncated = false;
 		let killed = false;
@@ -369,8 +367,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			if (capped[stream]) return;
 			const size = Buffer.byteLength(text) + (hadNewline ? 1 : 0);
 			if (
-				byteCounts[stream] + size > opts.maxBytesPerStream ||
-				lineCounts[stream] >= opts.maxLinesPerStream
+				byteCounts[stream] + size > maxBytesPerStream ||
+				lineCounts[stream] >= maxLinesPerStream
 			) {
 				capped[stream] = true;
 				truncated = true;
@@ -407,7 +405,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				if (combinedBytes > maxLineBytes) {
 					const clipped =
 						prefix + clipUtf8(segment, Math.max(0, maxLineBytes - Buffer.byteLength(prefix)));
-					emitLine(stream, stripCr(clipped, nl !== -1), true, true);
+					emitLine(stream, stripCr(clipped, nl !== -1), nl !== -1, true);
 					partial[stream] = "";
 					if (nl === -1) {
 						lineClipped[stream] = true;
@@ -619,6 +617,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		child.stderr?.on("error", (error) => onStreamError("stderr", error));
 
 		child.on("error", (error) => {
+			if (finished) return;
 			spawnError = error;
 			emitLine("stderr", `[spawn error] ${error.message}`, true);
 			finish(-1);
