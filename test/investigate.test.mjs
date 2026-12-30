@@ -1001,3 +1001,87 @@ test("investigate shares one cumulative regex budget across every read_lines cal
 		cleanupDir(dir);
 	}
 });
+
+test("per-turn char budget floor never multiplies past the cumulative ceiling", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 50 }, (_, i) => `line ${i + 1} ${"x".repeat(30)}`), []);
+	try {
+		const totalBudget = 320; // contextWindow 256 -> floor(256 * 1.25) = 320
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { limit: 20 })] },
+			{ content: [toolBlock("r2", "read_lines", { limit: 20 })] },
+			{ content: [toolBlock("r3", "read_lines", { limit: 20 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 256 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Tiny budget", maxTurns: 8 },
+		);
+		const allResults = registry.calls[3].messagesSnapshot.filter((m) => m.role === "toolResult");
+		const cumulative = allResults.reduce((sum, r) => sum + r.content[0].text.length + 1, 0);
+		assert.ok(cumulative <= totalBudget, `cumulative tool-result chars ${cumulative} <= ${totalBudget}`);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a throwing boundContext on the error path does not mask the real failure or drop telemetry", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([
+			{ content: [textBlock("")], stopReason: "error", errorMessage: "provider boom" },
+		]);
+		const throwingBound = () => {
+			throw new Error("bounder broken");
+		};
+		await assert.rejects(
+			investigate(
+				{ db, config: makeConfig(), boundContext: throwingBound, model: registry.defaultModel, modelRegistry: registry },
+				{ call, question: "Fail" },
+			),
+			/provider boom/,
+		);
+	} finally {
+		db.close();
+	}
+	const { DatabaseSync } = await import("node:sqlite");
+	const check = new DatabaseSync(join(dir, "calls.sqlite"));
+	try {
+		const rows = check.prepare("SELECT error, mode FROM ephemeral_queries").all();
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].mode, "investigate");
+		assert.match(rows[0].error, /provider boom/);
+	} finally {
+		check.close();
+		cleanupDir(dir);
+	}
+});
+
+test("long stored lines stay identified in read_lines even with a tiny main bounder", async () => {
+	const { db, dir, call } = setupDb(["A".repeat(12000)], []);
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { limit: 1 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const tinyBound = (text) => boundContext(text, 2048);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext: tinyBound, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Long line" },
+		);
+		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		assert.match(toolResult.content[0].text, /^\[stdout:1\] /m, "line identity survives clipping");
+		assert.ok(!toolResult.content[0].text.startsWith("… [result clipped]"));
+		assert.equal(result.structuredContent.lines_provided, 1);
+		assert.equal(result.details.lineTextClipped, true);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

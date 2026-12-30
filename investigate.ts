@@ -301,7 +301,7 @@ function buildToolDescription(
 		"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
 		"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
 		"Initial stream/pattern/regex are defaults; read_lines may broaden or override them. " +
-		`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${turnCharBudget} characters across all results; ask for smaller ranges when truncated.`
+		`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${turnCharBudget} characters across all results (subject to the cumulative ceiling across all turns); ask for smaller ranges when truncated.`
 	);
 }
 
@@ -429,6 +429,7 @@ export async function investigate(
 	let stoppedAtMaxTurns = false;
 	let pendingToolCalls = 0;
 	let tokenLimitHit = false;
+	let charsUsedAllTurns = 0;
 
 	const record = (text: string, error?: string): void => {
 		const row: EphemeralQueryRecord = {
@@ -508,11 +509,17 @@ export async function investigate(
 				break;
 			}
 
+			// Per-turn floor cannot exceed the remaining cumulative budget, so the declared
+			// totalCharBudget is a real ceiling even for tiny context windows / high maxTurns.
+			const currentTurnCharBudget = Math.min(
+				turnCharBudget,
+				Math.max(0, totalCharBudget - charsUsedAllTurns),
+			);
 			let turnLinesUsed = 0;
 			let turnCharsUsed = 0;
 			let turnToolCallsUsed = 0;
 			const pushToolResult = (toolCallId: string, toolName: string, content: string, isError: boolean): void => {
-				const remaining = Math.max(0, turnCharBudget - turnCharsUsed - 1);
+				const remaining = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
 				const bounded = content.length > remaining ? content.slice(0, remaining) : content;
 				messages.push({
 					role: "toolResult",
@@ -523,13 +530,14 @@ export async function investigate(
 					timestamp: Date.now(),
 				});
 				turnCharsUsed += bounded.length + 1;
+				charsUsedAllTurns += bounded.length + 1;
 			};
 
 			for (const tc of toolCalls) {
 				turnToolCallsUsed++;
 				const toolCallId = tc?.id ?? "";
 				const toolName = typeof tc?.name === "string" ? tc.name : "";
-				const remainingChars = Math.max(0, turnCharBudget - turnCharsUsed - 1);
+				const remainingChars = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
 				if (
 					turnToolCallsUsed > maxToolCallsPerTurn ||
 					turnLinesUsed >= maxLinesPerTurn ||
@@ -537,7 +545,7 @@ export async function investigate(
 				) {
 					const detail =
 						`${BUDGET_EXHAUSTED_TEXT} (max ${maxToolCallsPerTurn} tool calls, ` +
-						`${maxLinesPerTurn} lines, ${turnCharBudget} chars per turn)`;
+						`${maxLinesPerTurn} lines, ${currentTurnCharBudget} chars remaining this turn)`;
 					pushToolResult(
 						toolCallId,
 						toolName,
@@ -620,17 +628,20 @@ export async function investigate(
 
 				let rendered = renderToolLines(
 					lineResult.lines,
-					Math.max(0, available - HEADER_RESERVE),
+					Math.max(0, Math.min(available, currentTurnCharBudget - turnCharsUsed - 1) - HEADER_RESERVE),
 				);
 				let header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
 				for (let pass = 0; pass < 3 && header.length + 1 + rendered.text.length > available; pass++) {
 					rendered = renderToolLines(
 						lineResult.lines,
-						Math.max(0, available - header.length - 1),
+						Math.max(0, Math.min(available, currentTurnCharBudget - turnCharsUsed - 1) - header.length - 1),
 					);
 					header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
 				}
-				const resultText = clipEphemeral([header, rendered.text].join("\n"), available);
+				const resultText = clipEphemeral(
+					[header, rendered.text].join("\n"),
+					Math.max(0, Math.min(available, currentTurnCharBudget - turnCharsUsed - 1)),
+				);
 				// Count only lines actually present in the delivered toolResult (final clip may drop more).
 				const deliveredLineCount = resultText.split("\n").filter((l) => NUMBERED_LINE_RE.test(l)).length;
 				const deliveredShown = rendered.shown.slice(0, deliveredLineCount);
@@ -662,7 +673,14 @@ export async function investigate(
 		}
 	} catch (err) {
 		const error = err instanceof Error ? err.message : String(err);
-		record(deps.boundContext(accumulatedText || finalAnswer), error);
+		// A throwing bounder must never mask the real failure or drop the telemetry row.
+		let safeText = accumulatedText || finalAnswer;
+		try {
+			safeText = deps.boundContext(safeText);
+		} catch {
+			safeText = safeText.slice(0, 2000);
+		}
+		record(safeText, error);
 		throw err;
 	}
 
