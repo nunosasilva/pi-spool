@@ -227,9 +227,11 @@ class ContextBounder {
 let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
 let loadedBounder: ContextBounder | undefined;
-/** In-flight spool-execute runs; shutdown defers closing the DB until they drain. */
+/** In-flight async tool executions; shutdown defers closing the DB until they drain. */
 let inFlightRuns = 0;
 let shutdownPending = false;
+/** session_start requests that arrived while shutdown was draining, replayed once closed. */
+const pendingSessionStarts: Array<() => void> = [];
 
 /** Recent storage failures for `/spool doctor`; newest last, capped at 10. */
 const MAX_RECENT_STORAGE_ERRORS = 10;
@@ -463,6 +465,14 @@ function closeLoadedDb(): void {
 		loadedConfig = undefined;
 		loadedBounder = undefined;
 		shutdownPending = false;
+	}
+	const queued = pendingSessionStarts.splice(0);
+	for (const start of queued) {
+		try {
+			start();
+		} catch (err) {
+			console.error(`pi-spool: deferred session_start failed: ${err instanceof Error ? err.message : String(err)}`);
+		}
 	}
 }
 
@@ -2531,10 +2541,18 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
-		const ready = safeEnsureState("session_start", ctx.cwd);
+	const runSessionStart = (
+		cwd?: string,
+		ui?: { notify?: (message: string, level?: string) => void },
+	): void => {
+		const ready = safeEnsureState("session_start", cwd);
 		if (ready.error) {
-			const config = loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd });
+			if (shutdownPending) {
+				// Lifecycle drain, not a storage failure: replay setup once the DB is closed.
+				pendingSessionStarts.push(() => runSessionStart(cwd, ui));
+				return;
+			}
+			const config = loadConfig({ agentDir: getAgentDir(), cwd });
 			const diagnosis = diagnoseStorage(undefined, recentStorageErrors, {
 				dbPath: config.dbPath,
 				openError: ready.error,
@@ -2542,7 +2560,7 @@ export default function (pi: ExtensionAPI) {
 			const notice = `${STORAGE_ERROR_BANNER}\n${ready.error}\n${formatDoctorSummary(diagnosis)}`;
 			console.error(`pi-spool: ${notice}`);
 			try {
-				ctx.ui?.notify(notice, "error");
+				ui?.notify?.(notice, "error");
 			} catch {
 				// Console error and the doctor ring still record the failure.
 			}
@@ -2553,6 +2571,10 @@ export default function (pi: ExtensionAPI) {
 		} catch (err) {
 			console.error(`pi-spool: session_start failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		runSessionStart(ctx.cwd, ctx.ui);
 	});
 
 	pi.on("session_shutdown", async () => {

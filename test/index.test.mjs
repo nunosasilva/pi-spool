@@ -3281,3 +3281,38 @@ test("session_shutdown defers DB close until spool-query LLM and spool-investiga
 		"shutdown lifecycle must not pollute the doctor ring",
 	);
 });
+
+test("session_start during shutdown drain defers tool setup without a false storage STOP", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'start drain\\n'", output_lines: 0 });
+	const id = run.details.id;
+	let release;
+	const gate = new Promise((resolve) => { release = resolve; });
+	const startCtx = makeCtx(env.pi, {
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => {
+				await gate;
+				return {
+					content: [{ type: "text", text: "answer" }],
+					usage: { input: 1, output: 1 },
+					provider: "local",
+					model: "active-model",
+					stopReason: "stop",
+				};
+			},
+		},
+	});
+	const pending = tools.get("spool-query").execute(
+		"call-start-drain", { id, question: "What?" }, undefined, () => {}, startCtx.ctx,
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, startCtx.ctx);
+	env.pi.setActiveTools(["bash", "read", "edit", "write"]);
+	for (const handler of handlers.get("session_start") ?? []) await handler({}, startCtx.ctx);
+	assert.equal(startCtx.notifications.length, 0, "no false STOP banner during drain");
+	release();
+	assert.equal((await pending).isError, undefined);
+	const active = env.getActiveTools();
+	assert.equal(active.includes("bash"), false, "deferred session_start applied the tool swap");
+	assert.equal(active.includes("spool-execute"), true);
+});
