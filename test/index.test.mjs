@@ -158,8 +158,8 @@ after(async () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-test("registers 4 tools and /spool command", () => {
-	assert.deepEqual([...tools.keys()], ["spool-execute", "spool-query", "spool-list", "spool-delete"]);
+test("registers 5 tools and /spool command", () => {
+	assert.deepEqual([...tools.keys()], ["spool-execute", "spool-query", "spool-list", "spool-delete", "spool-investigate"]);
 	assert.ok(commands.has("spool"));
 	for (const tool of tools.values()) {
 		assert.ok(tool.description);
@@ -173,11 +173,11 @@ test("registers 4 tools and /spool command", () => {
 	assert.match(execute.description, /expected_ec/);
 });
 
-test("session_start removes bash, preserves read/edit/write, and adds our 4 tools", async () => {
+test("session_start removes bash, preserves read/edit/write, and adds our 5 tools", async () => {
 	await fire("session_start");
 	const active = env.getActiveTools();
 	assert.equal(active.includes("bash"), false);
-	for (const name of ["read", "edit", "write", "spool-execute", "spool-query", "spool-list", "spool-delete"]) {
+	for (const name of ["read", "edit", "write", "spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"]) {
 		assert.ok(active.includes(name), `${name} should be active`);
 	}
 });
@@ -228,6 +228,80 @@ test("spool-execute returns a compact stub with ID and EC mismatch hint", async 
 	const capped = await callTool("spool-execute", { command: "true", timeout_ms: 600001 });
 	assert.equal(capped.isError, true);
 	assert.match(textOf(capped), /timeout_ms must be <= 600000/);
+});
+
+test("spool-execute stub reports line-labeled ranges in text and details.lineRanges", async () => {
+	const mixed = await callTool("spool-execute", {
+		command: "printf 'a\\nb\\nc\\nd\\n'; echo boom >&2",
+	});
+	assert.equal(mixed.isError, undefined);
+	assert.match(textOf(mixed), /lines: 5 total \(stdout 4 \[1-4\], stderr 1 \[5\]\); bytes: stdout \d+, stderr \d+/);
+	assert.deepEqual(mixed.details.lineRanges, {
+		totalLines: 5,
+		streams: {
+			stdout: { count: 4, ranges: [[1, 4]], omittedRanges: 0, firstLine: 1, lastLine: 4 },
+			stderr: { count: 1, ranges: [[5, 5]], omittedRanges: 0, firstLine: 5, lastLine: 5 },
+		},
+	});
+
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_INLINE_LINES = "5";
+	try {
+		const compact = await callTool("spool-execute", { command: "seq 1 40" });
+		assert.equal(compact.details.inline, false);
+		assert.match(textOf(compact), /lines: 40 total \(stdout 40 \[1-40\], stderr 0 \[\]\); bytes:/);
+		assert.deepEqual(compact.details.lineRanges.streams.stdout, {
+			count: 40, ranges: [[1, 40]], omittedRanges: 0, firstLine: 1, lastLine: 40,
+		});
+	} finally {
+		delete process.env.PI_SPOOL_INLINE_LINES;
+		await fire("session_shutdown");
+	}
+});
+
+test("spool-query deterministic header includes range summary and capped-range disclosure", async () => {
+	const run = await callTool("spool-execute", {
+		command: "printf 'a\\nb\\nc\\n'; echo err >&2",
+	});
+	const id = run.details.id;
+	const queried = await callTool("spool-query", { id, limit: 2 });
+	assert.equal(queried.isError, undefined);
+	assert.match(
+		textOf(queried).split("\n")[0],
+		new RegExp(`id: ${id}  ec: 0 \\(expected 0\\)  lines: 4 total \\(stdout 3 \\[1-3\\], stderr 1 \\[4\\]\\)`),
+	);
+	assert.deepEqual(queried.details.lineRanges, run.details.lineRanges);
+	assert.deepEqual(queried.structuredContent.lineRanges, run.details.lineRanges);
+
+	// Seed sparse per-stream line numbers so >10 ranges trigger capping and disclosure.
+	const seedDb = new dbModule.ToolCallsDB(dbPath);
+	const sparseId = "20260110_100000_000_sparse1";
+	try {
+		seedDb.createCall({
+			id: sparseId,
+			pi_session_id: "session-A",
+			cwd: dir,
+			command: "sparse seed",
+			expected_ec: 0,
+			purpose: "sparse-seed",
+			started_at: "2026-01-10T10:00:00.000Z",
+		});
+		const lines = [];
+		let seq = 1;
+		for (let i = 0; i < 30; i++) {
+			lines.push({ seq: seq++, stream: "stdout", line_no: 1 + i * 2, text: `out${i}` });
+			if (i < 15) lines.push({ seq: seq++, stream: "stderr", line_no: 2 + i * 2, text: `err${i}` });
+		}
+		seedDb.appendLines(sparseId, lines);
+	} finally {
+		seedDb.close();
+	}
+	const capped = await callTool("spool-query", { id: sparseId, limit: 3 });
+	const header = textOf(capped).split("\n")[0];
+	assert.match(header, /lines: 45 total \(stdout 30 \[.*\+6 more ranges \(first=1, last=45\)/);
+	assert.equal(capped.details.lineRanges.streams.stdout.omittedRanges, 6);
+	assert.equal(capped.details.lineRanges.streams.stdout.lastLine, 45);
+	assert.equal(capped.structuredContent.lineRanges.streams.stderr.omittedRanges, 5);
 });
 
 test("spool-query deterministic modes: lines, pattern, head, tail, offset, around, summary", async () => {
@@ -990,11 +1064,12 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 	assert.ok(schema, "query tool should declare outputSchema");
 	for (const key of [
 		"id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated",
-		"ephemeral", "answer", "regexFallback", "budgetExceeded", "inputTruncated",
+		"lineRanges", "ephemeral", "answer", "regexFallback", "budgetExceeded", "inputTruncated",
 	]) {
 		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
 	}
 	assert.ok(schema.required.includes("matched_line_nos"));
+	assert.equal(schema.required.includes("lineRanges"), false);
 	assert.equal(schema.required.includes("ephemeral"), false);
 	assert.equal(schema.required.includes("answer"), false);
 
@@ -1003,6 +1078,13 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 		purpose: "structured-query-seed",
 	});
 	const id = run.details.id;
+	const expectedRanges = {
+		totalLines: 5,
+		streams: {
+			stdout: { count: 5, ranges: [[1, 5]], omittedRanges: 0, firstLine: 1, lastLine: 5 },
+			stderr: { count: 0, ranges: [], omittedRanges: 0 },
+		},
+	};
 	const lines = await callTool("spool-query", { id, pattern: "ERROR" });
 	assert.deepEqual(lines.structuredContent, {
 		id,
@@ -1012,7 +1094,9 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 		matched: 2,
 		total: 5,
 		truncated: false,
+		lineRanges: expectedRanges,
 	});
+	assert.deepEqual(lines.details.lineRanges, expectedRanges);
 
 	const around = await callTool("spool-query", { id, mode: "around", pattern: "ERROR", around: 1 });
 	assert.deepEqual(around.structuredContent, {
@@ -1023,6 +1107,7 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 		matched: 2,
 		total: 5,
 		truncated: false,
+		lineRanges: expectedRanges,
 	});
 
 	const head = await callTool("spool-query", { id, mode: "head", limit: 2 });
@@ -1034,6 +1119,7 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 		matched: 5,
 		total: 5,
 		truncated: true,
+		lineRanges: expectedRanges,
 	});
 
 	const many = await callTool("spool-execute", { command: "seq 1 250", purpose: "structured-cap" });

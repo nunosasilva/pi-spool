@@ -1,0 +1,482 @@
+/** Bounded tool-using ephemeral LLM over a stored call's lines. */
+import { randomUUID } from "node:crypto";
+import type { Tool } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import type { ToolCallsConfig } from "./config.ts";
+import { MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
+import type { CallRecord, EphemeralQueryRecord, LineRecord } from "./types.ts";
+
+/** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
+export const INVESTIGATE_SYSTEM_PROMPT =
+	"You answer focused questions about captured shell command output. " +
+	"Use only the call metadata and numbered lines returned by the read_lines tool. " +
+	"Use read_lines to inspect numbered lines by range (start_line, end_line, limit), stream, or pattern (regex or literal), paging through large output across turns. " +
+	"Cite relevant [stream:line_no] lines, be concise, and stop as soon as you are confident. " +
+	"Never speculate about lines you have not seen.";
+
+export const investigateOutputSchema = Type.Object({
+	id: Type.String({ description: "Call ID" }),
+	mode: Type.String({ description: "Query mode (investigate)" }),
+	answer: Type.String({ description: "Final answer from the ephemeral LLM" }),
+	turns: Type.Integer({ description: "Number of ephemeral model turns used" }),
+	lines_provided: Type.Integer({ description: "Total stored lines shown to the ephemeral model" }),
+	ranges_shown: Type.Array(Type.String(), {
+		description: "Line ranges shown via read_lines, e.g. stdout:1-100",
+	}),
+	ephemeral: Type.Boolean({ description: "True when answered by an ephemeral LLM call" }),
+	regexFallback: Type.Optional(
+		Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" }),
+	),
+	budgetExceeded: Type.Optional(
+		Type.Boolean({ description: "True when the regex scan budget expired and results are partial" }),
+	),
+	inputTruncated: Type.Optional(
+		Type.Boolean({ description: "True when input was truncated before matching" }),
+	),
+});
+
+export interface InvestigateModel {
+	provider: string;
+	id: string;
+	contextWindow?: number;
+}
+
+export interface InvestigateDeps {
+	db: ToolCallsDB;
+	config: ToolCallsConfig;
+	boundContext: (text: string) => string;
+	model: InvestigateModel;
+	modelRegistry: {
+		streamSimple(model: any, context: any, options?: any): any;
+		find?(provider: string, id: string): any;
+	};
+	appendUsage?: (record: any) => void;
+	signal?: AbortSignal;
+}
+
+export interface InvestigateArgs {
+	call: CallRecord;
+	question: string;
+	stream?: "stdout" | "stderr" | "both";
+	pattern?: string;
+	regex?: boolean;
+	maxTurns?: number;
+	maxLinesPerTurn?: number;
+}
+
+export interface InvestigateResult {
+	text: string;
+	details: Record<string, unknown>;
+	structuredContent: Record<string, unknown>;
+}
+
+const COMMAND_CAP = 1000;
+const PURPOSE_CAP = 300;
+const QUESTION_CAP = 1000;
+const DEFAULT_MAX_TURNS = 4;
+const MAX_TURNS_CAP = 8;
+const DEFAULT_MAX_LINES_PER_TURN = 100;
+const MAX_LINES_PER_TURN_CAP = 200;
+const TOOL_RESULT_CHARS = 8192;
+const STREAMS = new Set(["stdout", "stderr", "both"]);
+
+interface DegradationFlags {
+	regexFallback?: boolean;
+	budgetExceeded?: boolean;
+	inputTruncated?: boolean;
+}
+
+function onlyTrueFlags(flags: DegradationFlags): DegradationFlags {
+	return {
+		...(flags.regexFallback ? { regexFallback: true } : {}),
+		...(flags.budgetExceeded ? { budgetExceeded: true } : {}),
+		...(flags.inputTruncated ? { inputTruncated: true } : {}),
+	};
+}
+
+function degradationNote(flags: DegradationFlags): string {
+	const notes: string[] = [];
+	if (flags.regexFallback) notes.push("invalid regex treated as literal substring");
+	if (flags.budgetExceeded) notes.push("regex budget exceeded — partial results");
+	if (flags.inputTruncated) notes.push("input truncated");
+	return notes.length ? `; ${notes.join("; ")}` : "";
+}
+
+function clipText(text: string, max: number): string {
+	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
+}
+
+function clamp(value: number | undefined, fallback: number, cap: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+	return Math.min(cap, Math.floor(value));
+}
+
+/** Ephemeral marker is mandatory even if config has an empty header or case-variant keys. */
+function forcedHeader(config: ToolCallsConfig): Record<string, string> {
+	const headers: Record<string, string> = {};
+	for (const [key, value] of Object.entries(config.ephemeralHeader ?? {})) {
+		if (key.toLowerCase() !== "x-session-ephemeral") headers[key] = value;
+	}
+	headers["x-session-ephemeral"] = "1";
+	return headers;
+}
+
+function resolveModel(deps: InvestigateDeps): InvestigateModel {
+	const spec = deps.config.ephemeralModel;
+	if (spec) {
+		const slash = spec.indexOf("/");
+		if (slash > 0) {
+			const found = deps.modelRegistry.find?.(spec.slice(0, slash), spec.slice(slash + 1));
+			if (found) return found;
+		} else if (deps.model) {
+			const found = deps.modelRegistry.find?.(deps.model.provider, spec);
+			if (found) return found;
+		}
+		throw new Error(`Configured ephemeral model not found: ${spec}`);
+	}
+	if (deps.model) return deps.model;
+	throw new Error("No active model available for ephemeral investigate");
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+		return value as Record<string, unknown>;
+	}
+	return undefined;
+}
+
+function parseToolArgs(raw: unknown): Record<string, unknown> {
+	if (typeof raw === "string") {
+		try {
+			return asRecord(JSON.parse(raw)) ?? {};
+		} catch {
+			return {};
+		}
+	}
+	return asRecord(raw) ?? {};
+}
+
+function isPositiveInt(value: unknown): boolean {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+/** Compact range labels for the exact lines actually provided, e.g. stdout:1-100. */
+export function formatRanges(lines: LineRecord[]): string[] {
+	const ranges: string[] = [];
+	let current: { stream: string; start: number; end: number } | undefined;
+	for (const line of lines) {
+		if (current && current.stream === line.stream && line.line_no === current.end + 1) {
+			current.end = line.line_no;
+		} else {
+			if (current) ranges.push(`${current.stream}:${current.start}-${current.end}`);
+			current = { stream: line.stream, start: line.line_no, end: line.line_no };
+		}
+	}
+	if (current) ranges.push(`${current.stream}:${current.start}-${current.end}`);
+	return ranges;
+}
+
+function renderToolLines(
+	lines: LineRecord[],
+	boundContext: (text: string) => string,
+	budget: number,
+): { text: string; shown: LineRecord[]; charClipped: boolean } {
+	const rendered: string[] = [];
+	const shown: LineRecord[] = [];
+	let chars = 0;
+	let charClipped = false;
+	for (const line of lines) {
+		const formatted = boundContext(`[${line.stream}:${line.line_no}] ${line.text}`);
+		const cost = formatted.length + (rendered.length > 0 ? 1 : 0);
+		if (rendered.length > 0 && chars + cost > budget) {
+			charClipped = true;
+			break;
+		}
+		if (rendered.length === 0 && formatted.length > budget) {
+			const suffix = "… [clip]";
+			rendered.push(`${formatted.slice(0, Math.max(0, budget - suffix.length))}${suffix}`);
+			shown.push(line);
+			charClipped = true;
+			break;
+		}
+		rendered.push(formatted);
+		shown.push(line);
+		chars += cost;
+	}
+	return { text: rendered.join("\n"), shown, charClipped };
+}
+
+function extractText(response: any): string {
+	if (!response || !Array.isArray(response.content)) return "";
+	return response.content
+		.filter((part: any) => part?.type === "text" && typeof part.text === "string")
+		.map((part: any) => part.text as string)
+		.join("\n");
+}
+
+function extractToolCalls(response: any): any[] {
+	if (!response || !Array.isArray(response.content)) return [];
+	return response.content.filter((part: any) => part?.type === "toolCall");
+}
+
+/**
+ * Answer a question about a stored call using an ephemeral model restricted to one read-only
+ * `read_lines` tool. Never sends the full output in one prompt and never mutates main context.
+ */
+export async function investigate(
+	deps: InvestigateDeps,
+	args: InvestigateArgs,
+): Promise<InvestigateResult> {
+	const maxTurns = clamp(args.maxTurns, DEFAULT_MAX_TURNS, MAX_TURNS_CAP);
+	const maxLinesPerTurn = clamp(args.maxLinesPerTurn, DEFAULT_MAX_LINES_PER_TURN, MAX_LINES_PER_TURN_CAP);
+	const headers = forcedHeader(deps.config);
+	let model: InvestigateModel;
+	let modelLabel = "unknown";
+	const { call, question } = args;
+
+	const tool: Tool = {
+		name: "read_lines",
+		description:
+			"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
+			"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
+			"Each response is bounded; ask for smaller ranges when truncated.",
+		parameters: Type.Object({
+			start_line: Type.Optional(
+				Type.Integer({ minimum: 1, description: "First per-stream line number to include" }),
+			),
+			end_line: Type.Optional(
+				Type.Integer({ minimum: 1, description: "Last per-stream line number to include" }),
+			),
+			stream: Type.Optional(
+				Type.Union(
+					[
+						Type.Literal("stdout"),
+						Type.Literal("stderr"),
+						Type.Literal("both"),
+					],
+					{ description: "Output stream to read (default: both)" },
+				),
+			),
+			pattern: Type.Optional(
+				Type.String({ description: "Case-insensitive regex or substring filter" }),
+			),
+			regex: Type.Optional(
+				Type.Boolean({ description: "Interpret pattern as regex (true) or literal substring (false)" }),
+			),
+			limit: Type.Optional(
+				Type.Integer({
+					minimum: 1,
+					maximum: maxLinesPerTurn,
+					description: `Maximum lines to return (capped at ${maxLinesPerTurn})`,
+				}),
+			),
+		}),
+	};
+	const tools: Tool[] = [tool];
+
+	const metadata = [
+		`call_id: ${call.id}`,
+		`purpose: ${clipText(call.purpose ?? "", PURPOSE_CAP)}`,
+		`command: ${clipText(call.command ?? "", COMMAND_CAP)}`,
+		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
+		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
+	];
+	if (args.stream) metadata.push(`stream_filter: ${args.stream}`);
+	if (args.pattern) metadata.push(`pattern_filter: ${clipText(args.pattern, 200)}`);
+	if (args.regex !== undefined) metadata.push(`regex_filter: ${args.regex}`);
+	if (call.truncated) metadata.push("output_capped: true");
+	metadata.push(`question: ${clipText(question, QUESTION_CAP)}`);
+	const initialContent = metadata.join("\n");
+
+	const messages: any[] = [{ role: "user", content: initialContent }];
+	const rangesShown: string[] = [];
+	const flags: DegradationFlags = {};
+	let linesProvided = 0;
+	let turns = 0;
+	let finalAnswer = "";
+	let stoppedAtMaxTurns = false;
+
+	const record = (text: string, error?: string): void => {
+		const row: EphemeralQueryRecord = {
+			id: randomUUID(),
+			call_id: call.id,
+			pi_session_id: call.pi_session_id,
+			question,
+			mode: "investigate",
+			model: modelLabel,
+			lines_provided: linesProvided,
+			header_sent: JSON.stringify(headers),
+			created_at: new Date().toISOString(),
+			response_chars: text.length,
+			...(error ? { error } : {}),
+		};
+		try {
+			deps.db.recordEphemeralQuery(row);
+		} catch {
+			// Telemetry must never break an ephemeral answer.
+		}
+	};
+
+	try {
+		model = resolveModel(deps);
+		modelLabel = `${model.provider}/${model.id}`;
+		for (let turn = 1; turn <= maxTurns; turn++) {
+			turns = turn;
+			const response = await deps.modelRegistry.streamSimple(
+				model,
+				{ systemPrompt: INVESTIGATE_SYSTEM_PROMPT, messages, tools },
+				{ headers, signal: deps.signal, maxTokens: deps.config.ephemeralMaxTokens },
+			).result();
+
+			deps.appendUsage?.({
+				kind: "ephemeral",
+				provider: response?.provider ?? model.provider,
+				model: response?.model ?? model.id,
+				usage: response?.usage,
+				note: "pi-spool investigate",
+			});
+
+			const stopReason = response?.stopReason;
+			if (stopReason === "error" || stopReason === "aborted" || response?.errorMessage) {
+				const detail =
+					response?.errorMessage ||
+					(stopReason === "aborted"
+						? "model stopped with aborted"
+						: `model stopped with ${stopReason ?? "error"}`);
+				throw new Error(`ephemeral investigate failed: ${detail}`);
+			}
+
+			const text = extractText(response);
+			const toolCalls = extractToolCalls(response);
+			messages.push(
+				response?.role === "assistant"
+					? response
+					: { role: "assistant", content: response?.content ?? [], timestamp: Date.now() },
+			);
+
+			if (toolCalls.length === 0) {
+				finalAnswer = text;
+				break;
+			}
+
+			for (const tc of toolCalls) {
+				const toolCallId = tc?.id ?? "";
+				const toolName = typeof tc?.name === "string" ? tc.name : "";
+				let resultText = "";
+				let isError = false;
+				if (toolName !== "read_lines") {
+					isError = true;
+					resultText = deps.boundContext(
+						`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`,
+					);
+				} else {
+					const params = parseToolArgs(tc?.arguments);
+					const startLine = params.start_line;
+					const endLine = params.end_line;
+					const stream = params.stream ?? args.stream;
+					const pattern = params.pattern ?? args.pattern;
+					const regex = params.regex ?? args.regex;
+					const requestedLimit = params.limit;
+					const invalid: string[] = [];
+					if (startLine !== undefined && !isPositiveInt(startLine)) invalid.push("start_line");
+					if (endLine !== undefined && !isPositiveInt(endLine)) invalid.push("end_line");
+					if (stream !== undefined && (typeof stream !== "string" || !STREAMS.has(stream))) {
+						invalid.push("stream");
+					}
+					if (pattern !== undefined && typeof pattern !== "string") invalid.push("pattern");
+					if (typeof pattern === "string" && pattern.length > MAX_PATTERN_CHARS) {
+						invalid.push(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
+					}
+					if (regex !== undefined && typeof regex !== "boolean") invalid.push("regex");
+					if (requestedLimit !== undefined && !isPositiveInt(requestedLimit)) invalid.push("limit");
+					if (tc?.argumentsError) invalid.push(String(tc.argumentsError));
+
+					if (invalid.length > 0) {
+						isError = true;
+						resultText = deps.boundContext(`Invalid read_lines arguments: ${invalid.join(", ")}`);
+					} else {
+						const limit = Math.min(
+							requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number),
+							maxLinesPerTurn,
+						);
+						const lineResult = deps.db.getLines(call.id, {
+							stream: stream as "stdout" | "stderr" | "both" | undefined,
+							pattern: pattern as string | undefined,
+							regex: regex as boolean | undefined,
+							start_line: startLine as number | undefined,
+							end_line: endLine as number | undefined,
+							limit,
+						});
+						const turnFlags: DegradationFlags = {
+							regexFallback: lineResult.regexFallback,
+							budgetExceeded: lineResult.budgetExceeded,
+							inputTruncated: lineResult.inputTruncated,
+						};
+						if (lineResult.regexFallback) flags.regexFallback = true;
+						if (lineResult.budgetExceeded) flags.budgetExceeded = true;
+						if (lineResult.inputTruncated) flags.inputTruncated = true;
+
+						const preliminaryHeader =
+							`showing up to ${limit} lines (${lineResult.matched_count} matched, ${lineResult.total_lines} stored)` +
+							(lineResult.truncated ? "; more lines available" : "") +
+							degradationNote(onlyTrueFlags(turnFlags));
+						const bodyBudget = Math.max(0, TOOL_RESULT_CHARS - preliminaryHeader.length - 1);
+						const rendered = renderToolLines(lineResult.lines, deps.boundContext, bodyBudget);
+						const header =
+							`showing ${rendered.shown.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} stored)` +
+							(rendered.charClipped ? "; line text clipped" : "") +
+							(lineResult.truncated ? "; more lines available" : "") +
+							degradationNote(onlyTrueFlags(turnFlags));
+						resultText = deps.boundContext([header, rendered.text].join("\n"));
+						linesProvided += rendered.shown.length;
+						rangesShown.push(...formatRanges(rendered.shown));
+					}
+				}
+				messages.push({
+					role: "toolResult",
+					toolCallId,
+					toolName,
+					content: [{ type: "text", text: resultText }],
+					isError,
+					timestamp: Date.now(),
+				});
+			}
+
+			if (turn === maxTurns) stoppedAtMaxTurns = true;
+		}
+	} catch (err) {
+		const error = err instanceof Error ? err.message : String(err);
+		record(deps.boundContext(finalAnswer), error);
+		throw err;
+	}
+
+	if (stoppedAtMaxTurns) {
+		finalAnswer = finalAnswer.trimEnd()
+			? `${finalAnswer.trimEnd()}; stopped at max turns (${turns})`
+			: `(no final answer); stopped at max turns (${turns})`;
+	}
+
+	const text = deps.boundContext(finalAnswer);
+	record(text);
+	const flagsOut = onlyTrueFlags(flags);
+	const details = {
+		id: call.id,
+		mode: "investigate",
+		turns,
+		linesProvided,
+		rangesShown,
+		ephemeral: true,
+		...flagsOut,
+	};
+	const structuredContent = {
+		id: call.id,
+		mode: "investigate",
+		answer: text,
+		turns,
+		lines_provided: linesProvided,
+		ranges_shown: rangesShown,
+		ephemeral: true,
+		...flagsOut,
+	};
+	return { text, details, structuredContent };
+}

@@ -5,7 +5,7 @@ Guidance for agents working in this repository. Read `CONTRACT.md` before touchi
 ## What this is
 
 `pi-spool` is a Pi extension that replaces the built-in `bash` tool with a SQLite-backed
-`spool-execute` tool plus `spool-query`, `spool-list`, and `spool-delete`. Full command output is
+`spool-execute` tool plus `spool-query`, `spool-investigate`, `spool-list`, and `spool-delete`. Full command output is
 stored line-by-line in SQLite; the main session only sees a compact stub with a call ID. Details can
 be retrieved later either deterministically (grep-like filters, line ranges) or through an ephemeral
 LLM call sent with the `x-session-ephemeral: 1` HTTP header, using the exact active model but almost
@@ -20,7 +20,9 @@ zero context.
 | `config.ts` | Config loading (env > project > global > defaults, with legacy fallbacks) |
 | `db.ts` | SQLite schema and queries (`node:sqlite`) |
 | `runner.ts` | Command spawning, streaming line capture, timeouts, ID generation |
-| `query.ts` | Deterministic line selection + ephemeral LLM query |
+| `query.ts` | Deterministic line selection + single-turn ephemeral LLM query |
+| `investigate.ts` | Bounded multi-turn ephemeral LLM with read-only `read_lines` over stored lines |
+| `safe-regex.ts` | Hybrid native-RegExp screen + linear-time Thompson NFA fallback |
 | `index.ts` | Extension entry: tool registration, session-start tool swap, `/spool` command |
 | `test/` | `node --test` suite (jiti loads TS from newest Pi release, see below) |
 

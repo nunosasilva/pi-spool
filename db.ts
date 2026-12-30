@@ -118,6 +118,58 @@ export function createRegexBudget(timeoutMs: number): RegexBudget {
 	return { deadlineMs: Date.now() + timeoutMs, calls: 0 };
 }
 
+/** Contiguous line-number coverage per stream, with anchors when ranges are capped. */
+export interface StreamRangeSummary {
+	totalLines: number;
+	streams: {
+		stdout: { count: number; ranges: Array<[number, number]>; omittedRanges: number; firstLine?: number; lastLine?: number };
+		stderr: { count: number; ranges: Array<[number, number]>; omittedRanges: number; firstLine?: number; lastLine?: number };
+	};
+}
+
+type StreamRangeInfo = StreamRangeSummary["streams"]["stdout"];
+const RANGE_NAMES = ["stdout", "stderr"] as const;
+const MAX_RANGE_SUMMARY_CHARS = 240;
+
+/** Compact one-line rendering of a StreamRangeSummary, disclosing any capped ranges. */
+export function formatRangeSummary(summary: StreamRangeSummary): string {
+	const shown = RANGE_NAMES.map((name) => [...summary.streams[name].ranges]);
+	const hidden = RANGE_NAMES.map((name) => summary.streams[name].omittedRanges);
+	let withAnchors = true;
+	const assemble = (): string =>
+		`lines: ${summary.totalLines} total (` +
+		RANGE_NAMES.map((name, i) => {
+			const info = summary.streams[name];
+			const items = shown[i].map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`));
+			if (hidden[i] > 0) {
+				const anchors = withAnchors && info.firstLine !== undefined && info.lastLine !== undefined
+					? ` (first=${info.firstLine}, last=${info.lastLine})`
+					: "";
+				items.push(`+${hidden[i]} more ranges${anchors}`);
+			}
+			return `${name} ${info.count} [${items.join(", ")}]`;
+		}).join(", ") +
+		")";
+	let text = assemble();
+	while (text.length > MAX_RANGE_SUMMARY_CHARS) {
+		// Prefer dropping tail ranges from the stream showing the most ranges, disclosing them as omitted.
+		let idx = -1;
+		for (let i = 0; i < RANGE_NAMES.length; i++) {
+			if (shown[i].length > 0 && (idx === -1 || shown[i].length > shown[idx].length)) idx = i;
+		}
+		if (idx === -1) {
+			if (!withAnchors) break;
+			withAnchors = false;
+			text = assemble();
+			continue;
+		}
+		shown[idx].pop();
+		hidden[idx]++;
+		text = assemble();
+	}
+	return text.length <= MAX_RANGE_SUMMARY_CHARS ? text : `${text.slice(0, MAX_RANGE_SUMMARY_CHARS - 1)}…`;
+}
+
 function normalizeCap(value: number | undefined, fallback: number): number {
 	return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
@@ -574,6 +626,64 @@ export class ToolCallsDB {
 			budgetExceeded,
 			inputTruncated: false,
 		};
+	}
+
+	/**
+	 * Group a call's lines into contiguous global 1-based [start, end] position ranges per stream
+	 * in arrival (`seq`) order, so the summary shows where stdout and stderr interleaved.
+	 * Caps at `maxRanges` ranges per stream and reports `omittedRanges` plus first/last global
+	 * position anchors so truncation can be disclosed truthfully. Note: these positions are global
+	 * arrival positions, whereas `query` result labels `[stream:line_no]` use per-stream numbers.
+	 */
+	getStreamRanges(callIdOrPrefix: string, maxRanges = 10): StreamRangeSummary {
+		const summary: StreamRangeSummary = {
+			totalLines: 0,
+			streams: {
+				stdout: { count: 0, ranges: [], omittedRanges: 0 },
+				stderr: { count: 0, ranges: [], omittedRanges: 0 },
+			},
+		};
+		const call = this.getCall(callIdOrPrefix);
+		if (!call) return summary;
+		const cap = Number.isFinite(maxRanges) ? Math.max(0, Math.floor(maxRanges)) : 10;
+		const acc: Record<(typeof RANGE_NAMES)[number], {
+			info: StreamRangeInfo;
+			shown: Array<[number, number]>;
+			rangeCount: number;
+			lastEnd?: number;
+		}> = {
+			stdout: { info: summary.streams.stdout, shown: [], rangeCount: 0 },
+			stderr: { info: summary.streams.stderr, shown: [], rangeCount: 0 },
+		};
+		const stmt = this.db.prepare(
+			"SELECT stream FROM lines WHERE call_id = ? ORDER BY seq ASC, id ASC",
+		);
+		let pos = 0;
+		for (const row of stmt.iterate(call.id) as Iterable<{ stream: string }>) {
+			pos++;
+			const state = acc[row.stream as (typeof RANGE_NAMES)[number]];
+			if (!state) continue;
+			const { info } = state;
+			info.count++;
+			summary.totalLines++;
+			if (info.firstLine === undefined) info.firstLine = pos;
+			info.lastLine = pos;
+			if (state.lastEnd !== undefined && state.lastEnd + 1 === pos) {
+				if (state.shown.length > 0 && state.rangeCount <= cap) {
+					state.shown[state.shown.length - 1][1] = pos;
+				}
+			} else {
+				state.rangeCount++;
+				if (state.shown.length < cap) state.shown.push([pos, pos]);
+			}
+			state.lastEnd = pos;
+		}
+		for (const name of RANGE_NAMES) {
+			const state = acc[name];
+			state.info.ranges = state.shown;
+			state.info.omittedRanges = state.rangeCount - state.shown.length;
+		}
+		return summary;
 	}
 
 	/**

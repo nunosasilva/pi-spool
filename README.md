@@ -1,11 +1,12 @@
 # pi-spool
 
-SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tools:
+SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools:
 
 | Tool | Purpose |
 |---|---|
 | `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
-| `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers (and the LLM `answer` text) for codemode scripts |
+| `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, and the LLM `answer` text for codemode scripts |
+| `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns/lines per turn, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory |
 | `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
 

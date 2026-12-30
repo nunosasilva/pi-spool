@@ -6,11 +6,13 @@ import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import {
 	createRegexBudget,
+	formatRangeSummary,
 	LIST_REGEX_SCAN_BUDGET_MS,
 	makePatternMatcher,
 	MAX_PATTERN_CHARS,
 	REGEX_BUDGET_ERROR,
 	ToolCallsDB,
+	type StreamRangeSummary,
 } from "./db.ts";
 import {
 	formatLines,
@@ -19,10 +21,11 @@ import {
 	type ModelRegistryLike,
 	type QueryLlmContext,
 } from "./query.ts";
+import { investigate, investigateOutputSchema } from "./investigate.ts";
 import { generateCallId, runCommand } from "./runner.ts";
 import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
-const OUR_TOOLS = ["spool-execute", "spool-query", "spool-list", "spool-delete"] as const;
+const OUR_TOOLS = ["spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_LINE_CHARS = 8 * 1024;
 const MIN_CONTEXT_CHARS = 2048;
@@ -274,7 +277,7 @@ function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
 }
 
 const QUERY_MENU =
-	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm)';
+	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm); for large/unfamiliar output use spool-investigate (paged ephemeral LLM with read_lines)';
 const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
 const inlineHint = (): string =>
 	`Hint: output is already shown above; call spool-query with this id later only if you need: ${QUERY_MENU}.`;
@@ -590,6 +593,16 @@ const queryParameters = Type.Object({
 	),
 });
 
+const streamRangeOutputSchema = Type.Object({
+	count: Type.Integer({ description: "Number of lines in this stream" }),
+	ranges: Type.Array(Type.Array(Type.Integer()), {
+		description: "Contiguous [start, end] per-stream line-number ranges (capped)",
+	}),
+	omittedRanges: Type.Integer({ description: "Number of additional ranges omitted by the cap" }),
+	firstLine: Type.Optional(Type.Integer({ description: "First stored line number in this stream" })),
+	lastLine: Type.Optional(Type.Integer({ description: "Last stored line number in this stream" })),
+});
+
 /** Machine-readable query result for codemode scripts (Pi passes structuredContent instead of text). */
 const queryOutputSchema = Type.Object({
 	id: Type.String({ description: "Call ID" }),
@@ -603,6 +616,12 @@ const queryOutputSchema = Type.Object({
 	matched: Type.Integer({ description: "Number of matched lines (lines provided in llm mode)" }),
 	total: Type.Integer({ description: "Total stored lines" }),
 	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
+	lineRanges: Type.Optional(
+		Type.Object({
+			totalLines: Type.Integer({ description: "Total stored lines across both streams" }),
+			streams: Type.Object({ stdout: streamRangeOutputSchema, stderr: streamRangeOutputSchema }),
+		}),
+	),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
 	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
@@ -1002,6 +1021,7 @@ export default function (pi: ExtensionAPI) {
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
 				const preview = Math.min(Math.max(0, config.previewLines), 50);
+				const lineRanges: StreamRangeSummary = db.getStreamRanges(id);
 				const rawInlineEligible =
 					dbErrorMessage === undefined &&
 					!run.truncated &&
@@ -1011,7 +1031,7 @@ export default function (pi: ExtensionAPI) {
 				const parts = [
 					`id: ${run.id}`,
 					`ec: ${run.actualEc ?? "?"} (expected ${run.expectedEc}) ${run.matched ? "OK" : "MISMATCH"}`,
-					`lines: stdout ${run.stdoutLines}, stderr ${run.stderrLines}; bytes: stdout ${run.stdoutBytes}, stderr ${run.stderrBytes}`,
+					`${formatRangeSummary(lineRanges)}; bytes: stdout ${run.stdoutBytes}, stderr ${run.stderrBytes}`,
 					`duration: ${run.durationMs}ms${run.truncated ? "; truncated" : ""}${run.killed ? "; killed" : ""}${run.timedOut ? "; timed out" : ""}`,
 				];
 				const inlineBody = rawInlineEligible
@@ -1090,6 +1110,7 @@ export default function (pi: ExtensionAPI) {
 					stderrLines: run.stderrLines,
 					stdoutBytes: run.stdoutBytes,
 					stderrBytes: run.stderrBytes,
+					lineRanges,
 					truncated: run.truncated,
 					killed: run.killed,
 					timedOut: run.timedOut,
@@ -1169,6 +1190,7 @@ export default function (pi: ExtensionAPI) {
 					});
 					const llmFlags = degradationFlags(answer);
 					const llmDegradation = degradationNote(llmFlags);
+					const lineRanges = db.getStreamRanges(resolved.id);
 					return textResult(
 						bounder.boundContext(
 							[
@@ -1182,6 +1204,7 @@ export default function (pi: ExtensionAPI) {
 							model: answer.model,
 							linesProvided: answer.linesProvided,
 							selectionNote: answer.selectionNote,
+							lineRanges,
 							ephemeral: true,
 							...llmFlags,
 						},
@@ -1193,6 +1216,7 @@ export default function (pi: ExtensionAPI) {
 							matched: answer.linesProvided,
 							total: resolved.stdout_lines + resolved.stderr_lines,
 							truncated: answer.linesProvided < resolved.stdout_lines + resolved.stderr_lines,
+							lineRanges,
 							ephemeral: true,
 							answer: answer.text,
 							...llmFlags,
@@ -1206,7 +1230,8 @@ export default function (pi: ExtensionAPI) {
 				if (!call) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
 				const mode = params.mode ?? "lines";
 				const hint = `Hint: on id "${call.id}", spool-query also supports: ${QUERY_MENU}.`;
-				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
+				const lineRanges = db.getStreamRanges(call.id);
+				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  ${formatRangeSummary(lineRanges)}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
 				const headerWith = (policy: string) => [headerId, policy].join("\n");
@@ -1257,6 +1282,7 @@ export default function (pi: ExtensionAPI) {
 						total: result.total_lines,
 						truncated,
 						displayClipped,
+						lineRanges,
 						...resultFlags,
 					},
 					{
@@ -1267,6 +1293,7 @@ export default function (pi: ExtensionAPI) {
 						matched: result.matched_count,
 						total: result.total_lines,
 						truncated,
+						lineRanges,
 						...resultFlags,
 					},
 				);
@@ -1418,6 +1445,78 @@ export default function (pi: ExtensionAPI) {
 				);
 			} catch (err) {
 				return errorResult(bounder.boundContext(`spool-delete refused: ${err instanceof Error ? err.message : String(err)}`));
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "spool-investigate",
+		label: "spool-investigate (ephemeral agent)",
+		description:
+			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM. The ephemeral model can only call read_lines over this call's stored stdout/stderr lines (no shell, no files, no main-session context); every request carries x-session-ephemeral: 1.",
+		promptSnippet:
+			"Paged ephemeral LLM over stored output: read_lines tool, bounded turns, no shell/tools or main context",
+		promptGuidelines: [
+			"Use spool-investigate for large or unfamiliar stored output when deterministic spool-query modes are not enough; it pages through numbered lines with a bounded read_lines tool instead of loading everything into your context.",
+			"Prefer deterministic spool-query modes (especially errors, pattern, around) when you already know what to look for.",
+		],
+		parameters: Type.Object({
+			id: Type.String({ description: "Call ID or unique prefix returned by spool-execute or spool-list" }),
+			question: Type.String({ description: "Question for the ephemeral LLM to answer from stored lines" }),
+			stream: Type.Optional(
+				Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
+					description: "Restrict read_lines to one stream (default both)",
+				}),
+			),
+			pattern: Type.Optional(Type.String({ description: "Optional regex/substring prefilter for read_lines" })),
+			regex: Type.Optional(Type.Boolean({ description: "Regex match (false forces literal substring)" })),
+			max_turns: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 8, description: "Max ephemeral LLM turns (default 4, max 8)" }),
+			),
+			max_lines_per_turn: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 200, description: "Max lines per read_lines call (default 100, max 200)" }),
+			),
+		}),
+		outputSchema: investigateOutputSchema,
+		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+			const ready = safeEnsureState("spool-investigate", ctx.cwd);
+			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			const { config, db, bounder } = ready.state;
+			try {
+				const call = db.getCall(params.id);
+				if (!call) return errorResult(`Call not found: ${params.id}`);
+				const answer = await investigate(
+					{
+						db,
+						config,
+						boundContext: (text) => bounder.boundContext(text),
+						model: ctx.model as { provider: string; id: string; contextWindow?: number },
+						modelRegistry: ctx.modelRegistry,
+						appendUsage: (record) => pi.appendUsage(record),
+						signal: signal ?? ctx.signal,
+					},
+					{
+						call,
+						question: params.question,
+						stream: params.stream,
+						pattern: params.pattern,
+						regex: params.regex,
+						maxTurns: params.max_turns,
+						maxLinesPerTurn: params.max_lines_per_turn,
+					},
+				);
+				const headerParts = [
+					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})`,
+					formatRangeSummary(db.getStreamRanges(call.id)),
+					`ephemeral investigate: ${answer.details.turns} turns, ${answer.details.linesProvided} lines provided (no shell/tools; main context unchanged)`,
+				];
+				return textResult(
+					bounder.boundContext([...headerParts, answer.text].join("\n")),
+					answer.details,
+					answer.structuredContent,
+				);
+			} catch (err) {
+				return errorResult(bounder.boundContext(`spool-investigate failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});

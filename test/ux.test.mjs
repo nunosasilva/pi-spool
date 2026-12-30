@@ -1091,3 +1091,27 @@ test("LLM budget expiry and spool-list degradation stay loudly disclosed within 
 		Date.now = realNow;
 	}
 });
+
+test("line-labeled range summary stays compact and bounded in stub and header", async () => {
+	const stub = await callTool("spool-execute", { command: "seq 1 1200" });
+	assert.equal(stub.details.inline, false);
+	assertBoundedResult(textOf(stub));
+	assert.match(textOf(stub), /lines: 1200 total \(stdout 1200 \[1-1200\], stderr 0 \[\]\); bytes:/);
+	assert.equal(stub.details.lineRanges.streams.stdout.omittedRanges, 0);
+
+	const header = await callTool("spool-query", { id: stub.details.id, limit: 5 });
+	assertBoundedResult(textOf(header));
+	assert.match(textOf(header).split("\n")[0], /lines: 1200 total \(stdout 1200 \[1-1200\], stderr 0 \[\]\)/);
+
+	// Pathological range counts must not blow up the main-context line or hide truncation.
+	const ranges = Array.from({ length: 300 }, (_, i) => [100000 + i * 2, 100000 + i * 2]);
+	const pathological = dbModule.formatRangeSummary({
+		totalLines: 600,
+		streams: {
+			stdout: { count: 300, ranges: ranges.slice(0, 10), omittedRanges: 290, firstLine: 100000, lastLine: 159998 },
+			stderr: { count: 300, ranges: ranges.slice(0, 10), omittedRanges: 290, firstLine: 100001, lastLine: 159999 },
+		},
+	});
+	assert.ok(pathological.length <= 240, `range summary too long: ${pathological.length}`);
+	assert.match(pathological, /more ranges/);
+});
