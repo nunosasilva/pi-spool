@@ -1364,5 +1364,12 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		assert.match(doc, /mode: "exists"/, `${label} should document exists mode`);
 		assert.match(doc, /count\?: number/, `${label} should document count in outputSchema`);
 		assert.match(doc, /exists\?: boolean/, `${label} should document exists in outputSchema`);
+		assert.match(doc, /SPOOL STORAGE ERROR — STOP AND REPORT TO USER/, `${label} should document the storage STOP banner`);
+		assert.match(doc, /do NOT re-run side-effecting commands/, `${label} should forbid blind retries`);
+		assert.match(doc, /Doctor \(auto\):/, `${label} should document the embedded auto-diagnosis`);
+		assert.match(doc, /\/spool doctor/, `${label} should document /spool doctor`);
+		assert.match(doc, /10-entry ring|capped at 10/, `${label} should document the recent-error ring cap`);
 	}
+	const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
+	assert.match(agents, /\| `doctor\.ts` \|/, "AGENTS.md layout should include doctor.ts");
 });

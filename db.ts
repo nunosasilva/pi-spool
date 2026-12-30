@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync, statfsSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -957,6 +957,56 @@ export class ToolCallsDB {
 			ephemeral_queries: count("ephemeral_queries"),
 			dbPath: this.dbPath,
 		};
+	}
+
+	/** Read-only PRAGMA quick_check result (first value), never throws. */
+	quickCheck(): string {
+		try {
+			const row = this.db.prepare("PRAGMA quick_check").get() as Record<string, unknown> | undefined;
+			const first = row ? Object.values(row)[0] : undefined;
+			return first === undefined ? "unavailable: empty result" : String(first);
+		} catch (err) {
+			return `unavailable: ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
+
+	/** Read-only PRAGMA integrity_check result (first value), never throws. */
+	integrityCheck(): string {
+		try {
+			const row = this.db.prepare("PRAGMA integrity_check").get() as Record<string, unknown> | undefined;
+			const first = row ? Object.values(row)[0] : undefined;
+			return first === undefined ? "unavailable: empty result" : String(first);
+		} catch (err) {
+			return `unavailable: ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
+
+	/** Byte sizes of the main DB and its WAL/SHM sidecar files (0 when missing). */
+	fileSizes(): { db: number; wal: number; shm: number } {
+		const sizeOf = (path: string): number => {
+			try {
+				return statSync(path).size;
+			} catch {
+				return 0;
+			}
+		};
+		return {
+			db: sizeOf(this.dbPath),
+			wal: sizeOf(`${this.dbPath}-wal`),
+			shm: sizeOf(`${this.dbPath}-shm`),
+		};
+	}
+
+	/** Free bytes on the filesystem containing dbPath; null when unsupported or unavailable. */
+	freeDiskBytes(): number | null {
+		try {
+			const stats = statfsSync(dirname(this.dbPath));
+			return typeof stats.bsize === "number" && typeof stats.bavail === "number"
+				? stats.bsize * stats.bavail
+				: null;
+		} catch {
+			return null;
+		}
 	}
 
 	close(): void {

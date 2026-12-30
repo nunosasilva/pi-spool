@@ -23,6 +23,12 @@ import {
 	type QueryLlmContext,
 } from "./query.ts";
 import { investigate, investigateOutputSchema } from "./investigate.ts";
+import {
+	diagnoseStorage,
+	formatDoctorReport,
+	formatDoctorSummary,
+	type StorageErrorEntry,
+} from "./doctor.ts";
 import { formatExpectedEc, generateCallId, resolveShellConfig, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
 import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
@@ -219,6 +225,54 @@ let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
 let loadedBounder: ContextBounder | undefined;
 
+/** Recent storage failures for `/spool doctor`; newest last, capped at 10. */
+const MAX_RECENT_STORAGE_ERRORS = 10;
+const recentStorageErrors: StorageErrorEntry[] = [];
+
+function recordStorageError(message: string): void {
+	recentStorageErrors.push({ at: new Date().toISOString(), message });
+	if (recentStorageErrors.length > MAX_RECENT_STORAGE_ERRORS) {
+		recentStorageErrors.splice(0, recentStorageErrors.length - MAX_RECENT_STORAGE_ERRORS);
+	}
+}
+
+const STORAGE_ERROR_BANNER = "SPOOL STORAGE ERROR — STOP AND REPORT TO USER";
+const STORAGE_ERROR_FIX =
+	"Fix storage (free space / permissions / /spool prune days=7 --yes) and decide with the user whether the command is safe to repeat.";
+
+/** Loud bounded STOP banner with embedded auto-diagnosis; required lines survive near-cap clipping. */
+function storageErrorText(
+	run: { id: string; actualEc: number | null; expectedEc: ExpectedEc; matched: boolean },
+	dbErrorMessage: string,
+	doctorSummary: string,
+	bounder: ContextBounder,
+): string {
+	const banner = STORAGE_ERROR_BANNER;
+	const errorLine = `dbError: ${dbErrorMessage} (stored output may be incomplete)`;
+	const stopLine =
+		`The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`;
+	const required = [banner, stopLine, doctorSummary, STORAGE_ERROR_FIX];
+	const meta = [
+		`id: ${run.id}`,
+		`ec: ${run.actualEc ?? "?"} (expected ${formatExpectedEc(run.expectedEc)}) ${run.matched ? "OK" : "MISMATCH"}`,
+	];
+	const errorLines = errorLine.split("\n").map((line) => bounder.clipFormattedLine(line).text);
+	for (let keepError = errorLines.length; keepError >= 0; keepError--) {
+		for (let keepMeta = meta.length; keepMeta >= 0; keepMeta--) {
+			const parts = [
+				banner,
+				...errorLines.slice(0, keepError),
+				...(keepError < errorLines.length ? [RESULT_CLIP_NOTE] : []),
+				...meta.slice(0, keepMeta),
+				...required.slice(1),
+			];
+			const bounded = bounder.boundContextDetailed(parts.join("\n"));
+			if (required.every((line) => bounded.text.includes(line))) return bounded.text;
+		}
+	}
+	return bounder.boundContext([banner, ...required.slice(1)].join("\n"));
+}
+
 const FALLBACK_BOUNDER = new ContextBounder(10 * 1024);
 
 function ensureState(cwd?: string): {
@@ -239,7 +293,9 @@ function safeEnsureState(toolName: string, cwd?: string):
 	try {
 		return { state: ensureState(cwd) };
 	} catch (err) {
-		return { error: `${toolName} failed: ${err instanceof Error ? err.message : String(err)}` };
+		const message = err instanceof Error ? err.message : String(err);
+		recordStorageError(`${toolName}: ${message}`);
+		return { error: `${toolName} failed: ${message}` };
 	}
 }
 
@@ -528,7 +584,7 @@ function visibleLineRefs(text: string): Array<Pick<LineRecord, "stream" | "line_
 }
 
 /** Every trailing diagnostic/disclosure line that must survive context bounding. */
-const REQUIRED_DISCLOSURE = /^(?:Hint:|Note:|dbError:|stderr: \(empty\)$)/;
+const REQUIRED_DISCLOSURE = /^(?:SPOOL STORAGE ERROR|Hint:|Note:|dbError:|stderr: \(empty\)$)/;
 
 function requiredDisclosureLines(text: string): string[] {
 	return text.split("\n").filter((line) => REQUIRED_DISCLOSURE.test(line));
@@ -1454,6 +1510,36 @@ export default function (pi: ExtensionAPI) {
 				const dbErrorMessage = dbError !== undefined
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
+				if (dbErrorMessage !== undefined) {
+					recordStorageError(dbErrorMessage);
+					const diagnosis = diagnoseStorage(db, recentStorageErrors);
+					return errorResult(
+						storageErrorText(run, dbErrorMessage, formatDoctorSummary(diagnosis), bounder),
+						{
+							id: run.id,
+							actualEc: run.actualEc,
+							expectedEc: run.expectedEc,
+							matched: run.matched,
+							stdoutLines: run.stdoutLines,
+							stderrLines: run.stderrLines,
+							stdoutBytes: run.stdoutBytes,
+							stderrBytes: run.stderrBytes,
+							truncated: run.truncated,
+							killed: run.killed,
+							timedOut: run.timedOut,
+							...(run.binaryDetected ? { binaryDetected: true } : {}),
+							...(run.ansiStripped ? { ansiStripped: true } : {}),
+							dbError: dbErrorMessage,
+							doctor: {
+								freeBytes: diagnosis.freeBytes,
+								quickCheck: diagnosis.quickCheck,
+								calls: diagnosis.calls,
+								lines: diagnosis.lines,
+								ephemeralQueries: diagnosis.ephemeralQueries,
+							},
+						},
+					);
+				}
 				const outputLines = params.output_lines;
 				const totalLines = run.stdoutLines + run.stderrLines;
 				const lineRanges: StreamRangeSummary = db.getStreamRanges(id);
@@ -1495,7 +1581,6 @@ export default function (pi: ExtensionAPI) {
 						provisionalPointer,
 						hint,
 						...notes,
-						...(dbErrorMessage !== undefined ? [`dbError: ${dbErrorMessage} (stored output may be incomplete)`] : []),
 					].filter(Boolean).join("\n");
 					const bodyBudget = bounder.bodyBudgetFor(headerEstimate, hint);
 					const rendered = tailLines.length > 0
@@ -1540,20 +1625,12 @@ export default function (pi: ExtensionAPI) {
 				}
 				parts.push(...notes);
 				let finalText = parts.filter(Boolean).join("\n");
-				if (dbErrorMessage !== undefined) {
-					finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
-				}
-				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
+				// Bound the FINAL assembled text so no suffix can bypass the cap.
 				// When close to the cap, drop earlier *whole lines* so the next: pointer and all
 				// trailing required disclosures survive without gluing onto a clipped line.
 				const boundedFinal = bounder.boundContextDetailed(finalText);
 				if (outputLines === "all") {
-					const assemble = (): string => {
-						const assembled = parts.filter(Boolean).join("\n");
-						return dbErrorMessage !== undefined
-							? `${assembled}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
-							: assembled;
-					};
+					const assemble = (): string => parts.filter(Boolean).join("\n");
 					let clipped = allBodyClipped || boundedFinal.clipped;
 					inlineOutput = !clipped && !run.truncated;
 					parts[allNoteIndex] = inlineNote(run.id, run.truncated, clipped);
@@ -1633,9 +1710,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						: {}),
 				};
-				return dbErrorMessage !== undefined
-					? errorResult(finalText, { ...details, dbError: dbErrorMessage })
-					: textResult(finalText, details);
+				return textResult(finalText, details);
 			} catch (err) {
 				return errorResult(bounder.boundContext(`spool-execute failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
@@ -2224,7 +2299,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("spool", {
-		description: "Inspect pi-spool: stats, prune [days|days=N] [--yes], path, help",
+		description: "Inspect pi-spool: stats, doctor, prune [days|days=N] [--yes], path, help",
 		handler: async (args, ctx) => {
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			try {
@@ -2314,11 +2389,13 @@ export default function (pi: ExtensionAPI) {
 						`pruned ${result.deleted_calls} calls (${result.deleted_lines} lines) older than ${days} days`,
 						"info",
 					);
+				} else if (sub === "doctor") {
+					ctx.ui.notify(formatDoctorReport(diagnoseStorage(db, recentStorageErrors, { full: true })), "info");
 				} else if (sub === "path") {
 					ctx.ui.notify(config.dbPath, "info");
 				} else {
 					ctx.ui.notify(
-						"/spool stats | /spool prune [days|days=N] [--yes] (default 7 days; days must be > 0; preview first, current session protected) | /spool path | /spool help",
+						"/spool stats | /spool doctor | /spool prune [days|days=N] [--yes] (default 7 days; days must be > 0; preview first, current session protected) | /spool path | /spool help",
 						"info",
 					);
 				}

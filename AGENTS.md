@@ -18,7 +18,8 @@ zero context.
 | `types.ts` | Shared TypeScript interfaces (source of truth for module boundaries) |
 | `CONTRACT.md` | Module API contracts and default configuration |
 | `config.ts` | Config loading (`PI_SPOOL_*` env > project `.pi/pi-spool.json` > global `pi-spool.json` > defaults) |
-| `db.ts` | SQLite schema and queries (`node:sqlite`) |
+| `db.ts` | SQLite schema, queries, and read-only storage diagnostics (`node:sqlite`) |
+| `doctor.ts` | Storage failure auto-diagnosis, recent-error snapshot, and `/spool doctor` formatting |
 | `runner.ts` | Command spawning, streaming line capture, timeouts, ID generation |
 | `query.ts` | Deterministic line selection + single-turn ephemeral LLM query |
 | `investigate.ts` | Bounded multi-turn ephemeral LLM with read-only `read_lines` over stored lines |
@@ -44,3 +45,4 @@ outside temp dirs. Point `PI_SPOOL_DB_PATH` at a temp file in tests.
 - ESM, tabs for indentation, double quotes (matching the local Pi extension style).
 - Do not weaken `spool-delete` guardrails (`confirm: true`, current-session protection).
 - Ephemeral LLM calls must always carry `config.ephemeralHeader` (`x-session-ephemeral: 1`).
+- Storage diagnostics must never throw or mask the original SQLite error; on `dbError`, tell the model to STOP and not blindly re-run side-effecting commands.

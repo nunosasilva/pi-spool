@@ -146,40 +146,6 @@ async function fire(event, eventData = {}, eventCtx = ctx) {
 	for (const handler of handlers.get(event) ?? []) await handler(eventData, eventCtx);
 }
 
-/** Run spool-execute with an injected runner dbError to force near-cap final assembly. */
-async function withDbErrorRunner(dbErrorText, fn) {
-	const runnerModule = await jiti.import("../runner.ts");
-	const jitiWithDbError = createJiti(import.meta.url, {
-		interopDefault: true,
-		moduleCache: false,
-		fsCache: false,
-		virtualModules: {
-			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
-			"./runner.ts": {
-				formatExpectedEc: runnerModule.formatExpectedEc,
-				generateCallId: runnerModule.generateCallId,
-				resolveShellConfig: runnerModule.resolveShellConfig,
-				runCommand: async (opts) => ({
-					...(await runnerModule.runCommand(opts)),
-					dbError: dbErrorText,
-				}),
-			},
-			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
-		},
-		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
-	});
-	const extensionWithDbError = (await jitiWithDbError.import("../index.ts")).default;
-	const isolated = makePi();
-	extensionWithDbError(isolated.pi);
-	try {
-		return await fn((params, toolCtx = ctx) =>
-			isolated.tools.get("spool-execute").execute("call-db-error", params, undefined, () => {}, toolCtx),
-		);
-	} finally {
-		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
-	}
-}
-
 beforeEach(async () => {
 	await fire("session_shutdown");
 	delete process.env.PI_SPOOL_INLINE_LINES;
@@ -524,8 +490,18 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 			ctx,
 		);
 		assert.equal(result.isError, true);
-		assert.match(textOf(result), /dbError: appendLines: disk full/);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: appendLines: disk full/);
+		assert.match(text, /The command ran \(ec: 0 above\); do NOT re-run side-effecting commands just to recover output\./);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.match(text, /Fix storage \(free space \/ permissions \/ \/spool prune days=7 --yes\)/);
 		assert.match(result.details.dbError, /finishCall: db closed/);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+		assert.equal(typeof result.details.doctor.freeBytes, "number");
+		assert.equal(typeof result.details.doctor.calls, "number");
+		assert.equal(typeof result.details.doctor.lines, "number");
+		assert.equal(typeof result.details.doctor.ephemeralQueries, "number");
 	} finally {
 		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
 	}
@@ -665,6 +641,9 @@ test("spool-execute bounds final dbError text and error catch messages", async (
 		for (const line of text.split("\n")) assert.ok(line.length <= 800, `dbError line too long: ${line.length}`);
 		assert.match(text, /dbError: dbError line 0/);
 		assert.match(text, /… \[result clipped\]/);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /do NOT re-run side-effecting commands/);
+		assert.match(text, /^Doctor \(auto\):/m);
 		assert.match(dbErrorRes.details.dbError, /dbError line 39/);
 
 		dbErrorText = null;
@@ -2380,78 +2359,67 @@ test("near-cap stub shrink never skips preview lines and recomputes the pointer 
 	try {
 		// 30 lines x 350 chars near the 2048 cap: shrink drops whole earlier body lines
 		// and must recompute the continuation pointer from the lines actually shown.
-		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
-			const res = await execute({
-				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
-				purpose: "near-cap-shrink-350",
-			});
-			const text = textOf(res);
-			assert.ok(text.length <= 2048);
-			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /Hint: full output in SQLite as /);
-			assert.match(text, /Note: final pipeline stage is grep/);
-			assert.match(text, /dbError: dbError: d/);
-			const shown = numberedLines(text);
-			const pointer = text.split("\n").find((line) => line.startsWith("next: spool-query"));
-			assert.ok(pointer, "pointer must survive near-cap shrink");
-			if (shown.length === 0) {
-				assert.match(pointer, /mode=errors, or start_line=1/, "with no surviving line, point to line 1");
-			} else {
-				const earliest = Number(/^\[stdout:(\d+)\]/.exec(shown[0])[1]);
-				const match = /start_line=(\d+) end_line=(\d+) \(earlier lines, mode lines\)/.exec(pointer);
-				assert.ok(match, pointer);
-				assert.equal(Number(match[2]), earliest - 1, "pointer must end right before the first shown line (no dropped lines skipped)");
-				assert.ok(Number(match[1]) <= Number(match[2]));
-				const retrievable = await callTool("spool-query", {
-					id: res.details.id,
-					start_line: Number(match[1]),
-					end_line: Number(match[2]),
-					mode: "lines",
-					limit: 1,
-				});
-				assert.match(textOf(retrievable), new RegExp(`\\[stdout:${earliest - 1}\\]`), "dropped line is retrievable via pointer");
-			}
+		const res = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
+			purpose: "near-cap-shrink-350",
 		});
+		const text = textOf(res);
+		assert.ok(text.length <= 2048);
+		assert.match(text, /… \[clip\]/);
+		assert.match(text, /Hint: full output in SQLite as /);
+		assert.match(text, /Note: final pipeline stage is grep/);
+		const shown = numberedLines(text);
+		const pointer = text.split("\n").find((line) => line.startsWith("next: spool-query"));
+		assert.ok(pointer, "pointer must survive near-cap shrink");
+		if (shown.length === 0) {
+			assert.match(pointer, /mode=errors, or start_line=1/, "with no surviving line, point to line 1");
+		} else {
+			const earliest = Number(/^\[stdout:(\d+)\]/.exec(shown[0])[1]);
+			const match = /start_line=(\d+) end_line=(\d+) \(earlier lines, mode lines\)/.exec(pointer);
+			assert.ok(match, pointer);
+			assert.equal(Number(match[2]), earliest - 1, "pointer must end right before the first shown line (no dropped lines skipped)");
+			assert.ok(Number(match[1]) <= Number(match[2]));
+			const retrievable = await callTool("spool-query", {
+				id: res.details.id,
+				start_line: Number(match[1]),
+				end_line: Number(match[2]),
+				mode: "lines",
+			});
+			assert.match(textOf(retrievable), new RegExp(`\\[stdout:${earliest - 1}\\]`), "dropped line is retrievable via pointer");
+		}
 
 		// With a surviving tail line, the pointer must cover the line that shrink dropped.
-		await withDbErrorRunner("dbError: " + "d".repeat(1220), async (execute) => {
-			const res = await execute({
-				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(94))\'; printf \'a\\n\' | grep nomatch',
-				purpose: "near-cap-shrink-surviving-line",
-			});
-			const text = textOf(res);
-			assert.ok(text.length <= 2048);
-			assert.deepEqual(numberedLines(text).map((line) => line.slice(0, 13)), ["[stdout:30] r"]);
-			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /start_line=28 end_line=29 \(earlier lines, mode lines\)/, "pointer must include dropped line 29");
-			assert.match(text, /Hint: full output in SQLite as /);
-			assert.match(text, /dbError: dbError: d/);
+		const surviving = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(94))\'; printf \'a\\n\' | grep nomatch',
+			purpose: "near-cap-shrink-surviving-line",
 		});
+		const survivingText = textOf(surviving);
+		assert.ok(survivingText.length <= 2048);
+		assert.deepEqual(numberedLines(survivingText).map((line) => line.slice(0, 13)), ["[stdout:29] r", "[stdout:30] r"]);
+		assert.match(survivingText, /start_line=27 end_line=28 \(earlier lines, mode lines\)/, "pointer must include dropped lines 27-28");
+		assert.match(survivingText, /Hint: full output in SQLite as /);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
 	}
 });
 
-test("near-cap stub shrink preserves Hint, Note, and dbError when the pointer itself fits", async () => {
+test("near-cap stub shrink preserves Hint and Note when the pointer itself fits", async () => {
 	await fire("session_shutdown");
 	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
 	try {
 		// 30 lines x 300 chars: the pointer fits in boundedFinal but trailing disclosures
 		// would be cut; shrink must make room for every Hint:/Note:/dbError: line.
-		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
-			const res = await execute({
-				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; printf \'a\\n\' | grep nomatch',
-				purpose: "near-cap-shrink-300-hint",
-			});
-			const text = textOf(res);
-			assert.ok(text.length <= 2048);
-			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /Hint: full output in SQLite as /, "Hint must survive unconditionally");
-			assert.match(text, /Note: final pipeline stage is grep/, "Note must survive unconditionally");
-			assert.match(text, /dbError: dbError: d/, "dbError must survive unconditionally");
-			assert.equal(res.details.outputLines, numberedLines(text).length);
+		const res = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; printf \'a\\n\' | grep nomatch',
+			purpose: "near-cap-shrink-300-hint",
 		});
+		const text = textOf(res);
+		assert.ok(text.length <= 2048);
+		assert.match(text, /… \[clip\]/);
+		assert.match(text, /Hint: full output in SQLite as /, "Hint must survive unconditionally");
+		assert.match(text, /Note: final pipeline stage is grep/, "Note must survive unconditionally");
+		assert.equal(res.details.outputLines, numberedLines(text).length);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
@@ -2481,24 +2449,21 @@ test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes 
 		assert.ok(plain.details.outputLines > 0 && plain.details.outputLines < 30);
 		assert.equal(plain.details.outputLinesLimited, true);
 
-		// Diagnostic Note: and dbError: must survive the same shrink.
-		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
-			const res = await execute({
-				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
-				output_lines: "all",
-				purpose: "near-cap-all-shrink-350-notes",
-			});
-			const text = textOf(res);
-			assert.ok(text.length <= 2048);
-			assert.match(text, /output clipped to context cap/);
-			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /Hint: output was clipped; call spool-query with this id for full stored output\./);
-			assert.equal(text.includes("full output above"), false);
-			assert.match(text, /Note: final pipeline stage is grep/);
-			assert.match(text, /dbError: dbError: d/);
-			assert.equal(text.includes("next: spool-query"), false);
-			assert.equal(res.details.outputLines, numberedLines(text).length);
+		// Diagnostic Note: must survive the same shrink.
+		const noted = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
+			output_lines: "all",
+			purpose: "near-cap-all-shrink-350-notes",
 		});
+		const notedText = textOf(noted);
+		assert.ok(notedText.length <= 2048);
+		assert.match(notedText, /output clipped to context cap/);
+		assert.match(notedText, /… \[result clipped\]/);
+		assert.match(notedText, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.equal(notedText.includes("full output above"), false);
+		assert.match(notedText, /Note: final pipeline stage is grep/);
+		assert.equal(notedText.includes("next: spool-query"), false);
+		assert.equal(noted.details.outputLines, numberedLines(notedText).length);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
@@ -2509,20 +2474,17 @@ test("near-cap stub shrink preserves stderr: (empty) on an EC mismatch", async (
 	await fire("session_shutdown");
 	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
 	try {
-		await withDbErrorRunner("dbError: " + "d".repeat(1400), async (execute) => {
-			const res = await execute({
-				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; exit 1',
-				purpose: "near-cap-shrink-empty-stderr",
-			});
-			const text = textOf(res);
-			assert.ok(text.length <= 2048);
-			assert.match(text, /ec: 1 \(expected 0\) MISMATCH/);
-			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /stderr: \(empty\)/, "stderr: (empty) must survive near-cap shrink");
-			assert.match(text, /Hint: full output in SQLite as /);
-			assert.match(text, /dbError: dbError: d/);
-			assert.equal(res.details.outputLines, numberedLines(text).length);
+		const res = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; exit 1',
+			purpose: "near-cap-shrink-empty-stderr",
 		});
+		const text = textOf(res);
+		assert.ok(text.length <= 2048);
+		assert.match(text, /ec: 1 \(expected 0\) MISMATCH/);
+		assert.match(text, /… \[clip\]/);
+		assert.match(text, /stderr: \(empty\)/, "stderr: (empty) must survive near-cap shrink");
+		assert.match(text, /Hint: full output in SQLite as /);
+		assert.equal(res.details.outputLines, numberedLines(text).length);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");

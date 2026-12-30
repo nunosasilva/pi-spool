@@ -1,0 +1,317 @@
+import assert from "node:assert/strict";
+import test, { after, beforeEach } from "node:test";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { cleanupDir, findJiti, tempDir } from "./harness.mjs";
+
+const require = createRequire(import.meta.url);
+const dir = tempDir("pi-spool-doctor-");
+const agentDir = join(dir, "agent");
+mkdirSync(agentDir, { recursive: true });
+const dbPath = join(dir, "calls.sqlite");
+process.env.PI_SPOOL_DB_PATH = dbPath;
+
+const jitiPath = findJiti();
+const releaseNodeModules = join(dirname(dirname(jitiPath)), "node_modules");
+const typeboxPath = join(releaseNodeModules, "typebox", "build", "index.mjs");
+const minimalType = {
+	Object: (properties) => ({ type: "object", properties }),
+	String: (options) => ({ type: "string", ...options }),
+	Number: (options) => ({ type: "number", ...options }),
+	Integer: (options) => ({ type: "integer", ...options }),
+	Boolean: (options) => ({ type: "boolean", ...options }),
+	Null: () => ({ type: "null" }),
+	Optional: (schema) => schema,
+	Union: (anyOf) => ({ anyOf }),
+	Literal: (constValue) => ({ type: "literal", const: constValue }),
+	Array: (items) => ({ type: "array", items }),
+};
+const { createJiti } = require(jitiPath);
+const jiti = createJiti(import.meta.url, {
+	interopDefault: true,
+	virtualModules: {
+		"@earendil-works/pi-coding-agent": { getAgentDir: () => agentDir },
+		...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+	},
+	...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+});
+
+const extension = (await jiti.import("../index.ts")).default;
+const dbModule = await jiti.import("../db.ts");
+const doctor = await jiti.import("../doctor.ts");
+
+function makePi() {
+	const tools = new Map();
+	const commands = new Map();
+	const handlers = new Map();
+	return {
+		pi: {
+			registerTool: (def) => tools.set(def.name, def),
+			registerCommand: (name, def) => commands.set(name, def),
+			on: (event, handler) => {
+				if (!handlers.has(event)) handlers.set(event, []);
+				handlers.get(event).push(handler);
+			},
+			getActiveTools: () => ["bash", "read", "edit", "write"],
+			setActiveTools: () => {},
+			appendUsage: () => {},
+		},
+		tools,
+		commands,
+		handlers,
+	};
+}
+
+function makeCtx(ui) {
+	return {
+		cwd: dir,
+		ui,
+		sessionManager: { getSessionId: () => "session-doctor" },
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: { find: () => undefined },
+	};
+}
+
+const env = makePi();
+extension(env.pi);
+const { tools, commands, handlers } = env;
+let notifications = [];
+const ctx = makeCtx({
+	notify: (message, level) => notifications.push({ message, level }),
+});
+
+function textOf(result) {
+	return result.content.map((part) => part.text).join("\n");
+}
+
+async function fire(event) {
+	for (const handler of handlers.get(event) ?? []) await handler({}, ctx);
+}
+
+async function execute(params) {
+	return tools.get("spool-execute").execute("call-doctor", params, undefined, () => {}, ctx);
+}
+
+async function doctorCommand(args = "doctor") {
+	notifications = [];
+	await commands.get("spool").handler(args, ctx);
+	return notifications;
+}
+
+/** Patch appendLines to simulate a SQLite disk-full write failure, restoring in finally. */
+async function withAppendLinesFailure(message, fn) {
+	const original = dbModule.ToolCallsDB.prototype.appendLines;
+	dbModule.ToolCallsDB.prototype.appendLines = function () {
+		throw new Error(message);
+	};
+	try {
+		return await fn();
+	} finally {
+		dbModule.ToolCallsDB.prototype.appendLines = original;
+	}
+}
+
+beforeEach(async () => {
+	await fire("session_shutdown");
+	notifications = [];
+});
+
+after(async () => {
+	await fire("session_shutdown");
+	cleanupDir(dir);
+});
+
+test("db: diagnostic helpers report quick_check, integrity_check, file sizes, and free disk bytes", () => {
+	const db = new dbModule.ToolCallsDB(dbPath);
+	try {
+		assert.equal(db.quickCheck(), "ok");
+		assert.equal(db.integrityCheck(), "ok");
+		const sizes = db.fileSizes();
+		assert.ok(sizes.db > 0);
+		assert.ok(sizes.wal >= 0);
+		assert.ok(sizes.shm >= 0);
+		const free = db.freeDiskBytes();
+		assert.equal(typeof free, "number");
+		assert.ok(free > 0);
+	} finally {
+		db.close();
+	}
+});
+
+test("db: diagnostic helpers never throw on a closed database", () => {
+	const db = new dbModule.ToolCallsDB(dbPath);
+	db.close();
+	assert.match(db.quickCheck(), /^unavailable: /);
+	assert.match(db.integrityCheck(), /^unavailable: /);
+	const free = db.freeDiskBytes();
+	assert.ok(free === null || free > 0);
+});
+
+test("doctor: diagnoseStorage never throws and formats summary and report", () => {
+	const errors = [
+		{ at: "2026-12-30T00:00:00.000Z", message: "SQLITE_FULL: database or disk is full" },
+	];
+	const live = new dbModule.ToolCallsDB(dbPath);
+	const diag = doctor.diagnoseStorage(live, errors, { full: true });
+	assert.equal(diag.dbPath, dbPath);
+	assert.equal(diag.dbExists, true);
+	assert.ok(diag.dbBytes > 0);
+	assert.equal(diag.quickCheck, "ok");
+	assert.equal(diag.integrityCheck, "ok");
+	assert.ok(typeof diag.freeBytes === "number" || diag.freeBytes === null);
+	assert.deepEqual(diag.errors, errors);
+	assert.equal(doctor.diagnoseStorage(live, errors).integrityCheck, undefined);
+
+	const summary = doctor.formatDoctorSummary(diag);
+	assert.ok(summary.split("\n").length <= 2);
+	assert.match(summary, /^Doctor \(auto\): db=.*\(\d+(?:\.\d+)? (?:B|KiB|MiB|GiB)\), wal=\d+(?:\.\d+)? (?:B|KiB|MiB|GiB), free=.* on .*, quick_check=ok, \d+ calls \/ \d+ lines, 1 prior storage errors\.$/);
+
+	const report = doctor.formatDoctorReport(diag);
+	assert.match(report, /quick_check: ok/);
+	assert.match(report, /integrity_check: ok/);
+	assert.match(report, /2026-12-30T00:00:00\.000Z SQLITE_FULL: database or disk is full/);
+	assert.match(report, /Free disk space/);
+	assert.match(report, /permissions/);
+	assert.match(report, /\/spool prune days=7 --yes/);
+	live.close();
+
+	// Closed DB: diagnostics degrade instead of throwing.
+	const broken = doctor.diagnoseStorage(live, errors, { full: true });
+	assert.match(broken.quickCheck, /^unavailable: /);
+	assert.match(broken.integrityCheck, /^unavailable: /);
+	assert.match(doctor.formatDoctorSummary(broken), /quick_check=unavailable:/);
+	assert.match(doctor.formatDoctorReport(broken), /integrity_check: unavailable:/);
+});
+
+test("doctor: /spool doctor reports healthy state and /spool help mentions doctor", async () => {
+	const notes = await doctorCommand("doctor");
+	assert.match(notes[0].message, /recent storage errors \(0\):\n  \(none\)/);
+	const help = await doctorCommand("help");
+	assert.match(help[0].message, /\/spool doctor/);
+});
+
+test("doctor: SQLITE_FULL on appendLines produces a loud STOP banner with auto-diagnosis", async () => {
+	await withAppendLinesFailure("SQLITE_FULL: database or disk is full", async () => {
+		const result = await execute({ command: "printf 'side effect\\n'; exit 7" });
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*appendLines.*SQLITE_FULL: database or disk is full/);
+		assert.match(text, /ec: 7 \(expected 0\) MISMATCH/);
+		assert.match(text, /The command ran \(ec: 7 above\); do NOT re-run side-effecting commands just to recover output\./);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.match(text, /quick_check=ok/);
+		assert.match(text, /Fix storage \(free space \/ permissions \/ \/spool prune days=7 --yes\) and decide with the user whether the command is safe to repeat\./);
+		assert.match(result.details.dbError, /SQLITE_FULL: database or disk is full/);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+		assert.equal(typeof result.details.doctor.freeBytes, "number");
+		assert.equal(typeof result.details.doctor.calls, "number");
+		assert.equal(typeof result.details.doctor.lines, "number");
+		assert.equal(typeof result.details.doctor.ephemeralQueries, "number");
+
+		const notes = await doctorCommand("doctor");
+		assert.equal(notes.length, 1);
+		assert.equal(notes[0].level, "info");
+		const report = notes[0].message;
+		assert.match(report, /quick_check: ok/);
+		assert.match(report, /integrity_check: ok/);
+		assert.match(report, /sizes: db=/);
+		assert.match(report, /free space on /);
+		assert.match(report, /counts: \d+ calls, \d+ lines, \d+ ephemeral queries/);
+		assert.match(report, /recent storage errors \(1\):/);
+		assert.match(report, /SQLITE_FULL: database or disk is full/);
+		assert.match(report, /\/spool prune days=7 --yes/);
+	});
+});
+
+test("doctor: recent-error ring caps at 10 newest entries", async () => {
+	await withAppendLinesFailure("SQLITE_FULL", async () => {
+		for (let i = 1; i <= 12; i++) {
+			dbModule.ToolCallsDB.prototype.appendLines = function () {
+				throw new Error(`SQLITE_FULL attempt #${i}`);
+			};
+			const result = await execute({ command: "printf 'x\\n'" });
+			assert.equal(result.isError, true);
+			assert.match(textOf(result), /SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		}
+	});
+	const notes = await doctorCommand("doctor");
+	const report = notes[0].message;
+	assert.match(report, /recent storage errors \(10\):/);
+	assert.equal(report.includes("attempt #1 "), false, "oldest error evicted from ring");
+	assert.match(report, /attempt #12/);
+	assert.match(report, /attempt #3/);
+});
+
+test("doctor: failing diagnostics never throw or mask the original storage error", async () => {
+	const original = {
+		quickCheck: dbModule.ToolCallsDB.prototype.quickCheck,
+		integrityCheck: dbModule.ToolCallsDB.prototype.integrityCheck,
+		stats: dbModule.ToolCallsDB.prototype.stats,
+		freeDiskBytes: dbModule.ToolCallsDB.prototype.freeDiskBytes,
+	};
+	for (const key of Object.keys(original)) {
+		dbModule.ToolCallsDB.prototype[key] = function () {
+			throw new Error("diagnostics exploded");
+		};
+	}
+	try {
+		await withAppendLinesFailure("SQLITE_FULL: disk full", async () => {
+			const result = await execute({ command: "printf 'x\\n'" });
+			assert.equal(result.isError, true);
+			const text = textOf(result);
+			assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+			assert.match(text, /SQLITE_FULL: disk full/);
+			assert.match(text, /quick_check=unavailable:/);
+			assert.match(text, /do NOT re-run side-effecting commands/);
+			assert.match(result.details.doctor.quickCheck, /^unavailable: /);
+			assert.equal(result.details.doctor.freeBytes, null);
+			const notes = await doctorCommand("doctor");
+			assert.match(notes[0].message, /integrity_check: unavailable:/);
+			assert.match(notes[0].message, /SQLITE_FULL: disk full/);
+		});
+	} finally {
+		for (const [key, fn] of Object.entries(original)) dbModule.ToolCallsDB.prototype[key] = fn;
+	}
+});
+
+test("doctor: STOP banner survives near-cap bounding without dropping required lines", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		await withAppendLinesFailure("SQLITE_FULL: " + "x".repeat(6000), async () => {
+			const result = await execute({ command: "printf 'x\\n'" });
+			const text = textOf(result);
+			assert.ok(text.length <= 2048);
+			assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+			assert.match(text, /do NOT re-run side-effecting commands/);
+			assert.match(text, /^Doctor \(auto\):/m);
+			assert.match(text, /Fix storage \(free space/);
+			assert.match(result.details.dbError, /SQLITE_FULL: xxxx/);
+		});
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("doctor: safeEnsureState failures are recorded in the recent-error ring", async () => {
+	await fire("session_shutdown");
+	const unwritable = join(dir, "readonly-dir", "calls.sqlite");
+	process.env.PI_SPOOL_DB_PATH = unwritable;
+	// Create a regular file at the intended parent directory so mkdirSync fails deterministically.
+	writeFileSync(dirname(unwritable), "not a directory");
+	try {
+		const result = await tools.get("spool-query").execute("call-init", {}, undefined, () => {}, ctx);
+		assert.equal(result.isError, true);
+		assert.match(textOf(result), /spool-query failed:/);
+	} finally {
+		delete process.env.PI_SPOOL_DB_PATH;
+		await fire("session_shutdown");
+		rmSync(dirname(unwritable), { force: true });
+	}
+	const notes = await doctorCommand("doctor");
+	assert.match(notes[0].message, /recent storage errors \([1-9][0-9]*\):/);
+	assert.match(notes[0].message, /spool-query:/);
+});
