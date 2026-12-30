@@ -874,9 +874,21 @@ export async function investigate(
 					finalResult = clipEphemeral([correctedHeader, deliveredBody].filter(Boolean).join("\n"), available);
 				}
 				pushToolResult(toolCallId, toolName, finalResult, false, reserveChars);
-				// Only a fully delivered read is deduplicated: a char-clipped read must remain
-				// retryable so the model can page through omitted lines.
-				if (!deliveredClipped && deliveredOmitted === 0) executedReads.set(signature, turn);
+				// Only a genuinely complete read is deduplicated: char-clipped, scan/budget-capped,
+				// or reads cut short by the remaining turn budget must remain retryable later.
+				// `lineResult.truncated` is true whenever limit < matched_count, so compare against
+				// what the model actually asked for rather than treating any limit as truncation.
+				const requestedCount = Math.min(effectiveRequestedLimit, maxLinesPerTurn);
+				const satisfied =
+					lineResult.matched_count <= deliveredShown.length ||
+					deliveredShown.length >= requestedCount;
+				const fullyDelivered =
+					!deliveredClipped &&
+					deliveredOmitted === 0 &&
+					!lineResult.scanCapped &&
+					!lineResult.budgetExceeded &&
+					satisfied;
+				if (fullyDelivered) executedReads.set(signature, turn);
 				turnLinesUsed += deliveredShown.length;
 				linesProvided += deliveredShown.length;
 				linesOmittedByCharBudget += deliveredOmitted;

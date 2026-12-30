@@ -2120,3 +2120,38 @@ test("a db.getLines returning no result pushes an isError toolResult instead of 
 		cleanupDir(dir);
 	}
 });
+
+test("a read truncated by remaining turn budget is not deduplicated on retry", async () => {
+	const stdoutTexts = Array.from({ length: 20 }, (_, i) => `row ${i + 1}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const reads = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		reads.push(filter?.limit);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("t1a", "read_lines", { start_line: 1, limit: 5 }),
+					toolBlock("t1b", "read_lines", { start_line: 6 }),
+				],
+			},
+			{ content: [toolBlock("t2a", "read_lines", { start_line: 6 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Clamped retry", maxTurns: 6, maxLinesPerTurn: 12 },
+		);
+		const turn2Results = registry.calls[2].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(turn2Results[0].isError, false, "retry executes instead of Already read");
+		assert.ok(!turn2Results[0].content[0].text.includes("Already read"));
+		assert.equal(result.details.duplicateReads, undefined);
+		assert.ok(result.structuredContent.lines_provided >= 17, "lines beyond first clamp are delivered on retry");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

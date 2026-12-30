@@ -603,7 +603,7 @@ test("spool-execute classifies non-storage runCommand dbError as a plain Note wi
 		);
 		assert.equal(result.isError, true);
 		const text = textOf(result);
-		assert.match(text, /^Note: dbError: /);
+		assert.match(text, /Note: dbError: /);
 		assert.match(text, /appendLines: line 0 has invalid stream/);
 		assert.match(text, /do NOT re-run side-effecting commands just to recover output\./);
 		assert.equal(text.includes("SPOOL STORAGE ERROR"), false);

@@ -17,10 +17,10 @@ so the local AI server can treat it as a cheap ephemeral session. It does not to
 context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
 
 `spool-investigate` deduplicates repeated `read_lines` calls: a canonical signature of the effective
-filter (stream, pattern, regex, start_line, end_line, and the clamped effective limit after the
-remaining per-turn budget — normalizing default-equivalent args while keeping pattern case, so
-distinct raw limits that clamp identically cannot double-deliver lines) maps to the first turn that
-executed it. A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
+filter (stream, pattern, regex, start_line, end_line, and `min(effectiveRequestedLimit, maxLinesPerTurn)`
+independent of the remaining line budget — normalizing default-equivalent args while keeping pattern case,
+so distinct raw limits that clamp identically cannot double-deliver lines or drift within a turn) maps to the
+first turn that executed a **genuinely complete** read (no clipping, omission, or truncation). A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
 choose a different range/pattern or answer now.` instead of duplicating lines in the transcript, and
 reports `duplicateReads` in `details`/`structuredContent` plus `; N duplicate reads skipped` in the
 answer when positive; only fully delivered reads are deduplicated, so a char-clipped read remains retryable

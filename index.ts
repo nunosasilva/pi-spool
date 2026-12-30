@@ -1701,8 +1701,9 @@ export default function (pi: ExtensionAPI) {
 					// or doctor ring, but still isError, bounded, and honest that the command ran.
 					return errorResult(
 						bounder.boundContext(
+							`id: ${run.id}  ec: ${run.actualEc ?? "?"} (expected ${formatExpectedEc(run.expectedEc)})\n` +
 							`Note: dbError: ${dbErrorMessage}\n` +
-							`The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`,
+							`The command ran; do NOT re-run side-effecting commands just to recover output.`,
 						),
 						{ dbError: dbErrorMessage },
 					);

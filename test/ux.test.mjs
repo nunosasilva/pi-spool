@@ -1383,7 +1383,7 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 	assert.doesNotMatch(contract, /read via a cast/);
 	assert.match(contract, /record\(\).*BEFORE[\s\S]*?appendUsage/);
 	assert.match(contract, /appendUsage\(\).*exceptions are swallowed/);
-	assert.match(contract, /clamped effective limit after applying the remaining per-turn line budget/);
+	assert.match(contract, /Math\.min\(effectiveRequestedLimit, maxLinesPerTurn\)/);
 	assert.match(contract, /dbError` is strictly SQLite\/filesystem/);
 	const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
 	assert.match(agents, /\| `doctor\.ts` \|/, "AGENTS.md layout should include doctor.ts");
@@ -1410,7 +1410,7 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 			assert.ok(doc.includes(token), `${label} should document ${token}`);
 		}
 		assert.match(doc, /synthesiz/i, `${label} should document synthesized unique toolCallIds`);
-		assert.match(doc, /only fully delivered reads|fully delivered reads are deduplicated/i, `${label} should restrict dedup to fully delivered reads`);
+		assert.match(doc, /genuinely complete reads|only fully delivered reads|fully delivered reads are deduplicated/i, `${label} should restrict dedup to complete reads`);
 		assert.match(doc, /non-empty `?toolResult`?/i, `${label} should guarantee a non-empty toolResult per tool call`);
 		assert.match(doc, /telemetry[\s\S]{0,80}?guarded|guarded[\s\S]{0,80}?telemetry/i, `${label} should document guarded success telemetry`);
 	}
