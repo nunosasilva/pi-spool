@@ -411,6 +411,15 @@ export class ToolCallsDB {
 		return this.listCallsWithMatches(opts).calls;
 	}
 
+	/** Latest completed call (ended_at IS NOT NULL) in a session, ignoring in-flight/stale rows. */
+	latestCompletedCall(sessionId: string): CallRecord | undefined {
+		return this.db
+			.prepare(
+				"SELECT * FROM calls WHERE pi_session_id = ? AND ended_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1",
+			)
+			.get(sessionId) as CallRecord | undefined;
+	}
+
 	/**
 	 * List calls newest-first with optional cross-call output content search.
 	 * Scans lines per call under bounded line budgets so large DBs never load all lines at once;

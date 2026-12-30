@@ -1291,15 +1291,15 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Execute a shell command in the working directory (honors Pi's Bash settings: shellPath and shellCommandPrefix). Usually pass only `command`: small outputs are returned directly, large ones are stored with a short preview and a call ID. Use `spool-query` with the ID to inspect stored output without rerunning. `output_lines` (0 | N | \"all\") overrides returned line text.",
+			"Execute a Bash command in the working directory (honors Pi's shellPath/shellCommandPrefix). Usually pass only `command`: a short tail and call ID are returned, full output stays in SQLite for `spool-query`. `output_lines` (0 | N | \"all\") overrides returned line text; `stdin_from` pipes a stored call's output into this command.",
 		promptSnippet:
-			"Execute a shell command; small outputs inline, large ones stored with a short tail + call ID (spool-query to inspect); output_lines: 0|N|'all'",
+			"Execute a Bash command; short tail + call ID, full output in SQLite (spool-query); output_lines: 0|N|'all'; stdin_from: <id>|'last' to pipe stored output",
 		promptGuidelines: [
 			"Use spool-execute instead of bash for shell commands; it returns a call ID and a short tail (last 2 lines / <=256 chars) by default. Full captured output stays in SQLite — pass output_lines: 'all' for survey/read commands needing every line, or output_lines: 0 when only the exit code matters.",
 			"Omit `expected_ec` for ordinary commands (defaults to 0); use `[0,1]` or `\"any\"` when multiple exit codes are acceptable. Add a short `purpose` only when the command's intent is unclear or worth remembering.",
 			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page back.",
 			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path.",
-			"Pass output_lines: N for the last N stored lines in arrival order; full stored output always stays in SQLite for spool-query.",
+			"Pass output_lines: N for the last N stored lines in arrival order; full stored output always stays in SQLite for spool-query. To pipe stored output into grep/jq/awk/sort without rerunning, pass stdin_from with a call ID (or 'last') and optional stdin_stream.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
@@ -1383,8 +1383,8 @@ export default function (pi: ExtensionAPI) {
 				if (params.stdin_from !== undefined) {
 					let source;
 					if (params.stdin_from === "last") {
-						const latest = db.listCalls({ session_id: sessionIdOf(ctx), limit: 1 })[0];
-						if (!latest || latest.ended_at === null) {
+						const latest = db.latestCompletedCall(sessionIdOf(ctx));
+						if (!latest) {
 							return errorResult(
 								bounder.boundContext("stdin_from: 'last' has no completed call in the current session"),
 								{ stdinFrom: "last", reason: "no_completed_calls" },

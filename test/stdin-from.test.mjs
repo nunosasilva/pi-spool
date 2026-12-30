@@ -455,3 +455,32 @@ test("stdin_from feeds sanitized stored lines (ANSI stripped, NUL escaped)", asy
 	assert.match(body, /nul\\0byte\$/);
 	assert.doesNotMatch(body, /\x1b/);
 });
+
+test("stdin_from 'last' ignores newer in-flight or stale incomplete calls", async () => {
+	const fireShutdown = async () => {
+		for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	};
+	await fireShutdown();
+	const seed = await callTool("spool-execute", { command: "printf 'completed\\n'", purpose: "last-seed" });
+	const sourceId = seed.details.id;
+	// Insert a newer incomplete row in the same session (simulating a concurrent/killed run).
+	const db = new ToolCallsDB(dbPath);
+	db.createCall({
+		id: "20261230_999999_999_inflight1",
+		pi_session_id: "stdin-session-A",
+		cwd: dir,
+		command: "sleep 60",
+		expected_ec: 0,
+		purpose: "in-flight",
+		started_at: "2026-12-30T23:59:59.999Z",
+	});
+	db.close();
+	try {
+		const res = await callTool("spool-execute", { command: "cat", stdin_from: "last", output_lines: "all" });
+		assert.equal(res.isError, undefined);
+		assert.equal(res.details.stdinFrom, sourceId);
+		assert.match(textOf(res), /\[stdout:1\] completed/);
+	} finally {
+		await fireShutdown();
+	}
+});

@@ -205,7 +205,7 @@ test("registers 5 tools and /spool command", () => {
 	const execute = tools.get("spool-execute");
 	assert.ok(execute.parameters.properties.expected_ec);
 	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("expected_ec")));
-	assert.match(execute.description, /Bash settings/);
+	assert.match(execute.description, /shellPath\/shellCommandPrefix/);
 });
 
 test("session_start removes bash, preserves read/edit/write, and adds our 5 tools", async () => {
@@ -2572,8 +2572,8 @@ test("spool-execute default tail keeps diagnostic notes, range summary, and dura
 test("spool-execute model-facing description, snippet, and guidelines stay concise and teach context economy", () => {
 	const execute = tools.get("spool-execute");
 	assert.ok(execute.description.length <= 450, `description should be concise: ${execute.description.length}`);
-	assert.match(execute.description, /Execute a shell command in the working directory/);
-	assert.match(execute.description, /Bash settings/);
+	assert.match(execute.description, /Execute a Bash command in the working directory/);
+	assert.match(execute.description, /shellPath\/shellCommandPrefix/);
 	assert.match(execute.description, /spool-query/);
 	assert.match(execute.description, /output_lines/);
 	assert.match(execute.promptSnippet, /call ID/);
