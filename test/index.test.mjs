@@ -20,9 +20,9 @@ import { dirname, join } from "node:path";
 
 const require = createRequire(import.meta.url);
 const tempRoot = existsSync("/tmp/opencode") ? "/tmp/opencode" : undefined;
-const dir = mkdtempSync(join(tempRoot ?? homedir(), tempRoot ? "pi-tool-calls-db-index-" : "pi-tool-calls-db-index-"));
+const dir = mkdtempSync(join(tempRoot ?? homedir(), tempRoot ? "pi-spool-index-" : "pi-spool-index-"));
 const dbPath = join(dir, "calls.sqlite");
-process.env.PI_TOOL_CALLS_DB_PATH = dbPath;
+process.env.PI_SPOOL_DB_PATH = dbPath;
 
 function findJiti() {
 	if (process.env.PI_JITI_PATH) return process.env.PI_JITI_PATH;
@@ -147,10 +147,10 @@ async function fire(event, eventData = {}, eventCtx = ctx) {
 
 beforeEach(async () => {
 	await fire("session_shutdown");
-	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
-	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
-	delete process.env.PI_TOOL_CALLS_MAX_LINES;
-	delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+	delete process.env.PI_SPOOL_INLINE_LINES;
+	delete process.env.PI_SPOOL_INLINE_BYTES;
+	delete process.env.PI_SPOOL_MAX_LINES;
+	delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 });
 
 after(async () => {
@@ -158,16 +158,16 @@ after(async () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-test("registers 4 tools and /toolcalls command", () => {
-	assert.deepEqual([...tools.keys()], ["execute", "query", "list", "delete"]);
-	assert.ok(commands.has("toolcalls"));
+test("registers 4 tools and /spool command", () => {
+	assert.deepEqual([...tools.keys()], ["spool-execute", "spool-query", "spool-list", "spool-delete"]);
+	assert.ok(commands.has("spool"));
 	for (const tool of tools.values()) {
 		assert.ok(tool.description);
 		assert.ok(tool.parameters);
 		assert.ok(tool.promptSnippet);
 		assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0);
 	}
-	const execute = tools.get("execute");
+	const execute = tools.get("spool-execute");
 	assert.match(execute.promptSnippet, /expected_ec/);
 	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("expected_ec")));
 	assert.match(execute.description, /expected_ec/);
@@ -177,7 +177,7 @@ test("session_start removes bash, preserves read/edit/write, and adds our 4 tool
 	await fire("session_start");
 	const active = env.getActiveTools();
 	assert.equal(active.includes("bash"), false);
-	for (const name of ["read", "edit", "write", "execute", "query", "list", "delete"]) {
+	for (const name of ["read", "edit", "write", "spool-execute", "spool-query", "spool-list", "spool-delete"]) {
 		assert.ok(active.includes(name), `${name} should be active`);
 	}
 });
@@ -191,13 +191,13 @@ test("session_shutdown closes the loaded DB and clears state", async () => {
 	};
 	try {
 		await fire("session_start");
-		const res = await callTool("execute", { command: "echo hello" });
+		const res = await callTool("spool-execute", { command: "echo hello" });
 		assert.ok(res.details.id);
 		assert.equal(closes, 0);
 		await fire("session_shutdown");
 		assert.equal(closes, 1);
 		// Next tool call must lazily reopen a fresh DB handle.
-		const reopened = await callTool("execute", { command: "echo reopened" });
+		const reopened = await callTool("spool-execute", { command: "echo reopened" });
 		assert.ok(reopened.details.id);
 		assert.match(textOf(reopened), /reopened/);
 		await fire("session_shutdown");
@@ -207,8 +207,8 @@ test("session_shutdown closes the loaded DB and clears state", async () => {
 	}
 });
 
-test("execute returns a compact stub with ID and EC mismatch hint", async () => {
-	const ok = await callTool("execute", { command: "printf 'alpha\\nbeta\\n'" });
+test("spool-execute returns a compact stub with ID and EC mismatch hint", async () => {
+	const ok = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'" });
 	assert.equal(ok.isError, undefined);
 	assert.match(textOf(ok), /id: \d{8}_\d{6}_\d{3}_[0-9a-f]{8}/);
 	assert.match(textOf(ok), /ec: 0 \(expected 0\) OK/);
@@ -216,7 +216,7 @@ test("execute returns a compact stub with ID and EC mismatch hint", async () => 
 	assert.match(textOf(ok), /Hint: output is already shown above/);
 	assert.equal(ok.details.matched, true);
 
-	const mismatch = await callTool("execute", {
+	const mismatch = await callTool("spool-execute", {
 		command: "printf 'out\\n'; echo 'boom failed' >&2; exit 3",
 		purpose: "intentional failure",
 	});
@@ -225,46 +225,46 @@ test("execute returns a compact stub with ID and EC mismatch hint", async () => 
 	assert.match(textOf(mismatch), /ec: 3 \(expected 0\) MISMATCH/);
 	assert.match(textOf(mismatch), /Preview|preview stderr|\[stderr:1\] boom failed/);
 
-	const capped = await callTool("execute", { command: "true", timeout_ms: 600001 });
+	const capped = await callTool("spool-execute", { command: "true", timeout_ms: 600001 });
 	assert.equal(capped.isError, true);
 	assert.match(textOf(capped), /timeout_ms must be <= 600000/);
 });
 
-test("query deterministic modes: lines, pattern, head, tail, offset, around, summary", async () => {
-	const run = await callTool("execute", {
+test("spool-query deterministic modes: lines, pattern, head, tail, offset, around, summary", async () => {
+	const run = await callTool("spool-execute", {
 		command: "printf 'a.b\\naxb\\nERROR one\\nplain\\nERROR two\\nlast\\n'",
 		purpose: "query-modes-seed",
 	});
 	const id = run.details.id;
 
-	const lines = await callTool("query", { id, mode: "lines", start_line: 2, end_line: 3 });
+	const lines = await callTool("spool-query", { id, mode: "lines", start_line: 2, end_line: 3 });
 	assert.equal(lines.isError, undefined);
 	assert.match(textOf(lines), /\[stdout:2\] axb/);
 	assert.match(textOf(lines), /\[stdout:3\] ERROR one/);
 	assert.equal(textOf(lines).includes("[stdout:1]"), false);
 
-	const literal = await callTool("query", { id, pattern: "a.b", regex: false });
+	const literal = await callTool("spool-query", { id, pattern: "a.b", regex: false });
 	assert.deepEqual(literal.details.showing, 1);
 	assert.match(textOf(literal), /\[stdout:1\] a\.b/);
 
-	const regex = await callTool("query", { id, pattern: "a.b", regex: true });
+	const regex = await callTool("spool-query", { id, pattern: "a.b", regex: true });
 	assert.equal(regex.details.showing, 2);
 	assert.match(textOf(regex), /\[stdout:2\] axb/);
 
-	const head = await callTool("query", { id, mode: "head", limit: 2 });
+	const head = await callTool("spool-query", { id, mode: "head", limit: 2 });
 	assert.match(textOf(head), /\[stdout:1\] a\.b/);
 	assert.match(textOf(head), /\[stdout:2\] axb/);
 	assert.equal(textOf(head).includes("[stdout:3]"), false);
 
-	const headOffset = await callTool("query", { id, mode: "head", limit: 2, offset: 1 });
+	const headOffset = await callTool("spool-query", { id, mode: "head", limit: 2, offset: 1 });
 	assert.match(textOf(headOffset), /\[stdout:2\] axb/);
 	assert.match(textOf(headOffset), /\[stdout:3\] ERROR one/);
 
-	const tail = await callTool("query", { id, mode: "tail", limit: 2 });
+	const tail = await callTool("spool-query", { id, mode: "tail", limit: 2 });
 	assert.match(textOf(tail), /\[stdout:5\] ERROR two/);
 	assert.match(textOf(tail), /\[stdout:6\] last/);
 
-	const tailOffset = await callTool("query", { id, mode: "tail", limit: 2, offset: 5 });
+	const tailOffset = await callTool("spool-query", { id, mode: "tail", limit: 2, offset: 5 });
 	assert.match(textOf(tailOffset), /\[stdout:6\] last/);
 	assert.equal(textOf(tailOffset).includes("[stdout:5] ERROR two"), false);
 
@@ -276,7 +276,7 @@ test("query deterministic modes: lines, pattern, head, tail, offset, around, sum
 	};
 	let around;
 	try {
-		around = await callTool("query", { id, mode: "around", pattern: "ERROR", around: 1 });
+		around = await callTool("spool-query", { id, mode: "around", pattern: "ERROR", around: 1 });
 	} finally {
 		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
 	}
@@ -287,7 +287,7 @@ test("query deterministic modes: lines, pattern, head, tail, offset, around, sum
 	assert.match(textOf(around), /\[stdout:4\] plain/);
 	assert.match(textOf(around), /\[stdout:6\] last/);
 
-	const summary = await callTool("query", { id, mode: "summary", limit: 2 });
+	const summary = await callTool("spool-query", { id, mode: "summary", limit: 2 });
 	assert.equal(summary.details.truncated, true);
 	assert.match(textOf(summary), /showing 2 of 6 matched lines/);
 
@@ -298,17 +298,17 @@ test("query deterministic modes: lines, pattern, head, tail, offset, around, sum
 		[{ id, mode: "head", start_line: 1 }, /start_line\/end_line cannot be combined/],
 	];
 	for (const [params, pattern] of conflicts) {
-		const result = await callTool("query", params);
+		const result = await callTool("spool-query", params);
 		assert.equal(result.isError, true);
 		assert.match(textOf(result), pattern);
 	}
 });
 
-test("query LLM mode sends x-session-ephemeral: 1 and appends usage", async () => {
-	const run = await callTool("execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
+test("spool-query LLM mode sends x-session-ephemeral: 1 and appends usage", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
 	const id = run.details.id;
 	const local = makeCtx(env.pi);
-	const result = await callTool("query", { id, question: "What failed?" }, local.ctx);
+	const result = await callTool("spool-query", { id, question: "What failed?" }, local.ctx);
 	assert.equal(result.isError, undefined);
 	assert.equal(result.details.ephemeral, true);
 	assert.match(textOf(result), /ephemeral answer: ERROR one/);
@@ -318,60 +318,60 @@ test("query LLM mode sends x-session-ephemeral: 1 and appends usage", async () =
 	assert.equal(local.completeCalls[0].context.messages[0].role, "user");
 	assert.ok(usage.some((rec) => rec.kind === "ephemeral"));
 
-	const explicitLlm = await callTool("query", { id, mode: "llm" }, local.ctx);
+	const explicitLlm = await callTool("spool-query", { id, mode: "llm" }, local.ctx);
 	assert.equal(explicitLlm.details.ephemeral, true);
 	assert.equal(local.completeCalls.length, 2);
 	assert.equal(local.completeCalls[1].options.headers["x-session-ephemeral"], "1");
 });
 
-test("list filters by purpose, current session, and EC mismatch", async () => {
-	const first = await callTool("execute", { command: "printf 'ok\\n'", purpose: "seed-alpha" });
-	const second = await callTool("execute", {
+test("spool-list filters by purpose, current session, and EC mismatch", async () => {
+	const first = await callTool("spool-execute", { command: "printf 'ok\\n'", purpose: "seed-alpha" });
+	const second = await callTool("spool-execute", {
 		command: "exit 2",
 		purpose: "seed-beta",
 	});
 	assert.equal(first.details.matched, true);
 	assert.equal(second.details.matched, false);
 
-	const filtered = await callTool("list", { filter: "seed-alpha" });
+	const filtered = await callTool("spool-list", { filter: "seed-alpha" });
 	assert.equal(filtered.details.count, 1);
 	assert.equal(filtered.details.scannedCalls, 1);
 	assert.match(textOf(filtered).split("\n")[0], /\[scanned 1 calls\]/);
 	assert.match(textOf(filtered), new RegExp(first.details.id));
 	assert.equal(textOf(filtered).includes(second.details.id), false);
 
-	const mismatches = await callTool("list", { filter: "seed-", ec_mismatch_only: true });
+	const mismatches = await callTool("spool-list", { filter: "seed-", ec_mismatch_only: true });
 	assert.equal(mismatches.details.count, 1);
 	assert.match(textOf(mismatches), new RegExp(second.details.id));
 
 	const otherSession = makeCtx(env.pi, {
 		sessionManager: { getSessionId: () => "session-B" },
 	});
-	await callTool("execute", { command: "printf 'ok\\n'", purpose: "seed-gamma" }, otherSession.ctx);
-	const currentOnly = await callTool("list", { filter: "seed-", current_session_only: true });
+	await callTool("spool-execute", { command: "printf 'ok\\n'", purpose: "seed-gamma" }, otherSession.ctx);
+	const currentOnly = await callTool("spool-list", { filter: "seed-", current_session_only: true });
 	assert.equal(currentOnly.details.count, 2);
 	assert.equal(textOf(currentOnly).includes("seed-gamma"), false);
 });
 
-test("delete guardrails: confirm and current-session protection", async () => {
-	const current = await callTool("execute", { command: "printf 'keep\\n'", purpose: "delete-current" });
-	const unconfirmed = await callTool("delete", { id: current.details.id, confirm: false });
+test("spool-delete guardrails: confirm and current-session protection", async () => {
+	const current = await callTool("spool-execute", { command: "printf 'keep\\n'", purpose: "delete-current" });
+	const unconfirmed = await callTool("spool-delete", { id: current.details.id, confirm: false });
 	assert.equal(unconfirmed.isError, true);
 	assert.match(textOf(unconfirmed), /confirm: true/);
 
-	const protectedCall = await callTool("delete", { id: current.details.id, confirm: true });
+	const protectedCall = await callTool("spool-delete", { id: current.details.id, confirm: true });
 	assert.equal(protectedCall.isError, true);
 	assert.match(textOf(protectedCall), /current session/);
 
 	const otherSession = makeCtx(env.pi, {
 		sessionManager: { getSessionId: () => "session-B" },
 	});
-	const other = await callTool("execute", { command: "printf 'bye\\n'", purpose: "delete-other" }, otherSession.ctx);
-	const deleted = await callTool("delete", { id: other.details.id, confirm: true });
+	const other = await callTool("spool-execute", { command: "printf 'bye\\n'", purpose: "delete-other" }, otherSession.ctx);
+	const deleted = await callTool("spool-delete", { id: other.details.id, confirm: true });
 	assert.equal(deleted.isError, undefined);
 	assert.equal(deleted.details.deleted_calls, 1);
 
-	const forced = await callTool("delete", {
+	const forced = await callTool("spool-delete", {
 		id: current.details.id,
 		confirm: true,
 		include_current: true,
@@ -379,7 +379,7 @@ test("delete guardrails: confirm and current-session protection", async () => {
 	assert.equal(forced.details.deleted_calls, 1);
 });
 
-test("execute surfaces runCommand dbError as an error result", async () => {
+test("spool-execute surfaces runCommand dbError as an error result", async () => {
 	const runnerModule = await jiti.import("../runner.ts");
 	const jitiWithDbError = createJiti(import.meta.url, {
 		interopDefault: true,
@@ -402,7 +402,7 @@ test("execute surfaces runCommand dbError as an error result", async () => {
 	const isolated = makePi();
 	extensionWithDbError(isolated.pi);
 	try {
-		const result = await isolated.tools.get("execute").execute(
+		const result = await isolated.tools.get("spool-execute").execute(
 			"call-db-error",
 			{ command: "printf 'partial\\n'" },
 			undefined,
@@ -417,8 +417,8 @@ test("execute surfaces runCommand dbError as an error result", async () => {
 	}
 });
 
-test("query LLM mode rejects slice parameters with guidance", async () => {
-	const run = await callTool("execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
+test("spool-query LLM mode rejects slice parameters with guidance", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
 	const id = run.details.id;
 	const local = makeCtx(env.pi);
 	const sliceParams = [
@@ -430,7 +430,7 @@ test("query LLM mode rejects slice parameters with guidance", async () => {
 	];
 	for (const slice of sliceParams) {
 		for (const modeParams of [{ mode: "llm" }, { question: "What failed?" }]) {
-			const result = await callTool("query", { id, ...modeParams, ...slice }, local.ctx);
+			const result = await callTool("spool-query", { id, ...modeParams, ...slice }, local.ctx);
 			assert.equal(result.isError, true, `expected rejection for ${JSON.stringify({ ...modeParams, ...slice })}`);
 			const text = textOf(result);
 			assert.match(text, /deterministic mode/);
@@ -441,18 +441,18 @@ test("query LLM mode rejects slice parameters with guidance", async () => {
 });
 
 test("around mode rejects oversized patterns using the shared db.ts cap", async () => {
-	const run = await callTool("execute", { command: "printf 'alpha one\\nbeta two\\n'" });
+	const run = await callTool("spool-execute", { command: "printf 'alpha one\\nbeta two\\n'" });
 	const id = run.details.id;
-	const oversized = await callTool("query", { id, mode: "around", pattern: "a".repeat(501) });
+	const oversized = await callTool("spool-query", { id, mode: "around", pattern: "a".repeat(501) });
 	assert.equal(oversized.isError, true);
 	assert.match(textOf(oversized), /pattern exceeds 500 characters/);
-	const atCap = await callTool("query", { id, mode: "around", pattern: "a".repeat(500) });
+	const atCap = await callTool("spool-query", { id, mode: "around", pattern: "a".repeat(500) });
 	assert.equal(atCap.isError, undefined);
 	assert.equal(atCap.details.matched, 0);
 });
 
 test("tool parameter descriptions document matcher semantics, UTC cutoffs, and precedence", () => {
-	const queryProps = tools.get("query").parameters.properties;
+	const queryProps = tools.get("spool-query").parameters.properties;
 	assert.match(queryProps.pattern.description, /prefilters lines in both deterministic and llm modes/);
 	assert.match(queryProps.regex.description, /linear-time Thompson NFA/);
 	assert.match(queryProps.regex.description, /full-line testing/);
@@ -460,12 +460,12 @@ test("tool parameter descriptions document matcher semantics, UTC cutoffs, and p
 	assert.match(queryProps.regex.description, /false forces literal substring/);
 	assert.equal(queryProps.regex.description.includes("2048"), false);
 
-	const listProps = tools.get("list").parameters.properties;
+	const listProps = tools.get("spool-list").parameters.properties;
 	assert.match(listProps.filter.description, /Case-insensitive literal substring over purpose, command, or id/);
 	assert.match(listProps.current_session_only.description, /takes precedence over session_id/);
 	assert.match(listProps.session_id.description, /ignored when current_session_only is true/);
 
-	const deleteProps = tools.get("delete").parameters.properties;
+	const deleteProps = tools.get("spool-delete").parameters.properties;
 	assert.match(deleteProps.id.description, /takes precedence over older_than_days and before/);
 	assert.match(deleteProps.before.description, /UTC \(Z\)/);
 });
@@ -487,14 +487,14 @@ test("session_shutdown recovers when close() throws", async () => {
 	console.error = (...args) => errors.push(args.join(" "));
 	try {
 		await fire("session_start");
-		const first = await callTool("execute", { command: "echo before-close-failure" });
+		const first = await callTool("spool-execute", { command: "echo before-close-failure" });
 		assert.ok(first.details.id);
 		await fire("session_shutdown");
 		assert.equal(closes, 1);
 		assert.ok(errors.some((e) => e.includes("close: simulated failure")));
 
 		// State was cleared in finally, so the next tool call reopens a fresh DB handle.
-		const reopened = await callTool("execute", { command: "echo after-close-failure" });
+		const reopened = await callTool("spool-execute", { command: "echo after-close-failure" });
 		assert.equal(reopened.isError, undefined);
 		assert.match(textOf(reopened), /after-close-failure/);
 		await fire("session_shutdown");
@@ -505,7 +505,7 @@ test("session_shutdown recovers when close() throws", async () => {
 	}
 });
 
-test("execute bounds final dbError text and error catch messages", async () => {
+test("spool-execute bounds final dbError text and error catch messages", async () => {
 	const runnerModule = await jiti.import("../runner.ts");
 	let dbErrorText = null;
 	let thrownError = null;
@@ -536,7 +536,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 	console.error = () => {};
 	try {
 		dbErrorText = Array.from({ length: 40 }, (_, i) => `dbError line ${i}: ${"q".repeat(700)}`).join("\n");
-		const dbErrorRes = await isolated.tools.get("execute").execute(
+		const dbErrorRes = await isolated.tools.get("spool-execute").execute(
 			"call-huge-db-error",
 			{ command: "printf 'partial\\n'" },
 			undefined,
@@ -553,7 +553,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 
 		dbErrorText = null;
 		thrownError = "E".repeat(30000);
-		const catchRes = await isolated.tools.get("execute").execute(
+		const catchRes = await isolated.tools.get("spool-execute").execute(
 			"call-huge-catch",
 			{ command: "true" },
 			undefined,
@@ -562,7 +562,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 		);
 		const catchText = textOf(catchRes);
 		assert.equal(catchRes.isError, true);
-		assert.match(catchText, /execute failed:/);
+		assert.match(catchText, /spool-execute failed:/);
 		assert.ok(catchText.length <= 10 * 1024, `catch result too large: ${catchText.length}`);
 		for (const line of catchText.split("\n")) assert.ok(line.length <= 8 * 1024, `catch line too long: ${line.length}`);
 	} finally {
@@ -572,7 +572,7 @@ test("execute bounds final dbError text and error catch messages", async () => {
 });
 
 test("main-context output clips long lines and total characters", async () => {
-	const run = await callTool("execute", {
+	const run = await callTool("spool-execute", {
 		command: "node -e 'for (let i = 0; i < 60; i++) console.log(\"z\".repeat(10000))'",
 		purpose: "huge-lines",
 	});
@@ -584,7 +584,7 @@ test("main-context output clips long lines and total characters", async () => {
 	assert.ok(stub.length <= 10 * 1024);
 	assert.equal(run.isError, undefined);
 
-	const query = await callTool("query", { id: run.details.id, limit: 60 });
+	const query = await callTool("spool-query", { id: run.details.id, limit: 60 });
 	const body = textOf(query);
 	for (const line of body.split("\n")) {
 		assert.ok(line.length <= 8 * 1024, `query line exceeds 8192 chars: ${line.length}`);
@@ -594,11 +594,11 @@ test("main-context output clips long lines and total characters", async () => {
 	assert.ok(body.length <= 10 * 1024, `query result too large: ${body.length}`);
 });
 
-test("execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
+test("spool-execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
 	// Raw inline byte budget raised for this check, but the 8192-char per-line clip still fires.
-	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
+	process.env.PI_SPOOL_INLINE_BYTES = "200000";
 	try {
-		const longLine = await callTool("execute", {
+		const longLine = await callTool("spool-execute", {
 			command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
 			purpose: "inline-line-clip",
 		});
@@ -607,17 +607,17 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 		assert.match(longText, /preview stdout \(first 5\):/);
 		assert.match(longText, /… \[clip\]/);
 		assert.equal(longText.includes("full output included inline"), false);
-		assert.equal(longText.includes("no query needed"), false);
-		assert.match(longText, /Hint: stored output is in SQLite as .*; call query with this id/);
+		assert.equal(longText.includes("no spool-query needed"), false);
+		assert.match(longText, /Hint: stored output is in SQLite as .*; call spool-query with this id/);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+		delete process.env.PI_SPOOL_INLINE_BYTES;
 	}
 
 	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds maxContextChars.
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "500";
-	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
+	process.env.PI_SPOOL_INLINE_LINES = "500";
+	process.env.PI_SPOOL_INLINE_BYTES = "200000";
 	try {
-		const totalClip = await callTool("execute", {
+		const totalClip = await callTool("spool-execute", {
 			command: "node -e 'for (let i = 0; i < 100; i++) console.log(\"row\" + i + \" \" + \"a\".repeat(300))'",
 			purpose: "inline-total-clip",
 		});
@@ -626,22 +626,22 @@ test("execute inline gate refuses clipped line bodies and clipped total stubs", 
 		const clipText = textOf(totalClip);
 		assert.match(clipText, /preview stdout \(first 5\):/);
 		assert.equal(clipText.includes("full output included inline"), false);
-		assert.equal(clipText.includes("no query needed"), false);
-		assert.match(clipText, /Hint: stored output is in SQLite as .*; call query with this id/);
+		assert.equal(clipText.includes("no spool-query needed"), false);
+		assert.match(clipText, /Hint: stored output is in SQLite as .*; call spool-query with this id/);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
-		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+		delete process.env.PI_SPOOL_INLINE_LINES;
+		delete process.env.PI_SPOOL_INLINE_BYTES;
 	}
 });
 
-test("query mode errors header reflects explicit limit and stderr/stdout omissions", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode errors header reflects explicit limit and stderr/stdout omissions", async () => {
+	const seeded = await callTool("spool-execute", {
 		command:
 			'i=1; while [ "$i" -le 50 ]; do echo "err$i" >&2; i=$((i+1)); done; ' +
 			'i=1; while [ "$i" -le 5 ]; do echo "out$i"; i=$((i+1)); done; exit 1',
 		expected_ec: 1,
 	});
-	const result = await callTool("query", { id: seeded.details.id, mode: "errors", limit: 3 });
+	const result = await callTool("spool-query", { id: seeded.details.id, mode: "errors", limit: 3 });
 	assert.equal(result.details.showing, 3);
 	assert.match(
 		textOf(result),
@@ -651,15 +651,15 @@ test("query mode errors header reflects explicit limit and stderr/stdout omissio
 	assert.ok(numberedLines(textOf(result)).includes("[stderr:50] err50"));
 });
 
-test("execute no-match hint does not treat a # comment as a pipeline", async () => {
-	const result = await callTool("execute", { command: "false # | grep" });
+test("spool-execute no-match hint does not treat a # comment as a pipeline", async () => {
+	const result = await callTool("spool-execute", { command: "false # | grep" });
 	assert.equal(result.details.matched, false);
 	assert.equal(textOf(result).includes("final pipeline stage"), false);
 	assert.match(textOf(result), /stderr: \(empty\)/);
 });
 
-test("execute warns about escaped binary bytes and stripped ANSI sequences within the context cap", async () => {
-	const binary = await callTool("execute", {
+test("spool-execute warns about escaped binary bytes and stripped ANSI sequences within the context cap", async () => {
+	const binary = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(Buffer.from([0x61,0x00,0x62,0xff,0x63,0x0a]))'",
 		purpose: "binary-note",
 	});
@@ -671,11 +671,11 @@ test("execute warns about escaped binary bytes and stripped ANSI sequences withi
 		/Note: binary\/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines\./,
 	);
 	assert.ok(binaryText.length <= 10 * 1024);
-	const binaryStored = await callTool("query", { id: binary.details.id, mode: "lines" });
+	const binaryStored = await callTool("spool-query", { id: binary.details.id, mode: "lines" });
 	assert.match(textOf(binaryStored), /\[stdout:1\] a\\0b\\uFFFDc/);
 
 	const payload = "\x1b[31mred\x1b[0m \x1b]0;title\x07ok\n";
-	const ansi = await callTool("execute", {
+	const ansi = await callTool("spool-execute", {
 		command: `node -e 'process.stdout.write(${JSON.stringify(payload)})'`,
 		purpose: "ansi-note",
 	});
@@ -688,11 +688,11 @@ test("execute warns about escaped binary bytes and stripped ANSI sequences withi
 	assert.ok(ansiText.length <= 10 * 1024);
 });
 
-test("/toolcalls prune previews affected calls and requires --yes", async () => {
+test("/spool prune previews affected calls and requires --yes", async () => {
 	await fire("session_shutdown");
-	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	const origPath = process.env.PI_SPOOL_DB_PATH;
 	const pruneDbPath = join(dir, "prune.sqlite");
-	process.env.PI_TOOL_CALLS_DB_PATH = pruneDbPath;
+	process.env.PI_SPOOL_DB_PATH = pruneDbPath;
 	const seed = new dbModule.ToolCallsDB(pruneDbPath);
 	const old = "20200101_000000_000_aaaaaaaa";
 	const current = "20200101_000000_001_bbbbbbbb";
@@ -716,7 +716,7 @@ test("/toolcalls prune previews affected calls and requires --yes", async () => 
 	});
 	seed.close();
 
-	const command = commands.get("toolcalls");
+	const command = commands.get("spool");
 	const previewCtx = makeCtx(env.pi);
 	await command.handler("prune 0", previewCtx.ctx);
 	assert.ok(
@@ -750,50 +750,50 @@ test("/toolcalls prune previews affected calls and requires --yes", async () => 
 	assert.equal(check2.getCall(old), undefined);
 	assert.ok(check2.getCall(current), "current session call must be protected");
 	check2.close();
-	if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
-	else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+	if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+	else process.env.PI_SPOOL_DB_PATH = origPath;
 	await fire("session_shutdown");
 });
 
 test("unwritable DB path returns structured tool errors instead of throwing", async () => {
 	await fire("session_shutdown");
-	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	const origPath = process.env.PI_SPOOL_DB_PATH;
 	// Directories cannot be opened as SQLite DBs; use an existing directory path for a deterministic failure.
-	process.env.PI_TOOL_CALLS_DB_PATH = dir;
+	process.env.PI_SPOOL_DB_PATH = dir;
 	try {
 		for (const [name, params] of [
-			["execute", { command: "echo hi" }],
-			["query", { id: "20200101_000000_000_aaaaaaaa" }],
-			["list", {}],
-			["delete", { confirm: true, older_than_days: 1 }],
+			["spool-execute", { command: "echo hi" }],
+			["spool-query", { id: "20200101_000000_000_aaaaaaaa" }],
+			["spool-list", {}],
+			["spool-delete", { confirm: true, older_than_days: 1 }],
 		]) {
 			const res = await callTool(name, params);
 			assert.equal(res.isError, true, `${name} should return a structured error`);
 			assert.match(textOf(res), new RegExp(`${name} failed:`));
 		}
 		const cmdCtx = makeCtx(env.pi);
-		await commands.get("toolcalls").handler("stats", cmdCtx.ctx);
-		assert.ok(cmdCtx.notifications.some((n) => n.level === "error" && n.message.includes("/toolcalls failed:")));
+		await commands.get("spool").handler("stats", cmdCtx.ctx);
+		assert.ok(cmdCtx.notifications.some((n) => n.level === "error" && n.message.includes("/spool failed:")));
 	} finally {
-		if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
-		else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+		else process.env.PI_SPOOL_DB_PATH = origPath;
 		await fire("session_shutdown");
 	}
 });
 
-test("execute accepts absolute and relative cwd and stores the resolved path", async () => {
+test("spool-execute accepts absolute and relative cwd and stores the resolved path", async () => {
 	const sub = join(dir, "sub", "nested");
 	mkdirSync(sub, { recursive: true });
 
-	const abs = await callTool("execute", { command: "pwd", cwd: sub, purpose: "cwd-abs" });
+	const abs = await callTool("spool-execute", { command: "pwd", cwd: sub, purpose: "cwd-abs" });
 	assert.equal(abs.details.matched, true);
 	assert.match(textOf(abs), new RegExp(`\\[stdout:1\\] ${sub.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 
-	const rel = await callTool("execute", { command: "pwd", cwd: "sub/nested", purpose: "cwd-rel" });
+	const rel = await callTool("spool-execute", { command: "pwd", cwd: "sub/nested", purpose: "cwd-rel" });
 	assert.equal(rel.details.matched, true);
 	assert.match(textOf(rel), new RegExp(`\\[stdout:1\\] ${sub.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 
-	const missing = await callTool("execute", { command: "pwd", cwd: join(dir, "does-not-exist") });
+	const missing = await callTool("spool-execute", { command: "pwd", cwd: join(dir, "does-not-exist") });
 	assert.equal(missing.details.actualEc, -1);
 	assert.match(textOf(missing), /spawn error/);
 
@@ -809,33 +809,33 @@ test("execute accepts absolute and relative cwd and stores the resolved path", a
 	}
 });
 
-test("list output_pattern searches stored output text only, with bounded snippets and regex", async () => {
-	const inOutput = await callTool("execute", {
+test("spool-list output_pattern searches stored output text only, with bounded snippets and regex", async () => {
+	const inOutput = await callTool("spool-execute", {
 		command: "printf 'before\\nCANARY-789: hidden in output\\nafter\\n'",
 		purpose: "plain-output-search",
 	});
-	const inPurposeOnly = await callTool("execute", {
+	const inPurposeOnly = await callTool("spool-execute", {
 		command: "printf 'nothing here\\n'",
 		purpose: "mentions CANARY-789 in purpose",
 	});
-	const found = await callTool("list", { output_pattern: "CANARY-789" });
+	const found = await callTool("spool-list", { output_pattern: "CANARY-789" });
 	assert.equal(found.isError, undefined);
 	assert.equal(found.details.count, 1);
 	assert.match(textOf(found), new RegExp(inOutput.details.id));
 	assert.equal(textOf(found).includes(inPurposeOnly.details.id), false);
 	assert.match(textOf(found), /\| match \[stdout:2\] CANARY-789: hidden in output/);
 
-	const regex = await callTool("list", { output_pattern: "CANARY-[0-9]{3}", output_regex: true });
+	const regex = await callTool("spool-list", { output_pattern: "CANARY-[0-9]{3}", output_regex: true });
 	assert.equal(regex.details.count, 1);
-	const literal = await callTool("list", { output_pattern: "CANARY-[0-9]{3}", output_regex: false });
+	const literal = await callTool("spool-list", { output_pattern: "CANARY-[0-9]{3}", output_regex: false });
 	assert.equal(literal.details.count, 0);
 	assert.equal(literal.details.scanCapped, false);
 
-	const longLine = await callTool("execute", {
+	const longLine = await callTool("spool-execute", {
 		command: 'node -e \'console.log("prefix CANARY-789 " + "x".repeat(300))\'',
 		purpose: "long-canary-line",
 	});
-	const long = await callTool("list", { output_pattern: "CANARY-789", filter: "long-canary-line" });
+	const long = await callTool("spool-list", { output_pattern: "CANARY-789", filter: "long-canary-line" });
 	assert.equal(long.details.count, 1);
 	const longRow = textOf(long).split("\n").find((row) => row.startsWith(longLine.details.id));
 	assert.ok(longRow);
@@ -846,19 +846,19 @@ test("list output_pattern searches stored output text only, with bounded snippet
 	assert.match(snippet, /^prefix CANARY-789 /);
 	assert.match(snippet, /…$/);
 
-	const oversized = await callTool("list", { output_pattern: "a".repeat(501) });
+	const oversized = await callTool("spool-list", { output_pattern: "a".repeat(501) });
 	assert.equal(oversized.isError, true);
 	assert.match(textOf(oversized), /output_pattern exceeds 500 characters/);
 
-	const listTool = tools.get("list");
+	const listTool = tools.get("spool-list");
 	assert.match(listTool.promptSnippet, /output_pattern/);
 	assert.ok(listTool.promptGuidelines.some((rule) => rule.includes("output_pattern")));
 	assert.match(listTool.parameters.properties.output_pattern.description, /stdout\/stderr/);
 	assert.match(listTool.parameters.properties.output_regex.description, /false forces literal substring/);
 });
 
-test("list output_pattern marks a bounded scan in the header and details", async () => {
-	const seeded = await callTool("execute", { command: "printf 'needle\\n'", purpose: "scan-capped-seed" });
+test("spool-list output_pattern marks a bounded scan in the header and details", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'needle\\n'", purpose: "scan-capped-seed" });
 	assert.ok(seeded.details.id);
 	const original = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
 	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
@@ -870,7 +870,7 @@ test("list output_pattern marks a bounded scan in the header and details", async
 		};
 	};
 	try {
-		const res = await callTool("list", { output_pattern: "needle" });
+		const res = await callTool("spool-list", { output_pattern: "needle" });
 		assert.equal(res.isError, undefined);
 		assert.match(textOf(res).split("\n")[0], /\[scan capped\]/);
 		assert.equal(res.details.scanCapped, true);
@@ -882,7 +882,7 @@ test("list output_pattern marks a bounded scan in the header and details", async
 	}
 });
 
-test("execute script_path runs a multi-line script file without shell quoting", async () => {
+test("spool-execute script_path runs a multi-line script file without shell quoting", async () => {
 	const scriptDir = join(dir, "script-dir");
 	mkdirSync(scriptDir, { recursive: true });
 	const scriptRel = "script-dir/run.sh";
@@ -897,7 +897,7 @@ test("execute script_path runs a multi-line script file without shell quoting", 
 	].join("\n") + "\n";
 	writeFileSync(scriptAbs, script);
 
-	const ok = await callTool("execute", { script_path: scriptRel, purpose: "script-purpose" });
+	const ok = await callTool("spool-execute", { script_path: scriptRel, purpose: "script-purpose" });
 	assert.equal(ok.isError, undefined);
 	assert.equal(ok.details.matched, true);
 	const out = textOf(ok);
@@ -905,7 +905,7 @@ test("execute script_path runs a multi-line script file without shell quoting", 
 	assert.ok(out.includes(`[stdout:2] double: ${process.env.HOME}`));
 	assert.match(out, /\[stdout:3\] heredoc \$UNEXPANDED 'literal' "quoted"/);
 
-	const defaultPurpose = await callTool("execute", { script_path: scriptAbs });
+	const defaultPurpose = await callTool("spool-execute", { script_path: scriptAbs });
 	assert.equal(defaultPurpose.isError, undefined);
 	assert.equal(defaultPurpose.details.matched, true);
 
@@ -923,25 +923,25 @@ test("execute script_path runs a multi-line script file without shell quoting", 
 	}
 
 	for (const badPath of ["script-dir/no-such.sh", "script-dir"]) {
-		const missing = await callTool("execute", { script_path: badPath });
+		const missing = await callTool("spool-execute", { script_path: badPath });
 		assert.equal(missing.isError, true, `expected error for ${badPath}`);
 		assert.match(textOf(missing), /script_path (not found or not readable|realpath failed)/);
 	}
 	for (const params of [{}, { command: "echo hi", script_path: scriptRel }]) {
-		const bad = await callTool("execute", params);
+		const bad = await callTool("spool-execute", params);
 		assert.equal(bad.isError, true);
 		assert.match(textOf(bad), /exactly one of command or script_path/);
 	}
-	assert.match(tools.get("execute").promptGuidelines.join(" "), /script_path/);
-	assert.match(tools.get("execute").description, /script_path/);
-	assert.match(tools.get("execute").parameters.properties.script_path.description, /relative to cwd or absolute/);
-	assert.match(tools.get("execute").description, /1 MiB/);
-	assert.match(tools.get("execute").promptGuidelines.join(" "), /1 MiB/);
-	assert.match(tools.get("execute").parameters.properties.script_path.description, /<= 1 MiB/);
+	assert.match(tools.get("spool-execute").promptGuidelines.join(" "), /script_path/);
+	assert.match(tools.get("spool-execute").description, /script_path/);
+	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /relative to cwd or absolute/);
+	assert.match(tools.get("spool-execute").description, /1 MiB/);
+	assert.match(tools.get("spool-execute").promptGuidelines.join(" "), /1 MiB/);
+	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /<= 1 MiB/);
 });
 
-test("execute script_path confines symlinks to cwd, caps file size at 1 MiB, and truncates default purpose", async () => {
-	const outsideDir = mkdtempSync(join(tempRoot ?? homedir(), "pi-tool-calls-db-outside-"));
+test("spool-execute script_path confines symlinks to cwd, caps file size at 1 MiB, and truncates default purpose", async () => {
+	const outsideDir = mkdtempSync(join(tempRoot ?? homedir(), "pi-spool-outside-"));
 	const scriptsDir = join(dir, "confine-scripts");
 	mkdirSync(scriptsDir, { recursive: true });
 	try {
@@ -949,7 +949,7 @@ test("execute script_path confines symlinks to cwd, caps file size at 1 MiB, and
 		writeFileSync(outsideScript, "echo escaped\n");
 		const escapeLink = join(scriptsDir, "escape.sh");
 		symlinkSync(outsideScript, escapeLink);
-		const escaped = await callTool("execute", { script_path: escapeLink });
+		const escaped = await callTool("spool-execute", { script_path: escapeLink });
 		assert.equal(escaped.isError, true);
 		assert.equal(escaped.details.reason, "outside_cwd");
 		assert.match(textOf(escaped), /script_path must resolve inside cwd/);
@@ -961,14 +961,14 @@ test("execute script_path confines symlinks to cwd, caps file size at 1 MiB, and
 		} finally {
 			closeSync(fd);
 		}
-		const tooBig = await callTool("execute", { script_path: bigPath });
+		const tooBig = await callTool("spool-execute", { script_path: bigPath });
 		assert.equal(tooBig.isError, true);
 		assert.equal(tooBig.details.reason, "too_large");
 		assert.match(textOf(tooBig), /script_path exceeds 1 MiB/);
 
 		const longScriptPath = join(scriptsDir, `${"p".repeat(180)}.sh`);
 		writeFileSync(longScriptPath, "echo confined-ok\n");
-		const ok = await callTool("execute", { script_path: longScriptPath });
+		const ok = await callTool("spool-execute", { script_path: longScriptPath });
 		assert.equal(ok.isError, undefined);
 		assert.match(textOf(ok), /confined-ok/);
 		await fire("session_shutdown");
@@ -985,8 +985,8 @@ test("execute script_path confines symlinks to cwd, caps file size at 1 MiB, and
 	}
 });
 
-test("query declares outputSchema and returns structuredContent with accurate line numbers", async () => {
-	const schema = tools.get("query").outputSchema;
+test("spool-query declares outputSchema and returns structuredContent with accurate line numbers", async () => {
+	const schema = tools.get("spool-query").outputSchema;
 	assert.ok(schema, "query tool should declare outputSchema");
 	for (const key of [
 		"id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated",
@@ -998,12 +998,12 @@ test("query declares outputSchema and returns structuredContent with accurate li
 	assert.equal(schema.required.includes("ephemeral"), false);
 	assert.equal(schema.required.includes("answer"), false);
 
-	const run = await callTool("execute", {
+	const run = await callTool("spool-execute", {
 		command: "printf 'alpha\\nERROR one\\nbeta\\nERROR two\\nlast\\n'",
 		purpose: "structured-query-seed",
 	});
 	const id = run.details.id;
-	const lines = await callTool("query", { id, pattern: "ERROR" });
+	const lines = await callTool("spool-query", { id, pattern: "ERROR" });
 	assert.deepEqual(lines.structuredContent, {
 		id,
 		mode: "lines",
@@ -1014,7 +1014,7 @@ test("query declares outputSchema and returns structuredContent with accurate li
 		truncated: false,
 	});
 
-	const around = await callTool("query", { id, mode: "around", pattern: "ERROR", around: 1 });
+	const around = await callTool("spool-query", { id, mode: "around", pattern: "ERROR", around: 1 });
 	assert.deepEqual(around.structuredContent, {
 		id,
 		mode: "around",
@@ -1025,7 +1025,7 @@ test("query declares outputSchema and returns structuredContent with accurate li
 		truncated: false,
 	});
 
-	const head = await callTool("query", { id, mode: "head", limit: 2 });
+	const head = await callTool("spool-query", { id, mode: "head", limit: 2 });
 	assert.deepEqual(head.structuredContent, {
 		id,
 		mode: "head",
@@ -1036,8 +1036,8 @@ test("query declares outputSchema and returns structuredContent with accurate li
 		truncated: true,
 	});
 
-	const many = await callTool("execute", { command: "seq 1 250", purpose: "structured-cap" });
-	const capped = await callTool("query", { id: many.details.id, limit: 200 });
+	const many = await callTool("spool-execute", { command: "seq 1 250", purpose: "structured-cap" });
+	const capped = await callTool("spool-query", { id: many.details.id, limit: 200 });
 	assert.equal(capped.structuredContent.matched_line_nos.length, 200);
 	assert.equal(capped.structuredContent.shown_line_nos.length, 200);
 	assert.equal(capped.structuredContent.matched, 250);
@@ -1045,7 +1045,7 @@ test("query declares outputSchema and returns structuredContent with accurate li
 	assert.equal(capped.structuredContent.truncated, true);
 
 	const local = makeCtx(env.pi);
-	const llm = await callTool("query", { id, question: "What failed?" }, local.ctx);
+	const llm = await callTool("spool-query", { id, question: "What failed?" }, local.ctx);
 	assert.equal(llm.structuredContent.id, id);
 	assert.equal(llm.structuredContent.mode, "llm");
 	assert.deepEqual(llm.structuredContent.matched_line_nos, []);
@@ -1057,7 +1057,7 @@ test("query declares outputSchema and returns structuredContent with accurate li
 	assert.equal(llm.structuredContent.answer, "ephemeral answer: ERROR one");
 });
 
-test("list output_pattern stays fast with many lines per call and accurate snippets", async () => {
+test("spool-list output_pattern stays fast with many lines per call and accurate snippets", async () => {
 	await fire("session_shutdown");
 	const seedDb = new dbModule.ToolCallsDB(dbPath);
 	const ids = [];
@@ -1096,7 +1096,7 @@ test("list output_pattern stays fast with many lines per call and accurate snipp
 	}
 
 	const started = Date.now();
-	const res = await callTool("list", { output_pattern: "BULK-CANARY", limit: 20 });
+	const res = await callTool("spool-list", { output_pattern: "BULK-CANARY", limit: 20 });
 	const elapsed = Date.now() - started;
 	assert.equal(res.isError, undefined);
 	assert.equal(res.details.count, 20);
@@ -1112,30 +1112,30 @@ test("list output_pattern stays fast with many lines per call and accurate snipp
 	assert.ok(text.split("\n")[1].startsWith(ids[19]));
 });
 
-test("nested-quantifier regex patterns match correctly in list and query", async () => {
-	const run = await callTool("execute", {
+test("nested-quantifier regex patterns match correctly in spool-list and spool-query", async () => {
+	const run = await callTool("spool-execute", {
 		command: "printf 'aaab (a+)+b\\n'",
 		purpose: "nfa-regex-seed",
 	});
 	const id = run.details.id;
 	for (const pattern of ["(a+)+b", "(\\w+)+", "(a|aa)+", "(?:a|aa)+"]) {
-		const listed = await callTool("list", { output_pattern: pattern, filter: "nfa-regex-seed" });
+		const listed = await callTool("spool-list", { output_pattern: pattern, filter: "nfa-regex-seed" });
 		assert.equal(listed.isError, undefined, pattern);
 		assert.equal(listed.details.count, 1, pattern);
 		assert.match(textOf(listed), /\| match \[stdout:1\] aaab \(a\+\)\+b/, pattern);
 
-		const queried = await callTool("query", { id, pattern });
+		const queried = await callTool("spool-query", { id, pattern });
 		assert.equal(queried.isError, undefined, pattern);
 		assert.equal(queried.details.matched, 1, pattern);
 	}
-	const literal = await callTool("list", { output_pattern: "(a+)+b", output_regex: false, filter: "nfa-regex-seed" });
+	const literal = await callTool("spool-list", { output_pattern: "(a+)+b", output_regex: false, filter: "nfa-regex-seed" });
 	assert.equal(literal.isError, undefined);
 	assert.equal(literal.details.count, 1);
 	assert.match(textOf(literal), /\| match \[stdout:1\] aaab \(a\+\)\+b/);
 });
 
 test("overlapping unparenthesized catastrophic quantifiers evaluate quickly in tool handlers", async () => {
-	const run = await callTool("execute", {
+	const run = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"a\".repeat(2000)+\"b\\n\")'",
 		purpose: "nfa-redos-seed",
 	});
@@ -1150,8 +1150,8 @@ test("overlapping unparenthesized catastrophic quantifiers evaluate quickly in t
 		"a{1,100}a{1,100}.*b",
 	]) {
 		const started = Date.now();
-		const listed = await callTool("list", { output_pattern: pattern, filter: "nfa-redos-seed" });
-		const queried = await callTool("query", { id, pattern });
+		const listed = await callTool("spool-list", { output_pattern: pattern, filter: "nfa-redos-seed" });
+		const queried = await callTool("spool-query", { id, pattern });
 		assert.ok(Date.now() - started < 250, `evaluating ${pattern} in tool handlers took too long`);
 		assert.equal(listed.isError, undefined, pattern);
 		assert.equal(listed.details.count, 1, pattern);
@@ -1160,8 +1160,8 @@ test("overlapping unparenthesized catastrophic quantifiers evaluate quickly in t
 	}
 });
 
-test("group-prefix and bounded regexes are accepted and match in query and list", async () => {
-	const run = await callTool("execute", {
+test("group-prefix and bounded regexes are accepted and match in spool-query and spool-list", async () => {
+	const run = await callTool("spool-execute", {
 		command: "printf 'foo 12:34:56\\naaaab 192.168.1.10 CANARY-789\\n'",
 		purpose: "safe-regex-seed",
 	});
@@ -1175,49 +1175,49 @@ test("group-prefix and bounded regexes are accepted and match in query and list"
 		["CANARY-[0-9]{3}", "aaaab 192.168.1.10 CANARY-789"],
 		["a.b", "aaaab 192.168.1.10 CANARY-789"],
 	]) {
-		const queried = await callTool("query", { id, pattern });
+		const queried = await callTool("spool-query", { id, pattern });
 		assert.equal(queried.isError, undefined, pattern);
 		assert.ok(textOf(queried).includes(expected), `${pattern}: ${textOf(queried)}`);
-		const listed = await callTool("list", { output_pattern: pattern, filter: "safe-regex-seed" });
+		const listed = await callTool("spool-list", { output_pattern: pattern, filter: "safe-regex-seed" });
 		assert.equal(listed.isError, undefined, pattern);
 		assert.equal(listed.details.count, 1, pattern);
 	}
 });
 
-test("invalid regex fallback is loudly disclosed in query (deterministic and llm) and list", async () => {
-	const seeded = await callTool("execute", {
+test("invalid regex fallback is loudly disclosed in spool-query (deterministic and llm) and spool-list", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "printf 'plain line\\ncontains foo[ literal\\n'",
 		purpose: "regex-fallback-seed",
 	});
 	const id = seeded.details.id;
-	const queried = await callTool("query", { id, pattern: "foo[" });
+	const queried = await callTool("spool-query", { id, pattern: "foo[" });
 	assert.equal(queried.isError, undefined);
 	assert.equal(queried.details.regexFallback, true);
 	assert.equal(queried.structuredContent.regexFallback, true);
 	assert.match(textOf(queried), /invalid regex treated as literal substring/);
 	assert.match(textOf(queried), /\[stdout:2\] contains foo\[ literal/);
 
-	const around = await callTool("query", { id, mode: "around", pattern: "foo[" });
+	const around = await callTool("spool-query", { id, mode: "around", pattern: "foo[" });
 	assert.equal(around.isError, undefined);
 	assert.equal(around.details.regexFallback, true);
 	assert.match(textOf(around), /invalid regex treated as literal substring/);
 
 	const llmCtx = makeCtx(env.pi);
-	const answered = await callTool("query", { id, question: "What failed?", pattern: "foo[" }, llmCtx.ctx);
+	const answered = await callTool("spool-query", { id, question: "What failed?", pattern: "foo[" }, llmCtx.ctx);
 	assert.equal(answered.isError, undefined);
 	assert.equal(answered.details.regexFallback, true);
 	assert.equal(answered.structuredContent.regexFallback, true);
 	assert.match(textOf(answered), /invalid regex treated as literal substring/);
 
-	const listed = await callTool("list", { output_pattern: "foo[", filter: "regex-fallback-seed" });
+	const listed = await callTool("spool-list", { output_pattern: "foo[", filter: "regex-fallback-seed" });
 	assert.equal(listed.isError, undefined);
 	assert.equal(listed.details.regexFallback, true);
 	assert.match(textOf(listed).split("\n")[0], /invalid regex treated as literal substring/);
 	assert.match(textOf(listed), /\| match \[stdout:2\] contains foo\[ literal/);
 });
 
-test("regex budget expiry returns loudly disclosed partial results in query and list", async () => {
-	const seeded = await callTool("execute", {
+test("regex budget expiry returns loudly disclosed partial results in spool-query and spool-list", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "printf 'aaa\\n'",
 		purpose: "regex-budget-seed",
 	});
@@ -1228,18 +1228,18 @@ test("regex budget expiry returns loudly disclosed partial results in query and 
 	let ticks = 0;
 	Date.now = () => realNow() + ++ticks * 1000;
 	try {
-		const queried = await callTool("query", { id, pattern: "a+" });
+		const queried = await callTool("spool-query", { id, pattern: "a+" });
 		assert.equal(queried.isError, undefined);
 		assert.equal(queried.details.budgetExceeded, true);
 		assert.equal(queried.structuredContent.budgetExceeded, true);
 		assert.match(textOf(queried), /regex budget exceeded — partial results/);
 
-		const listed = await callTool("list", { output_pattern: "a+", filter: "regex-budget-seed" });
+		const listed = await callTool("spool-list", { output_pattern: "a+", filter: "regex-budget-seed" });
 		assert.equal(listed.isError, undefined);
 		assert.equal(listed.details.budgetExceeded, true);
 		assert.match(textOf(listed).split("\n")[0], /regex budget exceeded — partial results/);
 
-		const around = await callTool("query", { id, mode: "around", pattern: "a+", around: 1 });
+		const around = await callTool("spool-query", { id, mode: "around", pattern: "a+", around: 1 });
 		assert.equal(around.isError, undefined);
 		assert.equal(around.details.budgetExceeded, true);
 		assert.equal(around.structuredContent.budgetExceeded, true);
@@ -1250,36 +1250,36 @@ test("regex budget expiry returns loudly disclosed partial results in query and 
 });
 
 test("regex modes test full 64 KiB lines without a 2048-char input cap", async () => {
-	const seeded = await callTool("execute", {
+	const seeded = await callTool("spool-execute", {
 		command: 'node -e \'process.stdout.write("a".repeat(65000) + "TAILCANARY\\n")\'',
 		purpose: "full-line-cap-seed",
 	});
 	const id = seeded.details.id;
 	assert.equal(seeded.details.stdoutLines, 1);
 
-	const queried = await callTool("query", { id, pattern: "a+TAILCANARY$" });
+	const queried = await callTool("spool-query", { id, pattern: "a+TAILCANARY$" });
 	assert.equal(queried.isError, undefined);
 	assert.equal(queried.details.matched, 1, "regex must find a match beyond 2048 chars");
 	assert.equal(queried.details.regexFallback, undefined);
 	assert.equal(queried.structuredContent.matched_line_nos[0], 1);
 
-	const anchored = await callTool("query", { id, pattern: "TAILCANARY$" });
+	const anchored = await callTool("spool-query", { id, pattern: "TAILCANARY$" });
 	assert.equal(anchored.details.matched, 1);
 
-	const listed = await callTool("list", { output_pattern: "a+TAILCANARY$", filter: "full-line-cap-seed" });
+	const listed = await callTool("spool-list", { output_pattern: "a+TAILCANARY$", filter: "full-line-cap-seed" });
 	assert.equal(listed.isError, undefined);
 	assert.equal(listed.details.count, 1);
 	assert.equal(listed.details.regexFallback, undefined);
 });
 
-test("heavy NFA on long lines aborts list within 2 seconds with partial results", async () => {
-	const seeded = await callTool("execute", {
+test("heavy NFA on long lines aborts spool-list within 2 seconds with partial results", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'for (let i=0;i<10;i++) process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
 		purpose: "heavy-nfa-seed",
 	});
 	assert.ok(seeded.details.id);
 	const started = Date.now();
-	const listed = await callTool("list", {
+	const listed = await callTool("spool-list", {
 		output_pattern: "(?:a|aa){400}b",
 		filter: "heavy-nfa-seed",
 	});
@@ -1291,14 +1291,14 @@ test("heavy NFA on long lines aborts list within 2 seconds with partial results"
 	}
 });
 
-test("list ignores empty or whitespace output_pattern without fake snippets", async () => {
-	const run = await callTool("execute", {
+test("spool-list ignores empty or whitespace output_pattern without fake snippets", async () => {
+	const run = await callTool("spool-execute", {
 		command: "printf '   hello world\\n'",
 		purpose: "blank-pattern-seed",
 	});
 	assert.ok(run.details.id);
 	for (const output_pattern of ["", "   "]) {
-		const res = await callTool("list", { output_pattern, filter: "blank-pattern-seed" });
+		const res = await callTool("spool-list", { output_pattern, filter: "blank-pattern-seed" });
 		assert.equal(res.isError, undefined, `failed for ${JSON.stringify(output_pattern)}`);
 		assert.equal(res.details.count, 1);
 		assert.equal(res.details.scannedLines, undefined);
@@ -1307,12 +1307,12 @@ test("list ignores empty or whitespace output_pattern without fake snippets", as
 	}
 });
 
-test("query around mode reports up to 200 matched_line_nos", async () => {
-	const run = await callTool("execute", {
+test("spool-query around mode reports up to 200 matched_line_nos", async () => {
+	const run = await callTool("spool-execute", {
 		command: "node -e 'for (let i=1;i<=120;i++) console.log(\"MATCH-\"+i)'",
 		purpose: "around-200-matched",
 	});
-	const res = await callTool("query", {
+	const res = await callTool("spool-query", {
 		id: run.details.id,
 		mode: "around",
 		pattern: "MATCH-",
@@ -1326,8 +1326,8 @@ test("query around mode reports up to 200 matched_line_nos", async () => {
 	assert.equal(res.structuredContent.shown_line_nos.length, 120);
 });
 
-test("query LLM mode discloses budget expiry from a heavy NFA pattern in text, details, and structuredContent", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query LLM mode discloses budget expiry from a heavy NFA pattern in text, details, and structuredContent", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
 		purpose: "llm-budget-seed",
 	});
@@ -1339,7 +1339,7 @@ test("query LLM mode discloses budget expiry from a heavy NFA pattern in text, d
 	try {
 		const local = makeCtx(env.pi);
 		const res = await callTool(
-			"query",
+			"spool-query",
 			{ id, question: "What failed?", pattern: "(?:a|aa){400}b" },
 			local.ctx,
 		);
@@ -1354,8 +1354,8 @@ test("query LLM mode discloses budget expiry from a heavy NFA pattern in text, d
 	}
 });
 
-test("list discloses shared budget expiry during the snippet phase instead of silently dropping matches", async () => {
-	await callTool("execute", {
+test("spool-list discloses shared budget expiry during the snippet phase instead of silently dropping matches", async () => {
+	await callTool("spool-execute", {
 		command: "printf 'SNIPPET-CANARY\\n'",
 		purpose: "snippet-budget-seed",
 	});
@@ -1372,7 +1372,7 @@ test("list discloses shared budget expiry during the snippet phase instead of si
 		return result;
 	};
 	try {
-		const listed = await callTool("list", {
+		const listed = await callTool("spool-list", {
 			output_pattern: "SNIPPET-CANARY",
 			filter: "snippet-budget-seed",
 		});
@@ -1388,8 +1388,8 @@ test("list discloses shared budget expiry during the snippet phase instead of si
 	}
 });
 
-test("list merges snippetFlags passed as findFirstMatch's 4th argument", async () => {
-	await callTool("execute", {
+test("spool-list merges snippetFlags passed as findFirstMatch's 4th argument", async () => {
+	await callTool("spool-execute", {
 		command: "printf 'FLAG-CANARY\\n'",
 		purpose: "snippet-flags-seed",
 	});
@@ -1404,7 +1404,7 @@ test("list merges snippetFlags passed as findFirstMatch's 4th argument", async (
 		return undefined;
 	};
 	try {
-		const listed = await callTool("list", {
+		const listed = await callTool("spool-list", {
 			output_pattern: "FLAG-CANARY",
 			filter: "snippet-flags-seed",
 		});
@@ -1421,7 +1421,7 @@ test("list merges snippetFlags passed as findFirstMatch's 4th argument", async (
 	}
 });
 
-test("execute script_path passes canonical realpaths to runCommand to close the TOCTOU gap", async () => {
+test("spool-execute script_path passes canonical realpaths to runCommand to close the TOCTOU gap", async () => {
 	const runnerModule = await jiti.import("../runner.ts");
 	const linkDir = join(dir, "toctou-scripts");
 	mkdirSync(linkDir, { recursive: true });
@@ -1452,7 +1452,7 @@ test("execute script_path passes canonical realpaths to runCommand to close the 
 	const isolated = makePi();
 	extensionWithCapture(isolated.pi);
 	try {
-		const res = await isolated.tools.get("execute").execute(
+		const res = await isolated.tools.get("spool-execute").execute(
 			"call-toctou",
 			{ script_path: link, purpose: "toctou-canonical" },
 			undefined,
@@ -1476,14 +1476,14 @@ test("execute script_path passes canonical realpaths to runCommand to close the 
 		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
 	}
 	// realCwd === "/" makes containment vacuous, so reject conservatively.
-	const fromRoot = await callTool("execute", { cwd: "/", script_path: link });
+	const fromRoot = await callTool("spool-execute", { cwd: "/", script_path: link });
 	assert.equal(fromRoot.isError, true);
 	assert.equal(fromRoot.details.reason, "outside_cwd");
 	assert.match(textOf(fromRoot), /script_path must resolve inside cwd/);
 });
 
-test("list with output_regex: false does not flag budgetExceeded or partial snippets for literal scans", async () => {
-	await callTool("execute", {
+test("spool-list with output_regex: false does not flag budgetExceeded or partial snippets for literal scans", async () => {
+	await callTool("spool-execute", {
 		command: "printf 'LITERAL-CANARY\\n'",
 		purpose: "literal-budget-seed",
 	});
@@ -1501,7 +1501,7 @@ test("list with output_regex: false does not flag budgetExceeded or partial snip
 		return result;
 	};
 	try {
-		const listed = await callTool("list", {
+		const listed = await callTool("spool-list", {
 			output_pattern: "LITERAL-CANARY",
 			output_regex: false,
 			filter: "literal-budget-seed",
@@ -1520,22 +1520,22 @@ test("list with output_regex: false does not flag budgetExceeded or partial snip
 	}
 });
 
-test("delete rejects blank id instead of letting it bypass age selectors", async () => {
+test("spool-delete rejects blank id instead of letting it bypass age selectors", async () => {
 	await fire("session_shutdown");
-	const origPath = process.env.PI_TOOL_CALLS_DB_PATH;
+	const origPath = process.env.PI_SPOOL_DB_PATH;
 	const blankIdDbPath = join(dir, "blank-id.sqlite");
-	process.env.PI_TOOL_CALLS_DB_PATH = blankIdDbPath;
+	process.env.PI_SPOOL_DB_PATH = blankIdDbPath;
 	try {
-		const seeded = await callTool("execute", {
+		const seeded = await callTool("spool-execute", {
 			command: "printf 'recent\\n'",
 			purpose: "blank-id-seed",
 		});
 		assert.ok(seeded.details.id);
 		for (const id of ["", "   "]) {
-			const res = await callTool("delete", { id, confirm: true, older_than_days: 30 });
+			const res = await callTool("spool-delete", { id, confirm: true, older_than_days: 30 });
 			assert.equal(res.isError, true, `expected rejection for ${JSON.stringify(id)}`);
 			assert.equal(res.details.reason, "blank_id");
-			assert.match(textOf(res), /delete id must not be blank/);
+			assert.match(textOf(res), /spool-delete id must not be blank/);
 		}
 		await fire("session_shutdown");
 		const check = new dbModule.ToolCallsDB(blankIdDbPath);
@@ -1545,8 +1545,8 @@ test("delete rejects blank id instead of letting it bypass age selectors", async
 			check.close();
 		}
 	} finally {
-		if (origPath === undefined) delete process.env.PI_TOOL_CALLS_DB_PATH;
-		else process.env.PI_TOOL_CALLS_DB_PATH = origPath;
+		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+		else process.env.PI_SPOOL_DB_PATH = origPath;
 		await fire("session_shutdown");
 	}
 });

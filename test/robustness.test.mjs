@@ -7,7 +7,7 @@ import { db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness
 const { ToolCallsDB } = dbMod;
 const { generateCallId, runCommand } = runnerMod;
 
-function withTemp(t, prefix = "pi-tool-calls-db-robust-") {
+function withTemp(t, prefix = "pi-spool-robust-") {
 	const dir = tempDir(prefix);
 	t.after(() => cleanupDir(dir));
 	return dir;

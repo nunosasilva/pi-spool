@@ -391,7 +391,7 @@ export async function queryLlm(
 			provider,
 			model: response?.model ?? model.id,
 			usage,
-			note: "tool-calls-db query",
+			note: "pi-spool query",
 		});
 	}
 	record(text, response?.errorMessage);

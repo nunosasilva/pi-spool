@@ -8,9 +8,9 @@ import { config as configMod, db as dbModule, tempDir, cleanupDir } from "./harn
 
 const require = createRequire(import.meta.url);
 const tempRoot = existsSync("/tmp/opencode") ? "/tmp/opencode" : undefined;
-const dir = mkdtempSync(join(tempRoot ?? homedir(), "pi-tool-calls-db-ux-"));
+const dir = mkdtempSync(join(tempRoot ?? homedir(), "pi-spool-ux-"));
 const dbPath = join(dir, "calls.sqlite");
-process.env.PI_TOOL_CALLS_DB_PATH = dbPath;
+process.env.PI_SPOOL_DB_PATH = dbPath;
 
 function findJiti() {
 	if (process.env.PI_JITI_PATH) return process.env.PI_JITI_PATH;
@@ -131,10 +131,10 @@ const numberedLines = (text) => text.split("\n").filter((line) => /^\[(stdout|st
 
 beforeEach(async () => {
 	await fire("session_shutdown");
-	delete process.env.PI_TOOL_CALLS_INLINE_LINES;
-	delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
-	delete process.env.PI_TOOL_CALLS_MAX_LINES;
-	delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+	delete process.env.PI_SPOOL_INLINE_LINES;
+	delete process.env.PI_SPOOL_INLINE_BYTES;
+	delete process.env.PI_SPOOL_MAX_LINES;
+	delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 });
 
 after(async () => {
@@ -150,11 +150,11 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		mkdirSync(agentDir, { recursive: true });
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 		writeFileSync(
-			join(agentDir, "tool-calls-db.json"),
+			join(agentDir, "pi-spool.json"),
 			JSON.stringify({ inlineLineThreshold: 7, inlineByteThreshold: 200, maxContextChars: 6000 }),
 		);
 		writeFileSync(
-			join(cwd, ".pi", "tool-calls-db.json"),
+			join(cwd, ".pi", "pi-spool.json"),
 			JSON.stringify({ inlineLineThreshold: 11 }),
 		);
 
@@ -169,18 +169,18 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 		assert.equal(fromFile.maxContextChars, 6000);
 
 		const fromEnv = configMod.loadConfig({ agentDir, cwd, env: {
-			PI_TOOL_CALLS_INLINE_LINES: "3",
-			PI_TOOL_CALLS_INLINE_BYTES: "100",
-			PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "4096",
+			PI_SPOOL_INLINE_LINES: "3",
+			PI_SPOOL_INLINE_BYTES: "100",
+			PI_SPOOL_MAX_CONTEXT_CHARS: "4096",
 		} });
 		assert.equal(fromEnv.inlineLineThreshold, 3);
 		assert.equal(fromEnv.inlineByteThreshold, 100);
 		assert.equal(fromEnv.maxContextChars, 4096);
 
 		const malformed = configMod.loadConfig({ agentDir, cwd, env: {
-			PI_TOOL_CALLS_INLINE_LINES: "-1",
-			PI_TOOL_CALLS_INLINE_BYTES: "garbage",
-			PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "nope",
+			PI_SPOOL_INLINE_LINES: "-1",
+			PI_SPOOL_INLINE_BYTES: "garbage",
+			PI_SPOOL_MAX_CONTEXT_CHARS: "nope",
 		} });
 		assert.equal(malformed.inlineLineThreshold, 11);
 		assert.equal(malformed.inlineByteThreshold, 200);
@@ -190,8 +190,8 @@ test("config: inline thresholds defaults, config files, env overrides, and malfo
 	}
 });
 
-test("execute inlines small outputs with the full-output note", async () => {
-	const result = await callTool("execute", {
+test("spool-execute inlines small outputs with the full-output note", async () => {
+	const result = await callTool("spool-execute", {
 		command: "printf 'one\\ntwo\\n'; echo err >&2",
 		purpose: "ux-inline-small",
 	});
@@ -203,7 +203,7 @@ test("execute inlines small outputs with the full-output note", async () => {
 	assert.match(text, /\[stdout:2\] two/);
 	assert.match(text, /\[stderr:1\] err/);
 	assert.match(text, /Hint: output is already shown above/);
-	assert.equal(text.includes("no query needed"), false);
+	assert.equal(text.includes("no spool-query needed"), false);
 	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
 		assert.ok(text.includes(token), `inline hint should advertise ${token}`);
 	}
@@ -211,7 +211,7 @@ test("execute inlines small outputs with the full-output note", async () => {
 	assert.equal(text.includes("preview stderr"), false);
 
 	// The same exact lines are also stored in SQLite.
-	const stored = await callTool("query", { id: result.details.id, mode: "lines" });
+	const stored = await callTool("spool-query", { id: result.details.id, mode: "lines" });
 	assert.equal(stored.details.showing, 3);
 	assert.deepEqual(
 		numberedLines(textOf(stored)).map((line) => line.replace(/^\[(stdout|stderr):\d+\] /, "")),
@@ -219,9 +219,9 @@ test("execute inlines small outputs with the full-output note", async () => {
 	);
 });
 
-test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async () => {
+test("spool-execute inlines ~66 short lines and up to the 8 KiB byte budget", async () => {
 	// Realistic cat package.json && cat README.md shape: many short lines, small byte cost.
-	const shortLines = await callTool("execute", {
+	const shortLines = await callTool("spool-execute", {
 		command: "i=1; while [ \"$i\" -le 66 ]; do printf 'key_%02d: value-%02d\\n' \"$i\" \"$i\"; i=$((i+1)); done",
 		purpose: "ux-inline-short-lines",
 	});
@@ -234,7 +234,7 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 
 	// Near the 8 KiB byte budget: 100 lines x 80 bytes = 8000 bytes stays inline.
 	await fire("session_shutdown");
-	const upper = await callTool("execute", {
+	const upper = await callTool("spool-execute", {
 		command: "i=1; while [ \"$i\" -le 100 ]; do printf '%079d\\n' \"$i\"; i=$((i+1)); done",
 		purpose: "ux-inline-8000",
 	});
@@ -243,7 +243,7 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 
 	// Just over the byte budget (110 lines x 80 bytes = 8800 bytes) falls back to stub.
 	await fire("session_shutdown");
-	const overBudget = await callTool("execute", {
+	const overBudget = await callTool("spool-execute", {
 		command: "i=1; while [ \"$i\" -le 110 ]; do printf '%079d\\n' \"$i\"; i=$((i+1)); done",
 		purpose: "ux-inline-over-8192",
 	});
@@ -252,7 +252,7 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 
 	// An 8 KiB single base64-ish line inlines intact (per-line clip matches the byte budget).
 	await fire("session_shutdown");
-	const longLine = await callTool("execute", {
+	const longLine = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"A\".repeat(8000))'",
 		purpose: "ux-inline-8000-single-line",
 	});
@@ -263,7 +263,7 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 
 	// Over the 8 KiB byte budget stays stubbed even for a single line.
 	await fire("session_shutdown");
-	const tooBigLine = await callTool("execute", {
+	const tooBigLine = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"A\".repeat(9000))'",
 		purpose: "ux-inline-9000-single-line",
 	});
@@ -271,11 +271,11 @@ test("execute inlines ~66 short lines and up to the 8 KiB byte budget", async ()
 	assert.equal(tooBigLine.details.stdoutBytes, 9000);
 });
 
-test("execute keeps compact stub when line count, byte count, or capture cap is exceeded", async () => {
-	const byLines = await callTool("execute", { command: "seq 1 1200" });
+test("spool-execute keeps compact stub when line count, byte count, or capture cap is exceeded", async () => {
+	const byLines = await callTool("spool-execute", { command: "seq 1 1200" });
 	assert.equal(byLines.details.inline, false);
 	assert.match(textOf(byLines), /preview stdout \(first 5\):/);
-	assert.match(textOf(byLines), /Hint: stored output is in SQLite as .*; call query with this id/);
+	assert.match(textOf(byLines), /Hint: stored output is in SQLite as .*; call spool-query with this id/);
 	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
 		assert.ok(textOf(byLines).includes(token), `stub hint should advertise ${token}`);
 	}
@@ -283,17 +283,17 @@ test("execute keeps compact stub when line count, byte count, or capture cap is 
 	assert.equal(textOf(byLines).includes("[stdout:1200]"), false);
 
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "100";
-	process.env.PI_TOOL_CALLS_INLINE_BYTES = "10";
-	const byBytes = await callTool("execute", { command: "printf 'abcdefghij\\nklmnopqrst\\n'" });
+	process.env.PI_SPOOL_INLINE_LINES = "100";
+	process.env.PI_SPOOL_INLINE_BYTES = "10";
+	const byBytes = await callTool("spool-execute", { command: "printf 'abcdefghij\\nklmnopqrst\\n'" });
 	assert.equal(byBytes.details.inline, false);
 	assert.match(textOf(byBytes), /preview stdout \(first 5\):/);
 
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "1000";
-	process.env.PI_TOOL_CALLS_INLINE_BYTES = "100000";
-	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
-	const capped = await callTool("execute", { command: "seq 1 20" });
+	process.env.PI_SPOOL_INLINE_LINES = "1000";
+	process.env.PI_SPOOL_INLINE_BYTES = "100000";
+	process.env.PI_SPOOL_MAX_LINES = "3";
+	const capped = await callTool("spool-execute", { command: "seq 1 20" });
 	assert.equal(capped.details.truncated, true);
 	assert.equal(capped.details.inline, false);
 	assert.match(textOf(capped), /; truncated/);
@@ -301,11 +301,11 @@ test("execute keeps compact stub when line count, byte count, or capture cap is 
 	assert.equal(textOf(capped).includes("full output included inline"), false);
 });
 
-test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipeline filter note", async () => {
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+test("spool-execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipeline filter note", async () => {
+	process.env.PI_SPOOL_INLINE_LINES = "5";
 	await fire("session_shutdown");
 	try {
-	const bigFailure = await callTool("execute", {
+	const bigFailure = await callTool("spool-execute", {
 		command:
 			'i=1; while [ "$i" -le 20 ]; do echo "out$i"; i=$((i+1)); done; ' +
 			'i=1; while [ "$i" -le 30 ]; do echo "err$i" >&2; i=$((i+1)); done; exit 1',
@@ -323,7 +323,7 @@ test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipel
 	assert.match(bigText, /\[stdout:16\] out16/);
 	assert.equal(bigText.includes("stderr: (empty)"), false);
 
-	const emptyStderr = await callTool("execute", { command: "printf 'only out\\n'; exit 4" });
+	const emptyStderr = await callTool("spool-execute", { command: "printf 'only out\\n'; exit 4" });
 	assert.equal(emptyStderr.details.matched, false);
 	assert.match(textOf(emptyStderr), /stderr: \(empty\)/);
 
@@ -332,7 +332,7 @@ test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipel
 		["[ -f /nonexistent-file-xyz ]", "["],
 		["test -f /nonexistent-file-xyz", "test"],
 	]) {
-		const res = await callTool("execute", { command });
+		const res = await callTool("spool-execute", { command });
 		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
 		assert.match(
 			textOf(res),
@@ -340,20 +340,20 @@ test("execute EC mismatch adds stderr/stdout tails, empty-stderr note, and pipel
 		);
 		assert.match(textOf(res), /stderr: \(empty\)/);
 	}
-	const rg = await callTool("execute", { command: 'printf "hello\\nworld\\n" | rg nomatch' });
+	const rg = await callTool("spool-execute", { command: 'printf "hello\\nworld\\n" | rg nomatch' });
 	assert.match(textOf(rg), /Note: final pipeline stage is rg;/);
 
 	// A quoted pipe inside the final command must not trigger a false positive.
-	const quoted = await callTool("execute", { command: "printf 'a | grep' > /dev/null; exit 2" });
+	const quoted = await callTool("spool-execute", { command: "printf 'a | grep' > /dev/null; exit 2" });
 	assert.equal(quoted.details.matched, false);
 	assert.equal(textOf(quoted).includes("final pipeline stage"), false);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+		delete process.env.PI_SPOOL_INLINE_LINES;
 	}
 });
 
-test("query mode errors returns all stderr plus stdout head/tail with explicit policy header", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode errors returns all stderr plus stdout head/tail with explicit policy header", async () => {
+	const seeded = await callTool("spool-execute", {
 		command:
 			'i=1; while [ "$i" -le 30 ]; do echo "out$i"; i=$((i+1)); done; ' +
 			'i=1; while [ "$i" -le 12 ]; do echo "err$i" >&2; i=$((i+1)); done; exit 1',
@@ -363,7 +363,7 @@ test("query mode errors returns all stderr plus stdout head/tail with explicit p
 	const id = seeded.details.id;
 	assert.equal(seeded.details.matched, true);
 
-	const errors = await callTool("query", { id, mode: "errors" });
+	const errors = await callTool("spool-query", { id, mode: "errors" });
 	assert.equal(errors.isError, undefined);
 	assert.equal(errors.details.mode, "errors");
 	assert.match(
@@ -399,12 +399,12 @@ test("query mode errors returns all stderr plus stdout head/tail with explicit p
 		database.close();
 	}
 
-	const filtered = await callTool("query", { id, mode: "errors", pattern: "err7|out25" });
+	const filtered = await callTool("spool-query", { id, mode: "errors", pattern: "err7|out25" });
 	assert.equal(filtered.details.showing, 2);
 	assert.match(textOf(filtered), /\[stderr:7\] err7/);
 	assert.match(textOf(filtered), /\[stdout:25\] out25/);
 
-	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	const stderrOnly = await callTool("spool-query", { id, mode: "errors", stream: "stderr" });
 	assert.equal(stderrOnly.details.showing, 12);
 	assert.equal(numberedLines(textOf(stderrOnly)).every((line) => line.startsWith("[stderr:")), true);
 
@@ -416,27 +416,27 @@ test("query mode errors returns all stderr plus stdout head/tail with explicit p
 		[{ mode: "errors", question: "why?" }, /question cannot be combined/],
 	];
 	for (const [extra, pattern] of conflicts) {
-		const res = await callTool("query", { id, ...extra });
+		const res = await callTool("spool-query", { id, ...extra });
 		assert.equal(res.isError, true);
 		assert.match(textOf(res), pattern);
 	}
-	assert.match(JSON.stringify(tools.get("query").parameters), /"errors"/);
+	assert.match(JSON.stringify(tools.get("spool-query").parameters), /"errors"/);
 });
 
-test("query LLM mode reports accurate selection policy for all lines, subsets, filters, and capped capture", async () => {
-	const small = await callTool("execute", { command: "printf 'alpha\\nbeta\\ngamma\\n'" });
+test("spool-query LLM mode reports accurate selection policy for all lines, subsets, filters, and capped capture", async () => {
+	const small = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\ngamma\\n'" });
 	const smallCtx = makeCtx(env.pi);
-	const all = await callTool("query", { id: small.details.id, question: "Summarize" }, smallCtx.ctx);
+	const all = await callTool("spool-query", { id: small.details.id, question: "Summarize" }, smallCtx.ctx);
 	assert.equal(all.details.selectionNote, "all 3 stored lines provided");
 	assert.match(textOf(all), /all 3 stored lines provided/);
 	assert.match(smallCtx.completeCalls[0].context.messages[0].content, /selection_policy: all 3 stored lines provided/);
 
-	const big = await callTool("execute", {
+	const big = await callTool("spool-execute", {
 		command: "i=1; while [ \"$i\" -le 300 ]; do echo \"row$i padding\"; i=$((i+1)); done",
 	});
 	assert.equal(big.details.stdoutLines, 300);
 	const subsetCtx = makeCtx(env.pi, { model: { provider: "local", id: "small-model", contextWindow: 2000 } });
-	const subset = await callTool("query", { id: big.details.id, question: "Summarize" }, subsetCtx.ctx);
+	const subset = await callTool("spool-query", { id: big.details.id, question: "Summarize" }, subsetCtx.ctx);
 	assert.equal(subset.details.ephemeral, true);
 	assert.ok(subset.details.linesProvided < 300);
 	assert.match(
@@ -451,7 +451,7 @@ test("query LLM mode reports accurate selection policy for all lines, subsets, f
 
 	const filterCtx = makeCtx(env.pi);
 	const filtered = await callTool(
-		"query",
+		"spool-query",
 		{ id: big.details.id, question: "Find row7", pattern: "^row7 padding$" },
 		filterCtx.ctx,
 	);
@@ -462,23 +462,23 @@ test("query LLM mode reports accurate selection policy for all lines, subsets, f
 	);
 
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
-	const capped = await callTool("execute", { command: "seq 1 20" });
+	process.env.PI_SPOOL_MAX_LINES = "3";
+	const capped = await callTool("spool-execute", { command: "seq 1 20" });
 	assert.equal(capped.details.truncated, true);
 	const cappedCtx = makeCtx(env.pi);
-	const cappedAnswer = await callTool("query", { id: capped.details.id, question: "Summarize" }, cappedCtx.ctx);
+	const cappedAnswer = await callTool("spool-query", { id: capped.details.id, question: "Summarize" }, cappedCtx.ctx);
 	assert.equal(
 		cappedAnswer.details.selectionNote,
 		"all 3 stored lines provided; stored output was capped during capture (incomplete)",
 	);
 });
 
-test("execute EC mismatch deduplicates tail lines by id and omits fully covered tails", async () => {
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+test("spool-execute EC mismatch deduplicates tail lines by id and omits fully covered tails", async () => {
+	process.env.PI_SPOOL_INLINE_LINES = "5";
 	await fire("session_shutdown");
 	// Compact stub (30 stdout lines) with only 4 stderr lines (<= preview 5):
 	// the stderr tail is fully covered by the preview, so no tail section is emitted.
-	const covered = await callTool("execute", {
+	const covered = await callTool("spool-execute", {
 		command:
 			'i=1; while [ "$i" -le 30 ]; do echo "o$i"; i=$((i+1)); done; ' +
 			"printf 'e1\\ne2\\ne3\\ne4\\n' >&2; exit 1",
@@ -502,10 +502,10 @@ test("execute EC mismatch deduplicates tail lines by id and omits fully covered 
 
 	// Partial overlap: preview 5, 8 stderr lines (tail 8 -> 3 additional),
 	// and 6 stdout lines (tail 5 -> 1 additional).
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "5";
+	process.env.PI_SPOOL_INLINE_LINES = "5";
 	await fire("session_shutdown");
 	try {
-		const partial = await callTool("execute", {
+		const partial = await callTool("spool-execute", {
 			command:
 				'i=1; while [ "$i" -le 6 ]; do echo "o$i"; i=$((i+1)); done; ' +
 				'i=1; while [ "$i" -le 8 ]; do echo "e$i" >&2; i=$((i+1)); done; exit 1',
@@ -523,12 +523,12 @@ test("execute EC mismatch deduplicates tail lines by id and omits fully covered 
 		assert.equal(partialText.split("[stderr:5] e5").length - 1, 1, "overlapping tail line must not repeat");
 		assert.equal(partialText.split("[stdout:5] o5").length - 1, 1, "overlapping tail line must not repeat");
 	} finally {
-		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
+		delete process.env.PI_SPOOL_INLINE_LINES;
 	}
 });
 
-test("query mode errors states actual policy for huge stderr, limits, and stream/pattern filters", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode errors states actual policy for huge stderr, limits, and stream/pattern filters", async () => {
+	const seeded = await callTool("spool-execute", {
 		command:
 			'i=1; while [ "$i" -le 300 ]; do echo "err$i" >&2; i=$((i+1)); done; ' +
 			'i=1; while [ "$i" -le 40 ]; do echo "out$i"; i=$((i+1)); done; exit 1',
@@ -538,7 +538,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 	const id = seeded.details.id;
 	assert.equal(seeded.details.matched, true);
 
-	const errors = await callTool("query", { id, mode: "errors" });
+	const errors = await callTool("spool-query", { id, mode: "errors" });
 	const errText = textOf(errors);
 	assert.equal(errors.details.showing, 200);
 	assert.match(
@@ -555,7 +555,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 	assert.ok(errLines.includes("[stdout:1] out1"));
 	assert.ok(errLines.includes("[stdout:40] out40"));
 
-	const limited = await callTool("query", { id, mode: "errors", limit: 10 });
+	const limited = await callTool("spool-query", { id, mode: "errors", limit: 10 });
 	const limitedText = textOf(limited);
 	assert.equal(limited.details.showing, 10);
 	assert.match(
@@ -565,7 +565,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 	assert.ok(numberedLines(limitedText).includes("[stderr:1] err1"));
 	assert.ok(numberedLines(limitedText).includes("[stderr:300] err300"));
 
-	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	const stderrOnly = await callTool("spool-query", { id, mode: "errors", stream: "stderr" });
 	const stderrOnlyText = textOf(stderrOnly);
 	assert.equal(stderrOnly.details.showing, 200);
 	assert.match(
@@ -574,7 +574,7 @@ test("query mode errors states actual policy for huge stderr, limits, and stream
 	);
 	assert.equal(stderrOnlyText.includes("stdout head/tail"), false);
 
-	const filtered = await callTool("query", { id, mode: "errors", stream: "stderr", pattern: "^err(1|300)$" });
+	const filtered = await callTool("spool-query", { id, mode: "errors", stream: "stderr", pattern: "^err(1|300)$" });
 	assert.equal(filtered.details.showing, 2);
 	assert.match(
 		textOf(filtered),
@@ -589,8 +589,8 @@ function assertBoundedResult(text) {
 	}
 }
 
-test("query mode errors keeps recent tail stderr and reports truthful counts under display budget", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode errors keeps recent tail stderr and reports truthful counts under display budget", async () => {
+	const seeded = await callTool("spool-execute", {
 		command:
 			'node -e \'for (let i=1;i<=301;i++) console.error("err"+i+" "+"x".repeat(275)+(i===301?" FATAL_FINAL":""))\'',
 		expected_ec: 0,
@@ -599,7 +599,7 @@ test("query mode errors keeps recent tail stderr and reports truthful counts und
 	const id = seeded.details.id;
 	assert.equal(seeded.details.stderrLines, 301);
 
-	const stderrOnly = await callTool("query", { id, mode: "errors", stream: "stderr" });
+	const stderrOnly = await callTool("spool-query", { id, mode: "errors", stream: "stderr" });
 	const errText = textOf(stderrOnly);
 	assertBoundedResult(errText);
 	const errLines = numberedLines(errText);
@@ -620,7 +620,7 @@ test("query mode errors keeps recent tail stderr and reports truthful counts und
 	assert.ok(errLines.some((line) => line.startsWith("[stderr:1] err1")), "first stderr line must be preserved");
 	assert.ok(errLines[errLines.length - 1].includes("FATAL_FINAL"), "FATAL_FINAL must be the last rendered line");
 
-	const mixed = await callTool("query", { id, mode: "errors" });
+	const mixed = await callTool("spool-query", { id, mode: "errors" });
 	const mixedText = textOf(mixed);
 	assertBoundedResult(mixedText);
 	const mixedLines = numberedLines(mixedText);
@@ -636,8 +636,8 @@ test("query mode errors keeps recent tail stderr and reports truthful counts und
 	);
 });
 
-test("query mode errors balances long stdout and 301 long stderr lines with truthful header", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode errors balances long stdout and 301 long stderr lines with truthful header", async () => {
+	const seeded = await callTool("spool-execute", {
 		command:
 			'node -e \'for (let i=1;i<=40;i++) console.log("out"+i+" "+"o".repeat(275)); for (let i=1;i<=301;i++) console.error("err"+i+" "+"x".repeat(275)+(i===301?" FATAL_FINAL":""))\'',
 		expected_ec: 0,
@@ -647,7 +647,7 @@ test("query mode errors balances long stdout and 301 long stderr lines with trut
 	assert.equal(seeded.details.stdoutLines, 40);
 	assert.equal(seeded.details.stderrLines, 301);
 
-	const result = await callTool("query", { id, mode: "errors" });
+	const result = await callTool("spool-query", { id, mode: "errors" });
 	const text = textOf(result);
 	assertBoundedResult(text);
 	const lines = numberedLines(text);
@@ -671,14 +671,14 @@ test("query mode errors balances long stdout and 301 long stderr lines with trut
 	assert.ok(lines[lines.length - 1].includes("FATAL_FINAL"));
 });
 
-test("deterministic query headers disclose display clipping and keep hint before body", async () => {
-	const seeded = await callTool("execute", {
+test("deterministic spool-query headers disclose display clipping and keep hint before body", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'for (let i=1;i<=60;i++) console.log(\"row\"+i+\" \"+\"z\".repeat(4000))'",
 		purpose: "ux-display-clipping",
 	});
 	const id = seeded.details.id;
 
-	const head = await callTool("query", { id, mode: "lines", limit: 60 });
+	const head = await callTool("spool-query", { id, mode: "lines", limit: 60 });
 	const headText = textOf(head);
 	assertBoundedResult(headText);
 	const headLines = numberedLines(headText);
@@ -693,11 +693,11 @@ test("deterministic query headers disclose display clipping and keep hint before
 	);
 	assert.match(headText, /… \[result clipped\]/);
 
-	const tailSeed = await callTool("execute", {
+	const tailSeed = await callTool("spool-execute", {
 		command: 'node -e \'for (let i=1;i<=200;i++) console.log("line"+i+" "+"t".repeat(280)+(i===200?" TAIL_FINAL":""))\'',
 		purpose: "ux-tail-display-clipping",
 	});
-	const tail = await callTool("query", { id: tailSeed.details.id, mode: "tail", limit: 200 });
+	const tail = await callTool("spool-query", { id: tailSeed.details.id, mode: "tail", limit: 200 });
 	const tailText = textOf(tail);
 	assertBoundedResult(tailText);
 	const tailLines = numberedLines(tailText);
@@ -713,7 +713,7 @@ test("deterministic query headers disclose display clipping and keep hint before
 	assert.ok(tailLines[tailLines.length - 1].includes("TAIL_FINAL"));
 });
 
-test("execute no-match note ignores # comments and respects ;/&&/|| boundaries", async () => {
+test("spool-execute no-match note ignores # comments and respects ;/&&/|| boundaries", async () => {
 	const noNote = [
 		"false # | grep",
 		"false #grep | grep nomatch",
@@ -721,7 +721,7 @@ test("execute no-match note ignores # comments and respects ;/&&/|| boundaries",
 		"echo 'a # | grep'; exit 2",
 	];
 	for (const command of noNote) {
-		const res = await callTool("execute", { command });
+		const res = await callTool("spool-execute", { command });
 		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
 		assert.equal(textOf(res).includes("final pipeline stage"), false, `false note for ${command}`);
 	}
@@ -733,7 +733,7 @@ test("execute no-match note ignores # comments and respects ;/&&/|| boundaries",
 		["echo foo#bar | grep nomatch", "grep"],
 	];
 	for (const [command, stage] of withNote) {
-		const res = await callTool("execute", { command });
+		const res = await callTool("spool-execute", { command });
 		assert.equal(res.details.matched, false, `expected mismatch for ${command}`);
 		assert.match(
 			textOf(res),
@@ -743,7 +743,7 @@ test("execute no-match note ignores # comments and respects ;/&&/|| boundaries",
 });
 
 test("bug: grep no-match note is suppressed on timed-out or killed pipelines", async () => {
-	const timedOut = await callTool("execute", {
+	const timedOut = await callTool("spool-execute", {
 		command: '(sleep 4; echo "match-me") | grep match-me',
 		expected_ec: 0,
 		timeout_ms: 300,
@@ -758,9 +758,9 @@ test("bug: grep no-match note is suppressed on timed-out or killed pipelines", a
 
 	// Capture truncation alone does not change grep's exit code, so the note still applies.
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_MAX_LINES = "3";
+	process.env.PI_SPOOL_MAX_LINES = "3";
 	try {
-		const capped = await callTool("execute", {
+		const capped = await callTool("spool-execute", {
 			command: "seq 1 20 | grep nomatch",
 			expected_ec: 0,
 		});
@@ -768,16 +768,16 @@ test("bug: grep no-match note is suppressed on timed-out or killed pipelines", a
 		assert.equal(capped.details.killed, false);
 		assert.match(textOf(capped), /Note: final pipeline stage is grep;/);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_MAX_LINES;
+		delete process.env.PI_SPOOL_MAX_LINES;
 	}
 });
 
 test("bug: line-text-only clipping does not claim omitted lines or truncated", async () => {
-	const seeded = await callTool("execute", {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"a\".repeat(9000) + \"\\n\")'",
 		purpose: "ux-line-clip-only",
 	});
-	const res = await callTool("query", { id: seeded.details.id, mode: "head", limit: 3 });
+	const res = await callTool("spool-query", { id: seeded.details.id, mode: "head", limit: 3 });
 	const text = textOf(res);
 	assert.match(text, /line text clipped to 8192 chars/);
 	assert.equal(text.includes("tail omitted"), false);
@@ -789,7 +789,7 @@ test("bug: line-text-only clipping does not claim omitted lines or truncated", a
 });
 
 test("bug: zero-line output never claims full output included inline", async () => {
-	const res = await callTool("execute", { command: "printf 'hello\\nworld\\n' | grep nomatch" });
+	const res = await callTool("spool-execute", { command: "printf 'hello\\nworld\\n' | grep nomatch" });
 	const text = textOf(res);
 	assert.equal(res.details.matched, false);
 	assert.equal(res.details.stdoutLines, 0);
@@ -801,11 +801,11 @@ test("bug: zero-line output never claims full output included inline", async () 
 });
 
 test("bug: around header counts matched vs context lines without a broken ratio", async () => {
-	const seeded = await callTool("execute", {
+	const seeded = await callTool("spool-execute", {
 		command: "seq 1 301",
 		purpose: "ux-around-header",
 	});
-	const res = await callTool("query", { id: seeded.details.id, mode: "around", pattern: "^50$", around: 2 });
+	const res = await callTool("spool-query", { id: seeded.details.id, mode: "around", pattern: "^50$", around: 2 });
 	const text = textOf(res);
 	assert.match(text, /showing 5 lines \(1 of 1 matched \+ 4 context lines; 0 stderr, 5 stdout displayed\) of 301 total/);
 	assert.equal(text.includes("5 of 1 matched lines"), false);
@@ -814,13 +814,13 @@ test("bug: around header counts matched vs context lines without a broken ratio"
 	assert.equal(res.details.total, 301);
 });
 
-test("PI_TOOL_CALLS_MAX_CONTEXT_CHARS clamps execute and query results", async () => {
+test("PI_SPOOL_MAX_CONTEXT_CHARS clamps spool-execute and spool-query results", async () => {
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
-	process.env.PI_TOOL_CALLS_INLINE_LINES = "20";
-	process.env.PI_TOOL_CALLS_INLINE_BYTES = "200000";
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "4096";
+	process.env.PI_SPOOL_INLINE_LINES = "20";
+	process.env.PI_SPOOL_INLINE_BYTES = "200000";
 	try {
-		const seeded = await callTool("execute", {
+		const seeded = await callTool("spool-execute", {
 			command: "node -e 'for (let i=1;i<=20;i++) console.log(\"row\"+i+\" \"+\"x\".repeat(1000))'",
 			purpose: "ux-max-context-chars",
 		});
@@ -829,25 +829,25 @@ test("PI_TOOL_CALLS_MAX_CONTEXT_CHARS clamps execute and query results", async (
 		assert.match(stub, /… \[result clipped\]/);
 		assert.equal(seeded.details.inline, false);
 
-		const query = await callTool("query", { id: seeded.details.id, limit: 20 });
+		const query = await callTool("spool-query", { id: seeded.details.id, limit: 20 });
 		const body = textOf(query);
 		assert.ok(body.length <= 4096, `query result exceeds 4096: ${body.length}`);
 		assert.match(body, /… \[result clipped\]/);
 		assert.ok(query.details.displayClipped, true);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
-		delete process.env.PI_TOOL_CALLS_INLINE_LINES;
-		delete process.env.PI_TOOL_CALLS_INLINE_BYTES;
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		delete process.env.PI_SPOOL_INLINE_LINES;
+		delete process.env.PI_SPOOL_INLINE_BYTES;
 		await fire("session_shutdown");
 	}
 });
 
-test("query mode summary states its selection policy and char-clipped disclosure", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query mode summary states its selection policy and char-clipped disclosure", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'console.log(\"FATAL startup\"); for (let i=1;i<=30;i++) console.log(\"row\"+i+\" \"+\"x\".repeat(9000))'",
 		purpose: "ux-summary-policy",
 	});
-	const summary = await callTool("query", { id: seeded.details.id, mode: "summary" });
+	const summary = await callTool("spool-query", { id: seeded.details.id, mode: "summary" });
 	const text = textOf(summary);
 	assertBoundedResult(text);
 	const header = text.split("\n")[1];
@@ -861,14 +861,14 @@ test("query mode summary states its selection policy and char-clipped disclosure
 	assert.equal(summary.details.displayClipped, false, "char clipping happened in selection, not display");
 
 	// Under a tighter cap the summary header also discloses display clipping without duplicating notes.
-	const mediumSeed = await callTool("execute", {
+	const mediumSeed = await callTool("spool-execute", {
 		command: "node -e 'for (let i=1;i<=10;i++) console.log(\"row\"+i+\" \"+\"y\".repeat(1500))'",
 		purpose: "ux-summary-display-clip",
 	});
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "4096";
 	try {
-		const tighter = await callTool("query", { id: mediumSeed.details.id, mode: "summary" });
+		const tighter = await callTool("spool-query", { id: mediumSeed.details.id, mode: "summary" });
 		const tighterText = textOf(tighter);
 		assert.ok(tighterText.length <= 4096);
 		assert.match(
@@ -879,14 +879,14 @@ test("query mode summary states its selection policy and char-clipped disclosure
 		assert.equal((tighterText.match(/; truncated/g) ?? []).length, 1);
 		assert.equal(tighter.details.displayClipped, true);
 	} finally {
-		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
 	}
 });
 
-test("list output_pattern snippets stay bounded under the main-context cap", async () => {
+test("spool-list output_pattern snippets stay bounded under the main-context cap", async () => {
 	await fire("session_shutdown");
-	process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS = "4096";
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "4096";
 	const seedDb = new dbModule.ToolCallsDB(dbPath);
 	try {
 		for (let i = 1; i <= 30; i++) {
@@ -908,7 +908,7 @@ test("list output_pattern snippets stay bounded under the main-context cap", asy
 		seedDb.close();
 	}
 	try {
-		const res = await callTool("list", { output_pattern: "UX-CANARY" });
+		const res = await callTool("spool-list", { output_pattern: "UX-CANARY" });
 		const text = textOf(res);
 		assert.equal(res.isError, undefined);
 		assert.ok(text.length <= 4096, `list result exceeds 4096: ${text.length}`);
@@ -922,12 +922,12 @@ test("list output_pattern snippets stay bounded under the main-context cap", asy
 			assert.ok(snippet.length <= 120, `snippet exceeds 120 chars: ${snippet.length}`);
 		}
 	} finally {
-		delete process.env.PI_TOOL_CALLS_MAX_CONTEXT_CHARS;
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
 	}
 });
 
-test("execute script_path composes with a written script and resolves relative to cwd", async () => {
+test("spool-execute script_path composes with a written script and resolves relative to cwd", async () => {
 	const scriptsDir = join(dir, "ux-scripts");
 	mkdirSync(scriptsDir, { recursive: true });
 	writeFileSync(
@@ -941,7 +941,7 @@ test("execute script_path composes with a written script and resolves relative t
 			"LITERAL",
 		].join("\n") + "\n",
 	);
-	const res = await callTool("execute", {
+	const res = await callTool("spool-execute", {
 		cwd: "ux-scripts",
 		script_path: "multi.sh",
 	});
@@ -963,23 +963,23 @@ test("execute script_path composes with a written script and resolves relative t
 		check.close();
 	}
 
-	const both = await callTool("execute", { command: "echo hi", script_path: "multi.sh", cwd: "ux-scripts" });
+	const both = await callTool("spool-execute", { command: "echo hi", script_path: "multi.sh", cwd: "ux-scripts" });
 	assert.equal(both.isError, true);
 	assert.match(textOf(both), /exactly one of command or script_path/);
 
-	const executeTool = tools.get("execute");
+	const executeTool = tools.get("spool-execute");
 	assert.match(executeTool.description, /realpath/);
 	assert.match(executeTool.description, /1 MiB/);
 	assert.ok(executeTool.promptGuidelines.some((rule) => rule.includes("symlinks escaping cwd")));
 });
 
-test("query structuredContent reports accurate line numbers under display clipping and in llm mode", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query structuredContent reports accurate line numbers under display clipping and in llm mode", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: 'node -e \'for (let i=1;i<=20;i++) console.log("row"+i+" "+"z".repeat(4000)+(i===20?" TAIL_MARKER":""))\'',
 		purpose: "ux-structured-content",
 	});
 	const id = seeded.details.id;
-	const clipped = await callTool("query", { id, limit: 20 });
+	const clipped = await callTool("spool-query", { id, limit: 20 });
 	const clippedText = textOf(clipped);
 	assertBoundedResult(clippedText);
 	assert.ok(clippedText.includes("TAIL_MARKER") === false, "tail line cannot fit under display budget");
@@ -993,14 +993,14 @@ test("query structuredContent reports accurate line numbers under display clippi
 	assert.ok(clipped.structuredContent.shown_line_nos.length < 20);
 	assert.equal(clipped.structuredContent.shown_line_nos[0], 1);
 
-	const schema = tools.get("query").outputSchema;
+	const schema = tools.get("spool-query").outputSchema;
 	assert.ok(schema && schema.properties.matched_line_nos && schema.properties.shown_line_nos);
 	assert.ok(schema.properties.answer, "outputSchema must declare answer");
 	assert.equal(schema.required.includes("answer"), false);
 	assert.ok(schema.properties.regexFallback && schema.properties.budgetExceeded && schema.properties.inputTruncated);
 
 	const llmCtx = makeCtx(env.pi);
-	const llm = await callTool("query", { id, question: "Summarize" }, llmCtx.ctx);
+	const llm = await callTool("spool-query", { id, question: "Summarize" }, llmCtx.ctx);
 	assert.equal(llm.structuredContent.id, id);
 	assert.equal(llm.structuredContent.mode, "llm");
 	assert.deepEqual(llm.structuredContent.matched_line_nos, []);
@@ -1014,13 +1014,13 @@ test("query structuredContent reports accurate line numbers under display clippi
 	assert.equal(llm.structuredContent.answer, "ephemeral answer");
 });
 
-test("query LLM mode discloses regex fallback in stub text, details, and structuredContent", async () => {
-	const seeded = await callTool("execute", {
+test("spool-query LLM mode discloses regex fallback in stub text, details, and structuredContent", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "printf 'foo[ literal\\n'",
 		purpose: "ux-llm-fallback",
 	});
 	const llmCtx = makeCtx(env.pi);
-	const res = await callTool("query", { id: seeded.details.id, question: "What happened?", pattern: "foo[" }, llmCtx.ctx);
+	const res = await callTool("spool-query", { id: seeded.details.id, question: "What happened?", pattern: "foo[" }, llmCtx.ctx);
 	assert.equal(res.isError, undefined);
 	assert.equal(res.details.regexFallback, true);
 	assert.equal(res.structuredContent.regexFallback, true);
@@ -1028,8 +1028,8 @@ test("query LLM mode discloses regex fallback in stub text, details, and structu
 	assert.match(textOf(res).split("\n")[0], /invalid regex treated as literal substring/);
 });
 
-test("list header discloses degradation flags alongside [scan capped]", async () => {
-	const seeded = await callTool("execute", { command: "printf 'needle\\n'", purpose: "ux-degraded-list" });
+test("spool-list header discloses degradation flags alongside [scan capped]", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'needle\\n'", purpose: "ux-degraded-list" });
 	assert.ok(seeded.details.id);
 	const original = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
 	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
@@ -1044,7 +1044,7 @@ test("list header discloses degradation flags alongside [scan capped]", async ()
 		};
 	};
 	try {
-		const res = await callTool("list", { output_pattern: "needle" });
+		const res = await callTool("spool-list", { output_pattern: "needle" });
 		assert.equal(res.isError, undefined);
 		const header = textOf(res).split("\n")[0];
 		assert.match(header, /\[scan capped\]/);
@@ -1059,8 +1059,8 @@ test("list header discloses degradation flags alongside [scan capped]", async ()
 	}
 });
 
-test("LLM budget expiry and list degradation stay loudly disclosed within the context cap", async () => {
-	const seeded = await callTool("execute", {
+test("LLM budget expiry and spool-list degradation stay loudly disclosed within the context cap", async () => {
+	const seeded = await callTool("spool-execute", {
 		command: "node -e 'process.stdout.write(\"a\".repeat(2048)+\"\\n\")'",
 		purpose: "ux-budget-disclosure",
 	});
@@ -1071,7 +1071,7 @@ test("LLM budget expiry and list degradation stay loudly disclosed within the co
 	try {
 		const llmCtx = makeCtx(env.pi);
 		const answered = await callTool(
-			"query",
+			"spool-query",
 			{ id: seeded.details.id, question: "What happened?", pattern: "(?:a|aa){400}b" },
 			llmCtx.ctx,
 		);
@@ -1082,7 +1082,7 @@ test("LLM budget expiry and list degradation stay loudly disclosed within the co
 		assert.match(llmCtx.completeCalls[0].context.messages[0].content, /regex_budget_exceeded: true/);
 		assertBoundedResult(textOf(answered));
 
-		const listed = await callTool("list", { output_pattern: "a+", filter: "ux-budget-disclosure" });
+		const listed = await callTool("spool-list", { output_pattern: "a+", filter: "ux-budget-disclosure" });
 		assert.equal(listed.isError, undefined);
 		assert.equal(listed.details.budgetExceeded, true);
 		assert.match(textOf(listed).split("\n")[0], /regex budget exceeded — partial results/);

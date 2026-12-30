@@ -1,7 +1,7 @@
 {
-  "name": "pi-tool-calls-db",
+  "name": "pi-spool",
   "version": "0.1.0",
-  "description": "SQLite-backed tool output buffer with deterministic grep-like and ephemeral-LLM querying for Pi.",
+  "description": "SQLite-backed tool output buffer (pi-spool) with deterministic grep-like and ephemeral-LLM querying for Pi.",
   "keywords": ["pi-package", "pi", "extension", "sqlite", "tool-output"],
   "license": "MIT",
   "type": "module",

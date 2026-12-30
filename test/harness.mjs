@@ -35,7 +35,7 @@ export const db = await jiti.import("../db.ts");
 export const runner = await jiti.import("../runner.ts");
 
 /** Create an isolated temp directory under /tmp/opencode (or os.tmpdir()). */
-export function tempDir(prefix = "pi-tool-calls-db-") {
+export function tempDir(prefix = "pi-spool-") {
 	const base = existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir();
 	return mkdtempSync(join(base, prefix));
 }

@@ -35,7 +35,7 @@ function line(seq, stream, line_no, text, id = seq) {
 
 function makeConfig(overrides = {}) {
 	return {
-		dbPath: "/tmp/opencode/pi-tool-calls-db-test.sqlite",
+		dbPath: "/tmp/opencode/pi-spool-test.sqlite",
 		timeoutMs: 120000,
 		maxBytesPerStream: 5 * 1024 * 1024,
 		maxLinesPerStream: 50000,
@@ -211,7 +211,7 @@ test("queryLlm sends x-session-ephemeral: 1, records usage/query, and does not m
 	assert.equal(usageRecords[0].kind, "ephemeral");
 	assert.equal(usageRecords[0].provider, "local");
 	assert.equal(usageRecords[0].usage, usage);
-	assert.equal(usageRecords[0].note, "tool-calls-db query");
+	assert.equal(usageRecords[0].note, "pi-spool query");
 
 	assert.equal(queryRecords.length, 1);
 	assert.equal(queryRecords[0].call_id, "20260101_000000_000_deadbeef");

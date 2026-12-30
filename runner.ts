@@ -239,7 +239,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 
 		const recordDbError = (op: string, error: unknown, extra = ""): void => {
 			const message = error instanceof Error ? error.message : String(error);
-			const detail = `[pi-tool-calls-db] ${op} failed${extra}: ${message}`;
+			const detail = `[pi-spool] ${op} failed${extra}: ${message}`;
 			console.error(detail);
 			dbError = dbError ? `${dbError}; ${detail}` : detail;
 		};

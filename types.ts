@@ -1,4 +1,4 @@
-/** Shared types and contracts for pi-tool-calls-db. */
+/** Shared types and contracts for pi-spool. */
 
 export type StreamName = "stdout" | "stderr";
 

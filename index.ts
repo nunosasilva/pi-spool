@@ -22,7 +22,7 @@ import {
 import { generateCallId, runCommand } from "./runner.ts";
 import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
-const OUR_TOOLS = ["execute", "query", "list", "delete"] as const;
+const OUR_TOOLS = ["spool-execute", "spool-query", "spool-list", "spool-delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_LINE_CHARS = 8 * 1024;
 const MIN_CONTEXT_CHARS = 2048;
@@ -277,9 +277,9 @@ const QUERY_MENU =
 	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm)';
 const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
 const inlineHint = (): string =>
-	`Hint: output is already shown above; call query with this id later only if you need: ${QUERY_MENU}.`;
+	`Hint: output is already shown above; call spool-query with this id later only if you need: ${QUERY_MENU}.`;
 const stubHint = (id: string): string =>
-	`Hint: stored output is in SQLite as ${id}; call query with this id using: ${QUERY_MENU}.`;
+	`Hint: stored output is in SQLite as ${id}; call spool-query with this id using: ${QUERY_MENU}.`;
 
 interface ErrorGroups {
 	headStderr: LineRecord[];
@@ -541,7 +541,7 @@ const executeParameters = Type.Object({
 				"Expected exit code (default 0). Set it to the code you actually expect, e.g. 1 for grep/rg or shell test/[ checks where no match is normal, to avoid spurious MISMATCH warnings.",
 		}),
 	),
-	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in list" })),
+	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in spool-list" })),
 	cwd: Type.Optional(
 		Type.String({ description: "Working directory for the command (absolute, or relative to the session cwd)" }),
 	),
@@ -551,7 +551,7 @@ const executeParameters = Type.Object({
 });
 
 const queryParameters = Type.Object({
-	id: Type.String({ description: "Call ID or unique prefix returned by execute or list" }),
+	id: Type.String({ description: "Call ID or unique prefix returned by spool-execute or spool-list" }),
 	mode: Type.Optional(
 		Type.Union(
 			[
@@ -893,22 +893,22 @@ function deterministicQuery(
 
 export default function (pi: ExtensionAPI) {
 	pi.registerTool({
-		name: "execute",
-		label: "execute (stored output)",
+		name: "spool-execute",
+		label: "spool-execute (stored output)",
 		description:
 			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
 		promptSnippet:
 			"Run command (or script_path via write for multi-line scripts) with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
-			"Use execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
-			"For multi-line scripts, use write to create a script file and pass script_path to execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
-			"Always pass expected_ec to execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
-			"Include a short purpose with execute so the call is easy to find later with list.",
-			"Use query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
+			"Use spool-execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
+			"For multi-line scripts, use write to create a script file and pass script_path to spool-execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
+			"Always pass expected_ec to spool-execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
+			"Include a short purpose with spool-execute so the call is easy to find later with spool-list.",
+			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const ready = safeEnsureState("execute", ctx.cwd);
+			const ready = safeEnsureState("spool-execute", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
@@ -917,7 +917,7 @@ export default function (pi: ExtensionAPI) {
 			const hasCommand = params.command !== undefined;
 			const hasScript = params.script_path !== undefined;
 			if (hasCommand === hasScript) {
-				return errorResult(bounder.boundContext("execute requires exactly one of command or script_path"));
+				return errorResult(bounder.boundContext("spool-execute requires exactly one of command or script_path"));
 			}
 			const expectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
@@ -1105,25 +1105,25 @@ export default function (pi: ExtensionAPI) {
 					? errorResult(bounder.boundContext(finalText), { ...details, dbError: dbErrorMessage })
 					: textResult(bounder.boundContext(finalText), details);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`execute failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`spool-execute failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
 
 	pi.registerTool({
-		name: "query",
-		label: "query (stored output)",
+		name: "spool-query",
+		label: "spool-query (stored output)",
 		description:
 			"Inspect a stored call's output with exact [stream:line_no] lines, or ask a question answered by an ephemeral LLM call that does not enter main session context.",
 		promptSnippet: "Inspect stored command output by ID: exact line filters or ephemeral LLM question",
 		promptGuidelines: [
-			"Use query with an ID from execute or list to inspect stored output without loading full command output into context.",
-			"Prefer deterministic query modes (lines, errors, head, tail, around, summary) with filters (pattern, regex, stream, start_line, end_line, limit, offset) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
+			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context.",
+			"Prefer deterministic spool-query modes (lines, errors, head, tail, around, summary) with filters (pattern, regex, stream, start_line, end_line, limit, offset) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
 		outputSchema: queryOutputSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-			const ready = safeEnsureState("query", ctx.cwd);
+			const ready = safeEnsureState("spool-query", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			const hasQuestion = Boolean(params.question?.trim());
@@ -1205,7 +1205,7 @@ export default function (pi: ExtensionAPI) {
 				const { call, result } = out;
 				if (!call) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
 				const mode = params.mode ?? "lines";
-				const hint = `Hint: on id "${call.id}", query also supports: ${QUERY_MENU}.`;
+				const hint = `Hint: on id "${call.id}", spool-query also supports: ${QUERY_MENU}.`;
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
@@ -1271,25 +1271,25 @@ export default function (pi: ExtensionAPI) {
 					},
 				);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`query failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`spool-query failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
 
 	pi.registerTool({
-		name: "list",
-		label: "list (stored calls)",
+		name: "spool-list",
+		label: "spool-list (stored calls)",
 		description:
 			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored stdout/stderr output text and show a matching line snippet per call.",
 		promptSnippet:
 			"Find call IDs by purpose/command/date/session/EC, or search stored output text with output_pattern to turn the DB into a searchable memory",
 		promptGuidelines: [
-			"Use list to recover a call ID when you need to query earlier command output.",
-			"Pass output_pattern (with optional output_regex) to list to search stored stdout/stderr line text — not purpose/command — and get a bounded matching snippet per call; this turns the DB into a searchable memory.",
+			"Use spool-list to recover a call ID when you need to query earlier command output with spool-query.",
+			"Pass output_pattern (with optional output_regex) to spool-list to search stored stdout/stderr line text — not purpose/command — and get a bounded matching snippet per call; this turns the DB into a searchable memory.",
 		],
 		parameters: listParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const ready = safeEnsureState("list", ctx.cwd);
+			const ready = safeEnsureState("spool-list", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { db, bounder } = ready.state;
 			const hasOutputPattern = Boolean(params.output_pattern?.trim());
@@ -1374,34 +1374,34 @@ export default function (pi: ExtensionAPI) {
 					...listFlags,
 				});
 			} catch (err) {
-				return errorResult(bounder.boundContext(`list failed: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`spool-list failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
 
 	pi.registerTool({
-		name: "delete",
-		label: "delete (stored calls)",
+		name: "spool-delete",
+		label: "spool-delete (stored calls)",
 		description:
 			"Guarded maintenance: delete stored calls by ID, age, or cutoff. Requires confirm: true; current session is protected unless include_current: true.",
 		promptSnippet: "Guarded deletion of stored calls (confirm: true, current session protected)",
 		promptGuidelines: [
-			"Use delete only for explicit cleanup; always pass confirm: true and avoid include_current unless the user asks to delete current-session calls.",
+			"Use spool-delete only for explicit cleanup; always pass confirm: true and avoid include_current unless the user asks to delete current-session calls.",
 		],
 		parameters: deleteParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
-			const ready = safeEnsureState("delete", ctx.cwd);
+			const ready = safeEnsureState("spool-delete", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
-			if (!config.deleteEnabled) return errorResult(bounder.boundContext("delete is disabled by configuration"));
-			if (params.confirm !== true) return errorResult(bounder.boundContext("delete requires confirm: true"));
+			if (!config.deleteEnabled) return errorResult(bounder.boundContext("spool-delete is disabled by configuration"));
+			if (params.confirm !== true) return errorResult(bounder.boundContext("spool-delete requires confirm: true"));
 			// Blank IDs must never reach db.deleteCalls: an empty string resolves as a prefix
 			// of every ID and would bypass age/cutoff selectors.
 			if (params.id?.trim() === "") {
-				return errorResult(bounder.boundContext("delete id must not be blank"), { reason: "blank_id" });
+				return errorResult(bounder.boundContext("spool-delete id must not be blank"), { reason: "blank_id" });
 			}
 			if (!params.id && params.older_than_days === undefined && !params.before) {
-				return errorResult(bounder.boundContext("delete requires one of id, older_than_days, or before"));
+				return errorResult(bounder.boundContext("spool-delete requires one of id, older_than_days, or before"));
 			}
 			try {
 				const result = db.deleteCalls({
@@ -1417,7 +1417,7 @@ export default function (pi: ExtensionAPI) {
 					result,
 				);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`delete refused: ${err instanceof Error ? err.message : String(err)}`));
+				return errorResult(bounder.boundContext(`spool-delete refused: ${err instanceof Error ? err.message : String(err)}`));
 			}
 		},
 	});
@@ -1427,7 +1427,7 @@ export default function (pi: ExtensionAPI) {
 			const { config } = ensureState(ctx.cwd);
 			applyToolSet(pi, config);
 		} catch (err) {
-			console.error(`tool-calls-db: session_start failed: ${err instanceof Error ? err.message : String(err)}`);
+			console.error(`pi-spool: session_start failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	});
 
@@ -1435,7 +1435,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			loadedDb?.close();
 		} catch (err) {
-			console.error(`tool-calls-db: close failed: ${err instanceof Error ? err.message : String(err)}`);
+			console.error(`pi-spool: close failed: ${err instanceof Error ? err.message : String(err)}`);
 		} finally {
 			loadedDb = undefined;
 			loadedConfig = undefined;
@@ -1443,8 +1443,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.registerCommand("toolcalls", {
-		description: "Inspect tool-calls-db: stats, prune [days] [--yes], path, help",
+	pi.registerCommand("spool", {
+		description: "Inspect pi-spool: stats, prune [days] [--yes], path, help",
 		handler: async (args, ctx) => {
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			try {
@@ -1477,7 +1477,7 @@ export default function (pi: ExtensionAPI) {
 						return;
 					}
 					if (!config.deleteEnabled) {
-						ctx.ui.notify("delete is disabled by configuration", "warning");
+						ctx.ui.notify("spool-delete is disabled by configuration", "warning");
 						return;
 					}
 					const currentSessionId = sessionIdOf(ctx);
@@ -1488,9 +1488,9 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (!confirmed) {
 						ctx.ui.notify(
-							`/toolcalls prune ${days}: would delete ${preview.deleted_calls} calls ` +
+							`/spool prune ${days}: would delete ${preview.deleted_calls} calls ` +
 								`(${preview.deleted_lines} lines) outside the current session; ` +
-								`run "/toolcalls prune ${days} --yes" to confirm`,
+								`run "/spool prune ${days} --yes" to confirm`,
 							"info",
 						);
 						return;
@@ -1509,12 +1509,12 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(config.dbPath, "info");
 				} else {
 					ctx.ui.notify(
-						"/toolcalls stats | /toolcalls prune [days] [--yes] (default 7 days; preview first, current session protected) | /toolcalls path | /toolcalls help",
+						"/spool stats | /spool prune [days] [--yes] (default 7 days; preview first, current session protected) | /spool path | /spool help",
 						"info",
 					);
 				}
 			} catch (err) {
-				ctx.ui.notify(`/toolcalls failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+				ctx.ui.notify(`/spool failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 			}
 		},
 	});

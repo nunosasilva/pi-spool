@@ -1,13 +1,13 @@
-# pi-tool-calls-db
+# pi-spool
 
 SQLite-backed tool output buffer for Pi. Replaces built-in `bash` with four tools:
 
 | Tool | Purpose |
 |---|---|
-| `execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
-| `query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers (and the LLM `answer` text) for codemode scripts |
-| `list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory |
-| `delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/toolcalls prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
+| `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
+| `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers (and the LLM `answer` text) for codemode scripts |
+| `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory |
+| `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
 
 The ephemeral LLM call uses the **exact active model** with a short, fixed system prompt and only
 a small bounded window of output (defaults: 160 lines / 16000 chars, further capped using the
@@ -15,10 +15,10 @@ active model's `contextWindow` when available), with `x-session-ephemeral: 1` in
 so the local AI server can treat it as a cheap ephemeral session. It does not touch the main session
 context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
 
-`list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
+`spool-list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
 lines by default, rejecting patterns over 500 chars and marking `[scan capped]` when a budget stops the scan)
 rather than maintaining an FTS5 index: stored output is arbitrary escaped log text searched with the same
-case-insensitive hybrid matcher as `query`, so `list`, `query`, and around-mode share semantics
+case-insensitive hybrid matcher as `spool-query`, so `spool-list`, `spool-query`, and around-mode share semantics
 without a second index to keep in sync.
 
 Regex matching is hybrid: native `RegExp` runs for screened-safe patterns, and risky patterns
@@ -29,7 +29,7 @@ checked before the 4000-state compilation cap); invalid or unsupported regex (ba
 lookaround, named groups, quantifier bounds > 1000, nesting depth > 32, or more than 4000 compiled
 states) falls back to literal substring matching and sets `regexFallback: true`. Regex modes test
 **full lines** (no per-line input cap) under a shared cumulative wall-clock scan budget (300ms for a
-query/around scan, 500ms for a `list` output scan); budget expiry returns partial results with
+query/around scan, 500ms for a `spool-list` output scan); budget expiry returns partial results with
 `budgetExceeded: true` rather than an error. `regex: false` forces native literal substring matching
 over full lines without a regex deadline (still bounded by the line-scan caps) and is never flagged
 as budget-exceeded. Any degradation is disclosed loudly in the tool header/text (`; invalid regex
@@ -43,14 +43,30 @@ schema and backward compatibility.
 conservatively (a root prefix cannot prove strict containment), and scripts larger than 1 MiB are
 rejected with structured errors. The default `purpose` for `script_path` is clipped to 120 chars.
 
-`query` declares `outputSchema` and returns `structuredContent` with `matched_line_nos` / `shown_line_nos`,
+`spool-query` declares `outputSchema` and returns `structuredContent` with `matched_line_nos` / `shown_line_nos`,
 `matched`, `total`, `truncated`, `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), and
 optional degradation flags so codemode scripts can consume exact line numbers, answers, and matcher status
 directly.
 
-Install: `pi install ./pi-tool-calls-db` (or load with `pi -e ./pi-tool-calls-db`). Run `/reload`
-in an existing Pi session.
+Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
+in an existing Pi session. Use `/spool stats`, `/spool prune [days] [--yes]`, `/spool path`, or
+`/spool help` to inspect and maintain the database.
 
-Configuration: env > `<cwd>/.pi/tool-calls-db.json` > `~/.pi/agent/tool-calls-db.json` > defaults.
-See `CONTRACT.md` for all keys. `PI_TOOL_CALLS_MODEL` selects an alternative model for ephemeral
-queries if desired.
+## Configuration
+
+Precedence: `PI_SPOOL_*` env > `<cwd>/.pi/pi-spool.json` > `~/.pi/agent/pi-spool.json` > defaults.
+Config keys stay camelCase (see `CONTRACT.md` for all keys). `PI_SPOOL_MODEL` selects an alternative
+model for ephemeral queries if desired.
+
+Backwards compatibility with the previous name (`pi-tool-calls-db`):
+
+- Config files `tool-calls-db.json` (in `<cwd>/.pi/` and `<agentDir>/`) are used when the matching
+  `pi-spool.json` file does not exist.
+- Env vars `PI_TOOL_CALLS_*` are used when the corresponding `PI_SPOOL_*` var is unset, for all
+  supported keys (`DB_PATH`, `TIMEOUT_MS`, `MAX_BYTES`, `MAX_LINES`, `INLINE_LINES`, `INLINE_BYTES`,
+  `MAX_CONTEXT_CHARS`, `MODEL`, `EPHEMERAL_HEADER`, `DELETE_ENABLED`, `REPLACE_BASH`).
+- The default DB path is `~/.pi/agent/pi-spool/calls.sqlite`. If no `dbPath` was explicitly
+  configured (neither env nor config file, new or legacy) and the new path does not exist while the
+  legacy DB `~/.pi/agent/tool-calls-db/calls.sqlite` exists, the legacy path is used automatically so
+  existing call history remains visible. Creating a `pi-spool.json` / setting `PI_SPOOL_DB_PATH` or
+  letting the new DB be created starts using the new location.

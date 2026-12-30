@@ -4,11 +4,12 @@ Guidance for agents working in this repository. Read `CONTRACT.md` before touchi
 
 ## What this is
 
-`pi-tool-calls-db` is a Pi extension that replaces the built-in `bash` tool with a SQLite-backed
-`execute` tool plus `query`, `list`, and `delete`. Full command output is stored line-by-line in
-SQLite; the main session only sees a compact stub with a call ID. Details can be retrieved later
-either deterministically (grep-like filters, line ranges) or through an ephemeral LLM call sent
-with the `x-session-ephemeral: 1` HTTP header, using the exact active model but almost zero context.
+`pi-spool` is a Pi extension that replaces the built-in `bash` tool with a SQLite-backed
+`spool-execute` tool plus `spool-query`, `spool-list`, and `spool-delete`. Full command output is
+stored line-by-line in SQLite; the main session only sees a compact stub with a call ID. Details can
+be retrieved later either deterministically (grep-like filters, line ranges) or through an ephemeral
+LLM call sent with the `x-session-ephemeral: 1` HTTP header, using the exact active model but almost
+zero context.
 
 ## Layout
 
@@ -16,11 +17,11 @@ with the `x-session-ephemeral: 1` HTTP header, using the exact active model but 
 |---|---|
 | `types.ts` | Shared TypeScript interfaces (source of truth for module boundaries) |
 | `CONTRACT.md` | Module API contracts and default configuration |
-| `config.ts` | Config loading (env > project > global > defaults) |
+| `config.ts` | Config loading (env > project > global > defaults, with legacy fallbacks) |
 | `db.ts` | SQLite schema and queries (`node:sqlite`) |
 | `runner.ts` | Command spawning, streaming line capture, timeouts, ID generation |
 | `query.ts` | Deterministic line selection + ephemeral LLM query |
-| `index.ts` | Extension entry: tool registration, session-start tool swap, `/toolcalls` command |
+| `index.ts` | Extension entry: tool registration, session-start tool swap, `/spool` command |
 | `test/` | `node --test` suite (jiti loads TS from newest Pi release, see below) |
 
 ## How to run things
@@ -33,11 +34,11 @@ Tests load TypeScript via **jiti** from `~/.pi/agent/install/releases/*/node_mod
 (or set `PI_JITI_PATH`). No build step, no external test framework.
 
 Tests must never touch the developer's real `~/.pi/agent` DB or run commands with real side effects
-outside temp dirs. Point `PI_TOOL_CALLS_DB_PATH` at a temp file in tests.
+outside temp dirs. Point `PI_SPOOL_DB_PATH` at a temp file in tests.
 
 ## Conventions
 
 - No build step. No TypeScript compile for tests.
 - ESM, tabs for indentation, double quotes (matching the local Pi extension style).
-- Do not weaken `delete` guardrails (`confirm: true`, current-session protection).
+- Do not weaken `spool-delete` guardrails (`confirm: true`, current-session protection).
 - Ephemeral LLM calls must always carry `config.ephemeralHeader` (`x-session-ephemeral: 1`).
