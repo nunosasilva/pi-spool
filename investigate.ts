@@ -602,8 +602,12 @@ export async function investigate(
 					maxLinesPerTurn - turnLinesUsed,
 				);
 				const available = remainingChars - TOOL_RESULT_MARGIN;
-				// Charge only actual db.getLines scan time, never model inference latency.
-				const scanBudget = createRegexBudget(Math.max(1, remainingRegexMs));
+				// Only actual regex scans consume the cumulative budget: literal/no-pattern reads
+				// have no regex deadline (they remain bounded by the 100k-line scan cap), and
+				// model inference latency is never charged.
+				const runsRegex =
+					typeof pattern === "string" && pattern !== "" && regex !== false;
+				const scanBudget = runsRegex ? createRegexBudget(Math.max(1, remainingRegexMs)) : undefined;
 				const started = Date.now();
 				let lineResult: LineQueryResult;
 				try {
@@ -614,10 +618,10 @@ export async function investigate(
 						start_line: startLine as number | undefined,
 						end_line: endLine as number | undefined,
 						limit,
-						regex_budget: scanBudget,
+						...(scanBudget ? { regex_budget: scanBudget } : {}),
 					});
 				} finally {
-					remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
+					if (scanBudget) remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
 				}
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,

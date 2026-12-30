@@ -966,7 +966,7 @@ test("investigate uses fresh per-scan regex budgets under a cumulative ceiling a
 	try {
 		const registry = makeRegistry([
 			{ content: [toolBlock("r1", "read_lines", { pattern: "a", limit: 1 })] },
-			{ content: [toolBlock("r2", "read_lines", { start_line: 2, limit: 1 })] },
+			{ content: [toolBlock("r2", "read_lines", { pattern: "b", start_line: 2, limit: 1 })] },
 			{ content: [textBlock("Shared budget done.")] },
 		]);
 		const result = await investigate(
@@ -1094,6 +1094,51 @@ test("cumulative regex scan ceiling is enforced across multiple patterned reads"
 		assert.equal(result.details.budgetExceeded, true);
 		assert.equal(result.structuredContent.budgetExceeded, true);
 		assert.ok(result.details.linesProvided >= 1, "lines from scans within budget are still delivered");
+	} finally {
+		Date.now = realNow;
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("slow literal and no-pattern reads do not consume the cumulative regex budget", async () => {
+	const { db, dir, call } = setupDb(["first line", "ERROR needle here", "third line"], []);
+	const budgets = [];
+	const filters = [];
+	const realNow = Date.now;
+	const clock = { now: realNow() };
+	Date.now = () => clock.now;
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		if (filter?.regex_budget) budgets.push(filter.regex_budget);
+		// Two slow non-regex scans (>1000ms combined), then a short regex scan.
+		clock.now += typeof filter?.pattern === "string" && filter.pattern !== "" && filter.regex !== false ? 10 : 600;
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { pattern: "first", regex: false, limit: 1 })] },
+			{ content: [toolBlock("r2", "read_lines", { limit: 1 })] },
+			{ content: [toolBlock("r3", "read_lines", { pattern: "needle", limit: 10 })] },
+			{ content: [textBlock("Found [stdout:2] ERROR needle here")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Find needle" },
+		);
+		assert.equal(filters.length, 3);
+		assert.equal("regex_budget" in filters[0], false, "literal scan has no regex_budget");
+		assert.equal("regex_budget" in filters[1], false, "no-pattern scan has no regex_budget");
+		assert.equal(budgets.length, 1, "only the patterned scan gets a RegexBudget");
+		assert.equal(budgets[0].deadlineMs, clock.now + 990, "patterned scan keeps the full 1000ms ceiling");
+		assert.equal(result.details.budgetExceeded, undefined);
+		assert.equal(result.structuredContent.budgetExceeded, undefined);
+		const patternedToolResult = registry.calls[3].messagesSnapshot.find((m) => m.toolCallId === "r3");
+		assert.equal(patternedToolResult.isError, false);
+		assert.ok(patternedToolResult.content[0].text.includes("[stdout:2] ERROR needle here"));
+		assert.ok(!patternedToolResult.content[0].text.includes("regex budget exceeded"));
+		assert.equal(result.details.linesProvided, 3);
 	} finally {
 		Date.now = realNow;
 		db.close();

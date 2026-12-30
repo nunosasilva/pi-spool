@@ -2452,6 +2452,75 @@ test("near-cap stub shrink preserves Hint, Note, and dbError when the pointer it
 	}
 });
 
+test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes within maxContextChars", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		// Deepseek repro: 30 x 350-char lines clipped by the context cap must keep Hint:
+		// instead of dropping every trailing disclosure with the tail of the body.
+		const plain = await callTool("spool-execute", {
+			command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\';',
+			output_lines: "all",
+			purpose: "near-cap-all-shrink-350",
+		});
+		const plainText = textOf(plain);
+		assert.ok(plainText.length <= 2048, "clipped all result stays within the context cap");
+		assert.match(plainText, /output clipped to context cap/);
+		assert.match(plainText, /… \[result clipped\]/);
+		assert.match(plainText, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+		assert.equal(plainText.includes("next: spool-query"), false, "all-mode shrink adds no preview pointer");
+		assert.equal(plain.details.inline, false);
+		assert.equal(plain.details.outputLines, numberedLines(plainText).length);
+		assert.ok(plain.details.outputLines > 0 && plain.details.outputLines < 30);
+		assert.equal(plain.details.outputLinesLimited, true);
+
+		// Diagnostic Note: and dbError: must survive the same shrink.
+		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
+			const res = await execute({
+				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
+				output_lines: "all",
+				purpose: "near-cap-all-shrink-350-notes",
+			});
+			const text = textOf(res);
+			assert.ok(text.length <= 2048);
+			assert.match(text, /output clipped to context cap/);
+			assert.match(text, /… \[result clipped\]/);
+			assert.match(text, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+			assert.match(text, /Note: final pipeline stage is grep/);
+			assert.match(text, /dbError: dbError: d/);
+			assert.equal(text.includes("next: spool-query"), false);
+			assert.equal(res.details.outputLines, numberedLines(text).length);
+		});
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("near-cap stub shrink preserves stderr: (empty) on an EC mismatch", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		await withDbErrorRunner("dbError: " + "d".repeat(1400), async (execute) => {
+			const res = await execute({
+				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; exit 1',
+				purpose: "near-cap-shrink-empty-stderr",
+			});
+			const text = textOf(res);
+			assert.ok(text.length <= 2048);
+			assert.match(text, /ec: 1 \(expected 0\) MISMATCH/);
+			assert.match(text, /… \[result clipped\]/);
+			assert.match(text, /stderr: \(empty\)/, "stderr: (empty) must survive near-cap shrink");
+			assert.match(text, /Hint: full output in SQLite as /);
+			assert.match(text, /dbError: dbError: d/);
+			assert.equal(res.details.outputLines, numberedLines(text).length);
+		});
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
 test("spool-execute default tail caps line text at 256 chars with truthful disclosure", async () => {
 	const res = await callTool("spool-execute", {
 		command: 'node -e \'console.log("A".repeat(100)); console.log("B".repeat(600))\'',

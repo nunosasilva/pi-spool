@@ -1353,5 +1353,8 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		assert.match(doc, /more lines may remain \(scan capped\/budget exceeded\)/, `${label} should document capped-scan disclosure`);
 		assert.match(doc, /end_line=<[^>]+> \(use mode lines\)/, `${label} should document tail pointer mode`);
 		assert.match(doc, /non-contiguous/, `${label} should document restricted paging modes`);
+		assert.match(doc, /one-step/i, `${label} should document the one-step backward pointer`);
+		assert.match(doc, /not.*endless backward chain/i, `${label} should reject endless backward chaining`);
+		assert.match(doc, /start_line.*end_line/, `${label} should document explicit start_line/end_line paging`);
 	}
 });

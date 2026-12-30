@@ -495,15 +495,19 @@ function visibleLineRefs(text: string): Array<Pick<LineRecord, "stream" | "line_
 	return refs;
 }
 
-/** Every trailing Hint:/Note:/dbError: disclosure line that must survive context bounding. */
+/** Every trailing diagnostic/disclosure line that must survive context bounding. */
+const REQUIRED_DISCLOSURE = /^(?:Hint:|Note:|dbError:|stderr: \(empty\)$)/;
+
 function requiredDisclosureLines(text: string): string[] {
-	return text.split("\n").filter((line) => /^(Hint:|Note:|dbError:)/.test(line));
+	return text.split("\n").filter((line) => REQUIRED_DISCLOSURE.test(line));
 }
 
 /**
  * Near the context cap, drop whole older body lines (never the disclosures) until the
- * pointer and every Hint:/Note:/dbError: line fit, then recompute the pointer from the
- * numbered lines actually surviving in the stub so it can never skip dropped lines.
+ * pointer and every required disclosure line (Hint:/Note:/dbError:/stderr: (empty)) fit,
+ * then recompute the pointer from the numbered lines actually surviving in the stub so
+ * it can never skip dropped lines. `emitPointer: false` is used for clipped `"all"` output,
+ * which shrinks body lines to save disclosures without adding a preview-stub pointer.
  */
 function shrinkStubForDisclosures(opts: {
 	text: string;
@@ -511,8 +515,10 @@ function shrinkStubForDisclosures(opts: {
 	tailN: number;
 	pointer?: string;
 	bounder: ContextBounder;
+	emitPointer?: boolean;
 }): string {
 	const { text, id, tailN, pointer, bounder } = opts;
+	const emitPointer = opts.emitPointer ?? true;
 	const lines = text.split("\n");
 	const required = requiredDisclosureLines(text);
 	const firstBody = lines.findIndex((line) => NUMBERED_LINE.test(line));
@@ -525,7 +531,7 @@ function shrinkStubForDisclosures(opts: {
 	const prefix = (firstBody >= 0 ? lines.slice(0, firstBody) : lines)
 		.filter((line) =>
 			!line.startsWith("next: spool-query id ") &&
-			!/^(Hint:|Note:|dbError:)/.test(line) &&
+			!REQUIRED_DISCLOSURE.test(line) &&
 			!(/^\[(?:stdout|stderr):/.test(line) && !NUMBERED_LINE.test(line)),
 		);
 	const bodyLines = firstBody >= 0 ? lines.slice(firstBody, lastBody + 1) : [];
@@ -536,9 +542,11 @@ function shrinkStubForDisclosures(opts: {
 	for (let keep = bodyLines.length; keep >= 0; keep--) {
 		const dropped = bodyLines.length - keep;
 		const visibleBody = bodyLines.slice(bodyLines.length - keep);
-		const nextPointer = visibleBody.length > 0
-			? earlierLinesPointer(id, visibleLineRefs(visibleBody.join("\n")), tailN)
-			: (pointer || bodyLines.length > 0 ? fallbackPointer : undefined);
+		const nextPointer = !emitPointer
+			? undefined
+			: visibleBody.length > 0
+				? earlierLinesPointer(id, visibleLineRefs(visibleBody.join("\n")), tailN)
+				: (pointer || bodyLines.length > 0 ? fallbackPointer : undefined);
 		const clippedLineVisible = visibleBody.some((line) => line.includes(LINE_CLIP_SUFFIX));
 		const adjustedPrefix = prefix.map((line) => {
 			const match = SHOWING_CLAUSE.exec(line);
@@ -1416,7 +1424,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
 				// When close to the cap, drop earlier *whole lines* so the next: pointer and all
-				// trailing Hint:/Note:/dbError: disclosures survive without gluing onto a clipped line.
+				// trailing required disclosures survive without gluing onto a clipped line.
 				const boundedFinal = bounder.boundContextDetailed(finalText);
 				if (outputLines === "all") {
 					const clipped = allBodyClipped || boundedFinal.clipped;
@@ -1428,10 +1436,21 @@ export default function (pi: ExtensionAPI) {
 					if (dbErrorMessage !== undefined) {
 						finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
 					}
-					const boundedAll = bounder.boundContext(finalText);
-					const shown = countRenderedLines(boundedAll);
+					const boundedAll = bounder.boundContextDetailed(finalText);
+					const requiredDisclosures = requiredDisclosureLines(finalText);
+					const disclosuresSurvived = requiredDisclosures.every((line) => boundedAll.text.includes(line));
+					const boundedText = boundedFinal.clipped || boundedAll.clipped || !disclosuresSurvived
+						? shrinkStubForDisclosures({
+								text: finalText,
+								id: run.id,
+								tailN: 0,
+								bounder,
+								emitPointer: false,
+							})
+						: boundedAll.text;
+					const shown = countRenderedLines(boundedText);
 					outputLinesMeta = { outputLines: shown, outputLinesLimited: shown < totalLines };
-					finalText = boundedAll;
+					finalText = boundedText;
 				} else if (boundedFinal.clipped) {
 					const requiredDisclosures = requiredDisclosureLines(finalText);
 					const pointerSurvived = pointer === undefined || boundedFinal.text.includes(pointer);

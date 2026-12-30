@@ -62,11 +62,15 @@ a follow-up `mode: lines` query (no `next_offset`/`remaining`). Default `spool-e
 within that cap, and emit an accurate `next:` pointer to EARLIER lines
 (`start_line=<max(1, earliestShown - tailN)> end_line=<earliestShown - 1> (earlier lines, mode lines)`
 for a single shown stream, so following it returns the immediately preceding block of up to `tailN` lines, or
-`mode=errors, or spool-investigate for earlier lines` for mixed streams). Near the context cap, whole earlier
+`mode=errors, or spool-investigate for earlier lines` for mixed streams). This `next:` pointer is a **one-step**
+backward pointer to the immediately preceding block, **not** an endless backward chain; `spool-query` supports
+explicit `start_line`/`end_line` (plus `offset`/`limit`, `mode: "tail"`, `mode: "errors"`, or
+`spool-investigate`) to page further back. Near the context cap, whole earlier
 numbered body lines are dropped with `… [result clipped]` until the pointer and every
-`Hint:`/`Note:`/`dbError:` trailing disclosure survive; the pointer is then recomputed from the numbered lines
+`Hint:`/`Note:`/`dbError:`/`stderr: (empty)` trailing disclosure survive; the pointer is then recomputed from the numbered lines
 actually shown (falling back to `mode=errors, or start_line=1` when no numbered line survives), so dropped lines
-are never skipped.
+are never skipped. Clipped `output_lines: "all"` results use the same disclosure-preserving body shrink
+(without a preview pointer) so the clip note, `Hint:`, and diagnostic notes survive.
 Default tail results use only a concise bounded hint (`Hint: full output in SQLite as <id>; call spool-query for filters/question.`), while explicit `output_lines: N` / `0` stubs and deterministic `spool-query` results keep the full query menu, and `output_lines: "all"` uses a short inline hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.`).
 When stderr contains a shell parse error, `spool-execute` adds
 `Note: shell syntax error; use script_path with write for multi-line or complex commands.`
@@ -78,14 +82,15 @@ specifier (`any`, `0|1`, `0`).
 By default `spool-execute` puts only a short tail into main context — at most the last 2 stored lines
 with line text capped at 256 chars total (`; tail text clipped to 256 chars` when clipped, with `… [clip]`
 on a clipped line) — alongside ID, EC vs expected, `formatRangeSummary`, duration, diagnostic notes, an
-accurate `next:` pointer to earlier lines, and a concise bounded hint. Full stdout/stderr always remains
+accurate one-step backward `next:` pointer to earlier lines, and a concise bounded hint. Full stdout/stderr always remains
 in SQLite and is queryable with `spool-query`. This is an intentional trade-off: LLMs follow defaults, so
 only a small tail enters context and long sessions stay lean; **survey/read commands where every line
 matters now need `output_lines: "all"`** to get full inline output (bounded by `maxContextChars` with
 truthful clipping disclosure). `output_lines` lets you override the default without losing data:
 `0` for zero line text (ID, EC, range summary, duration, notes, `Hint`, and `next:` pointer only), a
 positive integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of
-<total> lines (output_lines=<N>); full output in SQLite`, with a `next:` pointer to earlier lines),
+<total> lines (output_lines=<N>); full output in SQLite`, with the same one-step backward `next:` pointer to
+the immediately preceding block),
 or `"all"` for full inline output. `details.outputLines` and `details.outputLinesLimited` report the
 delivered line count and whether lines were omitted for all modes (default tail N=2); `details.inline`
 is true only for `"all"` when not clipped.
