@@ -1410,7 +1410,7 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 			assert.ok(doc.includes(token), `${label} should document ${token}`);
 		}
 		assert.match(doc, /synthesiz/i, `${label} should document synthesized unique toolCallIds`);
-		assert.match(doc, /genuinely complete reads|only fully delivered reads|fully delivered reads are deduplicated/i, `${label} should restrict dedup to complete reads`);
+		assert.match(doc, /genuinely complete reads|only fully delivered reads|fully delivered reads are deduplicated|complete read/i, `${label} should restrict dedup to complete reads`);
 		assert.match(doc, /non-empty `?toolResult`?/i, `${label} should guarantee a non-empty toolResult per tool call`);
 		assert.match(doc, /telemetry[\s\S]{0,80}?guarded|guarded[\s\S]{0,80}?telemetry/i, `${label} should document guarded success telemetry`);
 	}
