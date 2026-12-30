@@ -1806,7 +1806,11 @@ export default function (pi: ExtensionAPI) {
 				};
 				return textResult(finalText, details);
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
+				const rawMessage = err instanceof Error ? err.message : String(err);
+				const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+				const message = code && STORAGE_ERROR_RE.test(code) && !rawMessage.includes(code)
+					? `${code}: ${rawMessage}`
+					: rawMessage;
 				if (isStorageError(err)) {
 					return storageErrorResponse({
 						db,
