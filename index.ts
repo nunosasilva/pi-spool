@@ -844,7 +844,7 @@ const executeParameters = Type.Object({
 			[Type.Integer({ minimum: 0 }), Type.Literal("all")],
 			{
 				description:
-					"How many trailing output lines enter context (default: a short tail of the last 2 lines / at most 256 chars to keep long sessions lean; full captured stdout/stderr is stored in SQLite and queryable via spool-query, subject to capture caps of 5 MiB and 50000 lines per stream): 0 = no line text when only the exit code matters, positive integer N = last N stored lines in arrival order, \"all\" = full inline output (use for survey/read commands where every line matters, bounded by the context cap).",
+					"Controls how much captured output enters your context. \"all\": complete result (subject to the context cap) — use for directory listings, git status, file searches, reading command output. 0: only exit code, output size and line counts — or inspect selectively afterwards with spool-query. N: last N lines. Omitted: short preview, suitable for builds, tests, installations and potentially verbose commands. All options preserve captured output for subsequent queries.",
 			},
 		),
 	),
@@ -1291,15 +1291,15 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Execute a Bash command in the working directory (honors Pi's shellPath/shellCommandPrefix). Usually pass only `command`: a short tail and call ID are returned, full output stays in SQLite for `spool-query`. `output_lines` (0 | N | \"all\") overrides returned line text; `stdin_from` pipes a stored call's output into this command.",
+			"Execute a shell command and store its stdout/stderr for later retrieval. Returns a call ID, exit code, output line and byte counts, and a short preview by default (last 2 lines, ≤256 chars). Choose `output_lines` according to what you need from the command; use `spool-query` with the ID to inspect additional output without rerunning. Honors Pi's Bash settings; `stdin_from` pipes a stored call's output into this command.",
 		promptSnippet:
-			"Execute a Bash command; short tail + call ID, full output in SQLite (spool-query); output_lines: 0|N|'all'; stdin_from: <id>|'last' to pipe stored output",
+			"Execute a shell command; choose output_lines: 0|N|'all' for exit status, tail or full output; short preview + call ID, full output in SQLite (spool-query); stdin_from: <id>|'last' to pipe stored output",
 		promptGuidelines: [
-			"Use spool-execute instead of bash for shell commands; it returns a call ID and a short tail (last 2 lines / <=256 chars) by default. Full captured output stays in SQLite — pass output_lines: 'all' for survey/read commands needing every line, or output_lines: 0 when only the exit code matters.",
+			"Before executing a command, consider whether you need its output, its exit status, or both. If you need every result from a reasonably small command, request output_lines: \"all\" on the initial execution.",
+			"When output size is unpredictable, use output_lines: 0 to inspect stored line and byte counts first, then spool-query for only what you need. Avoid piping through head, tail or wc merely to control context consumption, as this prevents Spool from capturing the original output.",
 			"Omit `expected_ec` for ordinary commands (defaults to 0); use `[0,1]` or `\"any\"` when multiple exit codes are acceptable. Add a short `purpose` only when the command's intent is unclear or worth remembering.",
-			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page back.",
-			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path.",
-			"Pass output_lines: N for the last N stored lines in arrival order; full stored output always stays in SQLite for spool-query. To pipe stored output into grep/jq/awk/sort without rerunning, pass stdin_from with a call ID (or 'last') and optional stdin_stream.",
+			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures), ask an ephemeral LLM question, or follow the next: pointer on clipped sequential results; pass stdin_from with a call ID (or 'last') and optional stdin_stream to pipe stored output into grep/jq/awk/sort without rerunning.",
+			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path. Pass output_lines: N for the last N stored lines in arrival order.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {

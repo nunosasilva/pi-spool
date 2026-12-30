@@ -205,7 +205,7 @@ test("registers 5 tools and /spool command", () => {
 	const execute = tools.get("spool-execute");
 	assert.ok(execute.parameters.properties.expected_ec);
 	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("expected_ec")));
-	assert.match(execute.description, /shellPath\/shellCommandPrefix/);
+	assert.match(execute.description, /Pi's Bash settings/);
 });
 
 test("session_start removes bash, preserves read/edit/write, and adds our 5 tools", async () => {
@@ -2146,10 +2146,10 @@ test("spool-execute declares output_lines and documents the 0 | N | \"all\" prot
 	assert.ok(Array.isArray(schema.anyOf), "output_lines must be a union");
 	assert.ok(schema.anyOf.some((option) => option.type === "integer" && option.minimum === 0));
 	assert.ok(schema.anyOf.some((option) => option.const === "all"));
-	assert.match(schema.description, /SQLite/);
+	assert.match(schema.description, /All options preserve captured output for subsequent queries/);
 	assert.match(execute.description, /output_lines/);
 	assert.match(execute.promptSnippet, /output_lines/);
-	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("output_lines") && rule.includes("SQLite")));
+	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("output_lines") && rule.includes("spool-query")));
 });
 
 test("spool-execute default shows a short tail and reports outputLines details", async () => {
@@ -2572,12 +2572,14 @@ test("spool-execute default tail keeps diagnostic notes, range summary, and dura
 test("spool-execute model-facing description, snippet, and guidelines stay concise and teach context economy", () => {
 	const execute = tools.get("spool-execute");
 	assert.ok(execute.description.length <= 450, `description should be concise: ${execute.description.length}`);
-	assert.match(execute.description, /Execute a Bash command in the working directory/);
-	assert.match(execute.description, /shellPath\/shellCommandPrefix/);
+	assert.match(execute.description, /Execute a shell command and store its stdout\/stderr/);
+	assert.match(execute.description, /Pi's Bash settings/);
+	assert.match(execute.description, /last 2 lines, ≤256 chars/);
 	assert.match(execute.description, /spool-query/);
 	assert.match(execute.description, /output_lines/);
+	assert.match(execute.description, /stdin_from/);
 	assert.match(execute.promptSnippet, /call ID/);
-	assert.match(execute.promptSnippet, /output_lines/);
+	assert.match(execute.promptSnippet, /output_lines: 0\|N\|'all'/);
 	assert.ok(execute.promptGuidelines.length <= 5, "keep guidelines to 4-5 crisp rules");
 	const joined = execute.promptGuidelines.join(" ");
 	assert.equal(joined.includes("Always pass expected_ec"), false);
@@ -2591,17 +2593,28 @@ test("spool-execute model-facing description, snippet, and guidelines stay conci
 	);
 	assert.ok(
 		execute.promptGuidelines.some((rule) =>
-			rule.includes("spool-execute") &&
-			rule.includes("short tail") &&
-			rule.includes("output_lines: 'all'") &&
-			rule.includes("output_lines: 0") &&
-			rule.includes("SQLite")),
-		"prompt guidelines must teach the short-tail default and when to opt into full output",
+			rule.includes("spool-query") &&
+			rule.includes("next: pointer") &&
+			rule.includes("stdin_from")),
+		"guidelines should keep spool-query and stdin_from guidance",
 	);
-	assert.match(execute.parameters.properties.output_lines.description, /last 2 lines/);
-	assert.match(execute.parameters.properties.output_lines.description, /256 chars/);
-	assert.match(execute.parameters.properties.output_lines.description, /survey\/read commands/);
-	assert.match(execute.parameters.properties.output_lines.description, /5 MiB and 50000 lines/);
+	const outDesc = execute.parameters.properties.output_lines.description;
+	assert.match(outDesc, /Controls how much captured output enters your context/);
+	assert.match(outDesc, /"all": complete result \(subject to the context cap\)/);
+	assert.match(outDesc, /directory listings, git status, file searches/);
+	assert.match(outDesc, /0: only exit code, output size and line counts/);
+	assert.match(outDesc, /N: last N lines/);
+	assert.match(outDesc, /Omitted: short preview/);
+	assert.match(outDesc, /All options preserve captured output for subsequent queries/);
+});
+
+test("spool-execute guidelines teach explicit output-vs-exit-status choice and avoid head/tail/wc pipes", () => {
+	const joined = tools.get("spool-execute").promptGuidelines.join(" ");
+	assert.ok(joined.includes('output_lines: "all"'), 'guidelines must mention output_lines: "all"');
+	assert.ok(joined.includes("output_lines: 0"), "guidelines must mention output_lines: 0");
+	assert.ok(joined.includes("head, tail or wc"), "guidelines must warn against head, tail or wc for context control");
+	assert.match(joined, /output, its exit status, or both/);
+	assert.match(joined, /prevents Spool from capturing the original output/);
 });
 
 test("query menu is conditional: short hints for small results, full menu when output was omitted or truncated", async () => {

@@ -110,14 +110,23 @@ capture was capped (`truncated`), the result explicitly warns `Note: stdin sourc
 may be incomplete.` `details.stdinFrom` and `details.stdinStream` record the resolved source and stream.
 `stdin_from` is incompatible with Pi's `stdin` `commandTransport` and returns a structured error in that case.
 
-By default `spool-execute` puts only a short tail into main context — at most the last 2 stored lines
+By default `spool-execute` puts only a short preview into main context — at most the last 2 stored lines
 with line text capped at 256 chars total (`; tail text clipped to 256 chars` when clipped, with `… [clip]`
 on a clipped line) — alongside ID, EC vs expected, `formatRangeSummary`, duration, diagnostic notes, an
 accurate one-step backward `next:` pointer to earlier lines, and a concise bounded hint. Captured stdout/stderr remains
 in SQLite and is queryable with `spool-query` (complete unless capture was capped during recording, which is disclosed). This is an intentional trade-off: LLMs follow defaults, so
 only a small tail enters context and long sessions stay lean; **survey/read commands where every line
 matters now need `output_lines: "all"`** to get full inline output (bounded by `maxContextChars` with
-truthful clipping disclosure). `output_lines` lets you override the default without losing data:
+truthful clipping disclosure). The model-facing `description`, `promptSnippet`, `output_lines` parameter
+description, and `promptGuidelines` make that choice explicit: before executing a command, decide whether
+you need its output, its exit status, or both; use `output_lines: "all"` up front when every result of a
+reasonably small command is needed (directory listings, git status, file searches, reading command output),
+and omit `output_lines` for builds, tests, installations and other potentially verbose commands (short preview
+by default). When output size is unpredictable, use `output_lines: 0` to inspect stored line and byte counts
+first, then `spool-query` for only what you need. **Avoid piping through `head`, `tail` or `wc` merely to
+control context consumption** — Spool then captures only the truncated pipe output, not the original command's
+output; use `output_lines` (or `spool-query` on the stored call) instead. `output_lines` lets you override the
+default without losing data:
 `0` for zero line text (ID, EC, range summary, duration, notes, `Hint`, and `next:` pointer only), a
 positive integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of
 <total> lines (output_lines=<N>); full output in SQLite` (or `captured output in SQLite (capture was capped during recording)` when capture was capped), with the same one-step backward `next:` pointer to
@@ -132,9 +141,11 @@ its hint mentions the capped SQLite copy, and `details.inline` is `false`. `deta
 Commands honor Pi's Bash settings (`shellPath`, `shellCommandPrefix`) via `resolveShellConfig`, with Bash as
 the default Unix shell; `shellPath` is normalized like Pi's `SettingsManager.getShellPath()` (`~` and `file://`),
 and Pi's `commandTransport` (`env` for Windows Git Bash via `PI_BASH_COMMAND`, `stdin` for legacy WSL) is
-honored in command mode; the `spool-execute` description is intentionally short (~3 sentences), with SQLite,
+honored in command mode; the `spool-execute` description stays concise (call ID, exit code, output line and
+byte counts, short preview default, `output_lines`, `spool-query`, Bash settings, `stdin_from`), with SQLite,
 `realpath`, and 1 MiB script details documented in the parameter descriptions and `CONTRACT.md`. Guideline
-rules keep `expected_ec` and `purpose` optional for ordinary commands.
+rules make the output-vs-exit-status decision explicit, discourage `head`/`tail`/`wc` context-control pipes, and
+keep `expected_ec` and `purpose` optional for ordinary commands.
 
 `spool-list` likewise declares `outputSchema` and returns `structuredContent` with `rows` (`id`, `ec`,
 `expected_ec`, `purpose`, `stdout_lines`, `stderr_lines`, and optional `snippet`, `snippet_stream`,
