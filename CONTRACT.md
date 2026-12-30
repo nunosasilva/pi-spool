@@ -47,7 +47,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   call and inside long NFA simulations (before starting and every 256 characters). Defaults: 300ms
   for a single `getLines`/`findFirstMatch`/around scan, 500ms shared across an entire `spool-list`
   operation (`listCallsWithMatches` scan + all `findFirstMatch` snippets via one `regex_budget`,
-  also accepted by `listCallsWithMatches` as `opts.regex_budget`). `regex: false` literal mode has
+  also accepted by `listCallsWithMatches` as `opts.regex_budget`), and 1000ms shared across all
+  `read_lines` calls of a `spool-investigate` invocation. `regex: false` literal mode has
   no regex deadline. Budget expiry is **not** a hard error: `getLines` and `listCallsWithMatches`
   stop scanning and return partial results with `budgetExceeded: true`, whereas `findFirstMatch`
   returns `LineRecord | undefined` and reports `budgetExceeded` (and `regexFallback`) through its
@@ -104,8 +105,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
       NFA; invalid/unsupported regex falls back to literal substring with `regexFallback: true`); the
       matcher branch stops after `offset + limit + 1` matches when `tail === undefined` and caps its scan
       at 100000 lines.
-    - Exceeding the 300ms regex scan budget returns partial results with `budgetExceeded: true` instead of
-      throwing `REGEX_BUDGET_ERROR`.
+    - Exceeding the regex scan budget (default 300ms, or an injected `RegexBudget`) returns partial results
+      with `budgetExceeded: true` instead of throwing `REGEX_BUDGET_ERROR`.
   - `getStreamRanges(callIdOrPrefix: string, maxRanges = 10): StreamRangeSummary` and `formatRangeSummary(summary): string` — contiguous global 1-based `[start, end]` arrival (`seq`) position ranges per stream (so stderr interleaving is visible), with `omittedRanges` + `firstLine`/`lastLine` global anchors when capped; formatted as `lines: N total (arrival positions: stdout A [...], stderr B [...])` with `positionBasis: "global_arrival_position"` on the summary (≤240 chars, truthful `+N more ranges (first=..., last=...)` disclosure when space permits within the 240-char cap). Note: these are global arrival positions, whereas `query` result labels `[stream:line_no]` use per-stream line numbers.
   - `previewDelete(opts: Omit<DeleteOptions, "confirm">): DeleteResult` (dry-run using the same selection logic, no mutation)
   - `deleteCalls(opts: DeleteOptions): DeleteResult`
