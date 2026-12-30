@@ -2491,3 +2491,29 @@ test("runner: resolveShellConfig normalizes shellPath (~ and file://) and preser
 		else process.env.HOME = previousHome;
 	}
 });
+
+test("db: appendLines validates LineInput fields with actionable errors", (t) => {
+	const { database } = newDB(t);
+	const id = "20260101_000000_000_appendvals";
+	database.createCall(callRec(id));
+	assert.throws(
+		() => database.appendLines(id, [{ seq: undefined, stream: "stdout", line_no: 1, text: "x" }]),
+		/line 0 has invalid seq \(expected a finite number, got undefined\)/,
+	);
+	assert.throws(
+		() => database.appendLines(id, [{ seq: 1, stream: "bogus", line_no: 1, text: "x" }]),
+		/line 0 has invalid stream/,
+	);
+	assert.throws(
+		() => database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: undefined, text: "x" }]),
+		/line 0 has invalid line_no/,
+	);
+	assert.throws(
+		() => database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: undefined }]),
+		/line 0 has invalid text/,
+	);
+	// Failed batches leave no partial rows behind.
+	assert.equal(database.getLines(id).total_lines, 0);
+	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "ok" }]);
+	assert.equal(database.getLines(id).total_lines, 1);
+});

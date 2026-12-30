@@ -342,7 +342,28 @@ export class ToolCallsDB {
 		);
 		this.db.exec("BEGIN");
 		try {
-			for (const line of lines) {
+			for (let i = 0; i < lines.length; i++) {
+				const line = lines[i];
+				if (!Number.isFinite(line?.seq)) {
+					throw new Error(
+						`appendLines: line ${i} has invalid seq (expected a finite number, got ${String(line?.seq)})`,
+					);
+				}
+				if (line.stream !== "stdout" && line.stream !== "stderr") {
+					throw new Error(
+						`appendLines: line ${i} has invalid stream (expected "stdout" or "stderr", got ${String(line?.stream)})`,
+					);
+				}
+				if (!Number.isFinite(line.line_no)) {
+					throw new Error(
+						`appendLines: line ${i} has invalid line_no (expected a finite number, got ${String(line.line_no)})`,
+					);
+				}
+				if (typeof line.text !== "string") {
+					throw new Error(
+						`appendLines: line ${i} has invalid text (expected a string, got ${String(line.text)})`,
+					);
+				}
 				stmt.run(id, line.seq, line.stream, line.line_no, line.text);
 			}
 			this.db.exec("COMMIT");
