@@ -47,6 +47,8 @@ function fileSizesAt(dbPath: string): { db: number; wal: number; shm: number } {
 
 /** Free bytes on the filesystem containing dbPath without needing an open DB handle. */
 function freeDiskBytesAt(dbPath: string): number | null {
+	// dirname("") is ".", which would report CWD free space for an unknown DB path.
+	if (!dbPath) return null;
 	return safe(() => {
 		const stats = statfsSync(dirname(dbPath));
 		return typeof stats.bsize === "number" && typeof stats.bavail === "number"
@@ -93,18 +95,22 @@ export function diagnoseStorage(
 		[] as StorageErrorEntry[],
 	);
 	const openError = db === undefined ? (oneLine(opts?.openError, MAX_DETAIL_CHARS) || UNAVAILABLE_OPEN) : undefined;
+	const countOf = (value: unknown): number =>
+		typeof value === "number" && Number.isFinite(value) ? value : 0;
 	return {
 		dbPath,
 		dbExists: dbPath ? safe(() => existsSync(dbPath), false) : false,
 		dbBytes: safe(() => sizes.db, 0),
 		walBytes: safe(() => sizes.wal, 0),
 		shmBytes: safe(() => sizes.shm, 0),
-		freeBytes: safe(() => db ? db.freeDiskBytes() : freeDiskBytesAt(dbPath), null),
-		quickCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => db.quickCheck(), UNAVAILABLE),
-		...(opts?.full ? { integrityCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => db.integrityCheck(), UNAVAILABLE) } : {}),
-		calls: safe(() => stats?.calls, 0),
-		lines: safe(() => stats?.lines, 0),
-		ephemeralQueries: safe(() => stats?.ephemeral_queries, 0),
+		freeBytes: safe(() => dbPath ? (db ? db.freeDiskBytes() : freeDiskBytesAt(dbPath)) : null, null),
+		quickCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => String(db.quickCheck() ?? UNAVAILABLE), UNAVAILABLE),
+		...(opts?.full
+			? { integrityCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => String(db.integrityCheck() ?? UNAVAILABLE), UNAVAILABLE) }
+			: {}),
+		calls: safe(() => countOf(stats?.calls), 0),
+		lines: safe(() => countOf(stats?.lines), 0),
+		ephemeralQueries: safe(() => countOf(stats?.ephemeral_queries), 0),
 		errors,
 		...(openError !== undefined ? { openError } : {}),
 	};
@@ -112,8 +118,16 @@ export function diagnoseStorage(
 
 /** Compact 1–2 line auto-diagnosis embedded in the model-facing STOP banner. */
 export function formatDoctorSummary(d: StorageDiagnostics): string {
-	const path = d.dbPath ? oneLine(d.dbPath, MAX_SUMMARY_DBPATH_CHARS) : "(unknown)";
-	const dir = d.dbPath ? dirname(path) : "(unknown)";
+	// Derive the directory from the FULL dbPath (not the display-clipped path) so the
+	// summary's free-space directory agrees with formatDoctorReport.
+	const dir = d.dbPath ? dirname(d.dbPath) : "(unknown)";
+	const overhead = (
+		`Doctor (auto): db= (${formatBytes(d.dbBytes)}), wal=${formatBytes(d.walBytes)}, ` +
+		`free=${formatBytes(d.freeBytes)} on ${dir}, quick_check=${oneLine(d.quickCheck)}, ` +
+		`${d.calls} calls / ${d.lines} lines, ${d.errors.length} recent storage errors.`
+	).length;
+	const pathCap = Math.max(24, Math.min(MAX_SUMMARY_DBPATH_CHARS, MAX_SUMMARY_CHARS - overhead));
+	const path = d.dbPath ? oneLine(d.dbPath, pathCap) : "(unknown)";
 	const summary = `Doctor (auto): db=${path} (${formatBytes(d.dbBytes)}), ` +
 		`wal=${formatBytes(d.walBytes)}, free=${formatBytes(d.freeBytes)} on ${dir}, ` +
 		`quick_check=${oneLine(d.quickCheck)}, ${d.calls} calls / ${d.lines} lines, ` +

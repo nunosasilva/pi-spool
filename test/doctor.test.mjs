@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { cleanupDir, findJiti, tempDir } from "./harness.mjs";
@@ -333,6 +333,135 @@ async function withDbMethodFailure(method, message, fn) {
 		dbModule.ToolCallsDB.prototype[method] = original;
 	}
 }
+
+test("doctor: counts and checks are never undefined when stats() is missing or throws", async () => {
+	await fire("session_shutdown");
+	const fakeDb = (stats, quickCheck, integrityCheck) => ({
+		dbPath,
+		stats,
+		quickCheck,
+		integrityCheck,
+		fileSizes: () => ({ db: 0, wal: 0, shm: 0 }),
+		freeDiskBytes: () => null,
+	});
+	const cases = [
+		["no DB handle", undefined, {}],
+		["throwing stats()", fakeDb(() => { throw new Error("stats exploded"); }, () => "ok", () => "ok"), {}],
+		[
+			"undefined stats fields",
+			fakeDb(() => ({}), () => undefined, () => undefined),
+			{ full: true },
+		],
+	];
+	for (const [label, db, opts] of cases) {
+		const diag = doctor.diagnoseStorage(db, [], { ...opts, dbPath });
+		for (const key of ["calls", "lines", "ephemeralQueries"]) {
+			assert.equal(typeof diag[key], "number", `${label}: ${key} must be a number`);
+		}
+		assert.equal(typeof diag.quickCheck, "string", `${label}: quickCheck must be a string`);
+		if (opts.full) assert.equal(typeof diag.integrityCheck, "string", `${label}: integrityCheck must be a string`);
+		const summary = doctor.formatDoctorSummary(diag);
+		const report = doctor.formatDoctorReport(diag);
+		assert.equal(summary.includes("undefined"), false, `${label}: summary must not contain undefined: ${summary}`);
+		assert.equal(report.includes("undefined"), false, `${label}: report must not contain undefined`);
+		assert.match(summary, /\d+ calls \/ \d+ lines/);
+		if (db !== undefined) assert.match(report, /counts: \d+ calls, \d+ lines, \d+ ephemeral queries/);
+	}
+});
+
+test("doctor: summary dirname uses the full dbPath and agrees with formatDoctorReport", async () => {
+	await fire("session_shutdown");
+	const longDir = join(dir, `long-${"d".repeat(130)}`);
+	mkdirSync(longDir, { recursive: true });
+	const longDbPath = join(longDir, "calls.sqlite");
+	process.env.PI_SPOOL_DB_PATH = longDbPath;
+	try {
+		const live = new dbModule.ToolCallsDB(longDbPath);
+		try {
+			const diag = doctor.diagnoseStorage(live, []);
+			const summary = doctor.formatDoctorSummary(diag);
+			const report = doctor.formatDoctorReport(diag);
+			const expectedDir = dirname(longDbPath);
+			assert.ok(longDbPath.length > 120);
+			assert.ok(report.includes(`free space on ${expectedDir}:`), "report uses full dirname");
+			assert.ok(summary.includes(` on ${expectedDir},`), `summary must use the full dirname: ${summary}`);
+			assert.ok(summary.length <= 360);
+			assert.match(summary, /quick_check=ok, \d+ calls \/ \d+ lines, 0 recent storage errors\.$/);
+		} finally {
+			live.close();
+		}
+	} finally {
+		delete process.env.PI_SPOOL_DB_PATH;
+		await fire("session_shutdown");
+		rmSync(longDir, { recursive: true, force: true });
+	}
+});
+
+test("doctor: an empty dbPath reports freeBytes null instead of CWD free space", () => {
+	const cwdStats = statfsSync(process.cwd());
+	const cwdFree = cwdStats.bsize * cwdStats.bavail;
+	const diag = doctor.diagnoseStorage(undefined, [], { dbPath: "" });
+	assert.equal(diag.freeBytes, null);
+	assert.notEqual(diag.freeBytes, cwdFree);
+	assert.match(doctor.formatDoctorSummary(diag), /free=unknown on \(unknown\)/);
+	assert.match(doctor.formatDoctorReport(diag), /free space on \(unknown\): unknown/);
+});
+
+test("doctor: spool-query read-path storage failure reaches STOP banner and doctor ring", async () => {
+	const run = await execute({ command: "printf 'query target\\n'" });
+	const id = run.details.id;
+	await withDbMethodFailure("getLines", "SQLITE_IOERR: read failed", async () => {
+		const result = await tools.get("spool-query").execute("call-query-read-fail", { id }, undefined, () => {}, ctx);
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*spool-query failed: SQLITE_IOERR: read failed/);
+		assert.match(text, /Stored output could not be read; no command was executed; fix storage and retry the query\./);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.match(text, /Fix storage \(free space/);
+		assert.equal(result.details.readFailure, true);
+		assert.match(result.details.dbError, /SQLITE_IOERR: read failed/);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+		assert.equal(typeof result.details.doctor.calls, "number");
+		const notes = await doctorCommand("doctor");
+		assert.match(notes[0].message, /spool-query failed: SQLITE_IOERR: read failed/);
+	});
+});
+
+test("doctor: spool-list read-path storage failure reaches STOP banner and doctor ring", async () => {
+	await execute({ command: "printf 'list target\\n'", purpose: "list-read-failure" });
+	await withDbMethodFailure("listCalls", "SQLITE_FULL: database or disk is full", async () => {
+		const result = await tools.get("spool-list").execute("call-list-read-fail", {}, undefined, () => {}, ctx);
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*spool-list failed: SQLITE_FULL: database or disk is full/);
+		assert.match(text, /Stored output could not be read; no command was executed; fix storage and retry the query\./);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.equal(result.details.readFailure, true);
+		assert.match(result.details.dbError, /SQLITE_FULL: database or disk is full/);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+		const notes = await doctorCommand("doctor");
+		assert.match(notes[0].message, /spool-list failed: SQLITE_FULL: database or disk is full/);
+	});
+	await withDbMethodFailure("findFirstMatch", "SQLITE_IOERR: read failed on snippet", async () => {
+		const result = await tools.get("spool-list").execute(
+			"call-list-snippet-fail",
+			{ output_pattern: "list target" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*spool-list failed: SQLITE_IOERR: read failed on snippet/);
+		assert.match(text, /Stored output could not be read; no command was executed/);
+		assert.equal(result.details.readFailure, true);
+		const notes = await doctorCommand("doctor");
+		assert.match(notes[0].message, /spool-list failed: SQLITE_IOERR: read failed on snippet/);
+	});
+});
 
 test("doctor: post-run DB read failure produces the STOP banner with actual ec and no-rerun warning", async () => {
 	await withDbMethodFailure("getStreamRanges", "SQLITE_IOERR: read failed after command", async () => {

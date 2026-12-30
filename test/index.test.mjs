@@ -530,7 +530,7 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 				resolveShellConfig: runnerModule.resolveShellConfig,
 				runCommand: async (opts) => ({
 					...(await runnerModule.runCommand(opts)),
-					dbError: "appendLines: disk full; finishCall: db closed",
+					dbError: "appendLines: SQLITE_FULL: database or disk is full; finishCall: database closed",
 				}),
 			},
 			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
@@ -551,11 +551,11 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 		assert.equal(result.isError, true);
 		const text = textOf(result);
 		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
-		assert.match(text, /dbError: appendLines: disk full/);
+		assert.match(text, /dbError: appendLines: SQLITE_FULL: database or disk is full/);
 		assert.match(text, /The command ran \(ec: 0 above\); do NOT re-run side-effecting commands just to recover output\./);
 		assert.match(text, /^Doctor \(auto\):/m);
 		assert.match(text, /Fix storage \(free space \/ permissions \/ \/spool prune days=7 --yes\)/);
-		assert.match(result.details.dbError, /finishCall: db closed/);
+		assert.match(result.details.dbError, /finishCall: database closed/);
 		assert.equal(result.details.doctor.quickCheck, "ok");
 		assert.equal(typeof result.details.doctor.freeBytes, "number");
 		assert.equal(typeof result.details.doctor.calls, "number");
@@ -563,6 +563,64 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 		assert.equal(typeof result.details.doctor.ephemeralQueries, "number");
 	} finally {
 		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+});
+
+test("spool-execute classifies non-storage runCommand dbError as a plain Note without storage advice", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	const nonStorageDbError =
+		'[pi-spool] appendLines failed (1 lines lost for id): appendLines: line 0 has invalid stream (expected "stdout" or "stderr", got undefined)';
+	const jitiWithNonStorageDbError = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
+				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
+				runCommand: async (opts) => ({
+					...(await runnerModule.runCommand(opts)),
+					dbError: nonStorageDbError,
+				}),
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithNonStorage = (await jitiWithNonStorageDbError.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithNonStorage(isolated.pi);
+	const doctorCtx = makeCtx(isolated.pi);
+	try {
+		const result = await isolated.tools.get("spool-execute").execute(
+			"call-non-storage-db-error",
+			{ command: "printf 'partial\\n'" },
+			undefined,
+			() => {},
+			doctorCtx.ctx,
+		);
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^Note: dbError: /);
+		assert.match(text, /appendLines: line 0 has invalid stream/);
+		assert.match(text, /do NOT re-run side-effecting commands just to recover output\./);
+		assert.equal(text.includes("SPOOL STORAGE ERROR"), false);
+		assert.equal(text.includes("Doctor (auto):"), false);
+		assert.equal(text.includes("free disk space"), false);
+		assert.equal(text.includes("permissions"), false);
+		assert.ok(text.length <= 10 * 1024);
+		assert.equal(result.details.dbError, nonStorageDbError);
+		assert.equal(result.details.doctor, undefined);
+
+		// Non-storage dbError does not enter the recentStorageErrors ring.
+		await isolated.commands.get("spool").handler("doctor", doctorCtx.ctx);
+		assert.ok(doctorCtx.notifications.length > 0);
+		assert.equal(doctorCtx.notifications[0].message.includes("invalid stream"), false);
+		assert.match(doctorCtx.notifications[0].message, /recent storage errors \(0\):/);
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, doctorCtx.ctx);
 	}
 });
 
@@ -615,7 +673,7 @@ test("spool-execute reports runCommand streamError as a Note, not a storage STOP
 		assert.equal(result.details.streamError, streamErrorText);
 
 		// When both occur, the storage banner wins and the stream error is disclosed as a note.
-		dbErrorText = "appendLines: disk full";
+		dbErrorText = "appendLines: SQLITE_FULL: database or disk is full";
 		const both = await isolated.tools.get("spool-execute").execute(
 			"call-stream-and-db-error",
 			{ command: "printf 'partial\\n'" },
@@ -626,7 +684,7 @@ test("spool-execute reports runCommand streamError as a Note, not a storage STOP
 		const bothText = textOf(both);
 		assert.equal(both.isError, true);
 		assert.match(bothText, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
-		assert.match(bothText, /dbError: appendLines: disk full/);
+		assert.match(bothText, /dbError: appendLines: SQLITE_FULL: database or disk is full/);
 		assert.match(
 			bothText,
 			/^Note: stdout stream failed: stdout pipe exploded; stderr stream failed: stderr pipe exploded \(stored output may be incomplete\)$/m,
@@ -757,7 +815,7 @@ test("spool-execute bounds final dbError text and error catch messages", async (
 	const origError = console.error;
 	console.error = () => {};
 	try {
-		dbErrorText = Array.from({ length: 40 }, (_, i) => `dbError line ${i}: ${"q".repeat(700)}`).join("\n");
+		dbErrorText = ["SQLITE_FULL: database or disk is full", ...Array.from({ length: 40 }, (_, i) => `dbError line ${i}: ${"q".repeat(700)}`)].join("\n");
 		const dbErrorRes = await isolated.tools.get("spool-execute").execute(
 			"call-huge-db-error",
 			{ command: "printf 'partial\\n'" },
@@ -769,7 +827,8 @@ test("spool-execute bounds final dbError text and error catch messages", async (
 		assert.equal(dbErrorRes.isError, true);
 		assert.ok(text.length <= 10 * 1024, `dbError result too large: ${text.length}`);
 		for (const line of text.split("\n")) assert.ok(line.length <= 800, `dbError line too long: ${line.length}`);
-		assert.match(text, /dbError: dbError line 0/);
+		assert.match(text, /dbError: SQLITE_FULL: database or disk is full/);
+		assert.match(text, /dbError line 0/);
 		assert.match(text, /… \[result clipped\]/);
 		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
 		assert.match(text, /do NOT re-run side-effecting commands/);

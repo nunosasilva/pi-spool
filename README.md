@@ -188,14 +188,23 @@ to recover output`; if storage failed before the command started (e.g. `createCa
 `The command did NOT start; after fixing storage you may retry.` Near the context cap, the banner reserves room for all required lines
 and strips redundant `[pi-spool] ... failed (...)` prefixes if needed so the SQLite error code/message (e.g.
 `SQLITE_FULL: database or disk is full`) is preserved. Tool initialization failures include a `(try /spool doctor)`
-hint. Recent storage errors (including DB initialization failures) are kept in a 10-entry ring; run `/spool doctor`
+hint. Recent storage errors (including DB initialization and read-path failures) are kept in a 10-entry ring; run `/spool doctor`
 for the full readout (`quick_check` and `integrity_check`, db/wal/shm sizes, free space, counts, timestamped recent
 errors, and recovery suggestions such as freeing space, checking permissions, or `/spool prune days=7 --yes`).
 `/spool doctor` runs even when the DB cannot be initialized, reporting the path, file existence/sizes, free space,
 the open/permissions error, recent errors, and `unavailable: DB could not open` for DB-backed checks. Diagnostics
-are read-only and never throw or mask the original error.
+are read-only and never throw or mask the original error: counts are always numbers and checks always strings, and
+an empty `dbPath` reports `freeBytes: null` instead of statting CWD.
 
-`run.dbError` is strictly SQLite/filesystem storage errors. Piped stdout/stderr `error` events are
+Read-path storage failures in `spool-query`, `spool-list`, or `spool-investigate` (e.g. `getLines`/`listCalls` throwing
+`SQLITE_FULL` or `SQLITE_IOERR`) are also routed through `storageErrorResponse` and the `recentStorageErrors` ring: the
+STOP banner with embedded doctor summary states `Stored output could not be read; no command was executed; fix storage
+and retry the query.`, and `details` includes `readFailure: true`, `dbError`, and `doctor`.
+
+`run.dbError` is strictly SQLite/filesystem storage errors and is classified with `isStorageError`:
+storage-classified `dbError` gets the STOP banner and doctor, while a non-storage `dbError` (such as an
+`appendLines` validation error) gets a bounded `isError: true` `Note: dbError: ...` with no-rerun guidance but no
+disk/permissions advice, STOP banner, doctor, or ring entry. Piped stdout/stderr `error` events are
 handled separately: the runner logs each error, stores a `[<stream> stream error] ...` stderr line,
 and returns it in `RunCommandResultWithExtras.streamError` (never `dbError`). `spool-execute` discloses
 `streamError` as a truthful `Note: <streamError> (stored output may be incomplete)` on the normal result,

@@ -604,12 +604,13 @@ test("per-turn tool-call and line budgets bound fan-out without db.getLines past
 			{ call, question: "Fan out", maxToolCallsPerTurn: 4, maxLinesPerTurn: 6 },
 		);
 		assert.equal(filters.length, 4, "only the first four tool calls reach db.getLines");
+		const assistant = fanout.calls[1].messagesSnapshot.find((m) => m.role === "assistant");
+		const emitted = assistant.content.filter((p) => p.type === "toolCall");
+		assert.equal(emitted.length, 4, "surplus assistant toolCall parts are dropped, not stubbed");
 		const results = fanout.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
-		assert.equal(results.length, 10);
-		assert.equal(results.filter((r) => r.isError).length, 6);
-		for (const error of results.slice(4)) {
-			assert.match(error.content[0].text, /read_lines budget exhausted for this turn/);
-		}
+		assert.equal(results.length, 4, "every retained toolCall gets a toolResult");
+		assert.equal(results.filter((r) => r.isError).length, 0);
+		assert.deepEqual(results.map((r) => r.toolCallId), emitted.map((c) => c.id));
 		assert.equal(result.structuredContent.lines_provided, 4);
 		assert.deepEqual(result.structuredContent.ranges_shown, [
 			"stdout:1-1",
@@ -1432,8 +1433,8 @@ test("read_lines signature collapses default-equivalent args, preserves pattern 
 	}
 });
 
-test("deduplication uses the clamped effective limit so distinct raw limits cannot double-deliver lines", async () => {
-	const stdoutTexts = ["row 1", "row 2", "row 3", "row 4", "row 5", "row 6", "row 7", "row 8", "row 9", "row 10"];
+test("deduplication signature stays stable within a turn as the remaining per-turn line budget shrinks", async () => {
+	const stdoutTexts = Array.from({ length: 10 }, (_, i) => `row ${i + 1}`);
 	const { db, dir, call } = setupDb(stdoutTexts, []);
 	const filters = [];
 	const rawGetLines = db.getLines.bind(db);
@@ -1442,32 +1443,41 @@ test("deduplication uses the clamped effective limit so distinct raw limits cann
 		return rawGetLines(id, filter);
 	};
 	try {
-		// With maxLinesPerTurn=10, the first read delivers 5 lines; the second asks for
-		// limit=500 but clamps to 10 - 5 = 5, i.e. the exact same lines as the first read.
+		// The signature clamps to maxLinesPerTurn (12), not maxLinesPerTurn - turnLinesUsed:
+		// otherwise the two repeated start_line=6 reads would sign 7, then 2, and re-deliver
+		// rows 6-10 twice (15 lines provided for 10 unique lines).
+		// db.getLines still receives the remaining per-turn line budget (7 on the second read).
 		const registry = makeRegistry([
 			{
 				content: [
 					toolBlock("small", "read_lines", { start_line: 1, limit: 5 }),
-					toolBlock("huge", "read_lines", { start_line: 1, limit: 500 }),
+					toolBlock("rest1", "read_lines", { start_line: 6 }),
+					toolBlock("rest2", "read_lines", { start_line: 6 }),
+					toolBlock("rest3", "read_lines", { start_line: 6, limit: 100 }),
 				],
 			},
 			{ content: [textBlock("Done.")] },
 		]);
 		const result = await investigate(
 			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
-			{ call, question: "What are the first rows?", maxLinesPerTurn: 10 },
+			{ call, question: "What are the first rows?", maxLinesPerTurn: 12 },
 		);
-		assert.equal(filters.length, 1, "only the first (clamped-equivalent) read hits db.getLines");
-		assert.equal(filters[0].limit, 5);
-		const dup = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "huge");
-		assert.match(dup.content[0].text, /Already read these exact lines in turn 1/);
-		assert.equal(result.details.linesProvided, 5, "same lines are not delivered twice");
-		assert.equal(result.structuredContent.lines_provided, 5);
-		assert.deepEqual(result.details.rangesShown, ["stdout:1-5"]);
-		assert.equal(result.details.duplicateReads, 1);
-		assert.equal(result.structuredContent.duplicateReads, 1);
-		assert.equal(ephemeralQueries(db)[0].lines_provided, 5);
-		assert.match(result.text, /Done\.; 1 duplicate reads skipped/);
+		assert.equal(filters.length, 2, "identical effective limits are deduplicated despite shrinking remaining lines");
+		assert.deepEqual(
+			filters.map((f) => [f.start_line ?? null, f.limit]),
+			[[1, 5], [6, 7]],
+		);
+		for (const id of ["rest2", "rest3"]) {
+			const dup = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === id);
+			assert.match(dup.content[0].text, /Already read these exact lines in turn 1/);
+		}
+		assert.equal(result.details.linesProvided, 10, "same lines are not delivered twice");
+		assert.equal(result.structuredContent.lines_provided, 10);
+		assert.deepEqual(result.details.rangesShown, ["stdout:1-5", "stdout:6-10"]);
+		assert.equal(result.details.duplicateReads, 2);
+		assert.equal(result.structuredContent.duplicateReads, 2);
+		assert.equal(ephemeralQueries(db)[0].lines_provided, 10);
+		assert.match(result.text, /Done\.; 2 duplicate reads skipped/);
 	} finally {
 		db.close();
 		cleanupDir(dir);
@@ -1849,8 +1859,8 @@ test("budget-exhausted tool results match every toolCall with a readable body", 
 		const assistant = registry.calls[1].messagesSnapshot.find((m) => m.role === "assistant");
 		const toolCalls = assistant.content.filter((p) => p.type === "toolCall");
 		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
-		assert.equal(toolCalls.length, 8);
-		assert.equal(results.length, toolCalls.length, "every emitted toolCall gets a toolResult");
+		assert.equal(toolCalls.length, 6, "surplus toolCalls are dropped from the assistant message");
+		assert.equal(results.length, toolCalls.length, "every retained toolCall gets a toolResult");
 		assert.deepEqual(
 			results.map((r) => r.toolCallId),
 			toolCalls.map((c) => c.id),
@@ -1923,8 +1933,12 @@ test("reserved per-call budget keeps delivered lines and lineTextClipped account
 			},
 			{ call, question: "Twelve parallel reads" },
 		);
+		const assistant = registry.calls[1].messagesSnapshot.find((m) => m.role === "assistant");
+		const emittedCalls = assistant.content.filter((p) => p.type === "toolCall");
+		assert.equal(emittedCalls.length, 6, "surplus assistant toolCalls are dropped");
 		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
-		assert.equal(results.length, 12, "every toolCall gets a toolResult");
+		assert.equal(results.length, emittedCalls.length, "every toolCall gets a toolResult");
+		assert.deepEqual(results.map((r) => r.toolCallId), emittedCalls.map((c) => c.id));
 		for (const r of results) {
 			assert.ok(r.content[0].text.length > 0);
 			const lines = r.content[0].text.split("\n").filter((l) => /^\[stdout:\d+\] /.test(l));
@@ -1932,6 +1946,175 @@ test("reserved per-call budget keeps delivered lines and lineTextClipped account
 			const anyLineHasClipSuffix = lines.some((l) => l.includes(CLIP_SUFFIX));
 			assert.equal(anyLineHasClipSuffix, lineClippedInText, "delivered line clipping is disclosed");
 		}
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a tool-call flood beyond maxToolCallsPerTurn stays within the declared char ceiling", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 10 }, (_, i) => `row ${i + 1}`), []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const declaredCeiling = 320; // contextWindow 256 -> floor(256 * 1.25) = 320
+		const maxToolCallsPerTurn = 3;
+		const registry = makeRegistry([
+			{
+				content: Array.from({ length: 300 }, (_, i) =>
+					toolBlock(`flood${i}`, "read_lines", { start_line: 1, limit: 1 }),
+				),
+			},
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 256 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Flood", maxToolCallsPerTurn, maxTurns: 3 },
+		);
+		assert.match(registry.calls[0].context.tools[0].description, /~320 characters across all results/);
+		const turn2 = registry.calls[1].messagesSnapshot;
+		const assistant = turn2.find((m) => m.role === "assistant");
+		const toolCalls = assistant.content.filter((p) => p.type === "toolCall");
+		const toolResults = turn2.filter((m) => m.role === "toolResult");
+		assert.ok(toolCalls.length <= maxToolCallsPerTurn, `transcript carries at most ${maxToolCallsPerTurn} toolCalls (got ${toolCalls.length})`);
+		assert.equal(toolCalls.length, maxToolCallsPerTurn);
+		assert.equal(toolResults.length, toolCalls.length, "every retained toolCall has a toolResult");
+		assert.deepEqual(toolResults.map((r) => r.toolCallId), toolCalls.map((c) => c.id));
+		assert.ok(filters.length > 0 && filters.length <= toolCalls.length, "only retained toolCalls can reach db.getLines");
+		const cumulative = toolResults.reduce((sum, r) => sum + r.content[0].text.length + 1, 0);
+		assert.ok(cumulative <= declaredCeiling, `cumulative tool-result chars ${cumulative} <= declared ceiling ${declaredCeiling}`);
+		assert.equal(result.text, "Done.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a throwing boundContext on the success path returns truncated text and keeps the telemetry row", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const throwingBound = () => {
+			throw new Error("bounder broken");
+		};
+		const longAnswer = "A".repeat(5000);
+		const registry = makeRegistry([{ content: [textBlock(longAnswer)], stopReason: "length" }]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext: throwingBound,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+			},
+			{ call, question: "Explain" },
+		);
+		assert.ok(result.text.startsWith("A".repeat(1900)), "answer body survives the throwing bounder");
+		assert.ok(result.text.length <= 2000, `fallback truncates to 2000 chars (got ${result.text.length})`);
+		assert.match(result.text, /; stopped at token limit$/, "disclosure survives the fallback");
+		assert.equal(result.structuredContent.answer, result.text);
+		assert.equal(result.details.tokenLimitHit, true);
+		const rows = ephemeralQueries(db);
+		assert.equal(rows.length, 1, "telemetry row must not be lost");
+		assert.equal(rows[0].mode, "investigate");
+		assert.equal(rows[0].error, null);
+		assert.equal(rows[0].response_chars, result.text.length);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("clipEphemeral preserves diagnostic text from an oversized first line", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	db.getLines = () => {
+		throw new Error("SQLITE_ERROR: " + "db detail ".repeat(200));
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("err1", "read_lines", {})] },
+			{ content: [textBlock("Recovered.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Read rows" },
+		);
+		const errorResult = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "err1");
+		assert.equal(errorResult.isError, true);
+		assert.ok(errorResult.content[0].text.startsWith("read_lines failed: SQLITE_ERROR:"), "diagnostic prefix survives clipping");
+		assert.ok(errorResult.content[0].text.endsWith("… [result clipped]"));
+		assert.ok(errorResult.content[0].text.length <= 512);
+		assert.notEqual(errorResult.content[0].text, "… [result clipped]");
+		assert.equal(result.text, "Recovered.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a duplicated assistant toolCall object gets positional ids matching its toolResults", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2", "line 3"], []);
+	try {
+		const shared = toolBlock("shared", "read_lines", { start_line: 1, limit: 1 });
+		const registry = makeRegistry([
+			{ content: [shared, shared, shared] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Repeated part" },
+		);
+		const turn2 = registry.calls[1].messagesSnapshot;
+		const assistant = turn2.find((m) => m.role === "assistant");
+		const expectedIds = ["shared", "read_lines_1_1", "read_lines_1_2"];
+		assert.deepEqual(
+			assistant.content.filter((p) => p.type === "toolCall").map((p) => p.id),
+			expectedIds,
+			"positional enumeration gives each duplicated part its own id",
+		);
+		assert.deepEqual(turn2.filter((m) => m.role === "toolResult").map((m) => m.toolCallId), expectedIds);
+		assert.equal(new Set(expectedIds).size, expectedIds.length);
+		assert.equal(result.details.duplicateReads, 2);
+		assert.equal(result.text, "Done.; 2 duplicate reads skipped");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a db.getLines returning no result pushes an isError toolResult instead of skipping it", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	db.getLines = () => undefined;
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("none1", "read_lines", {})] },
+			{ content: [textBlock("Recovered.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Read rows" },
+		);
+		const turn2 = registry.calls[1].messagesSnapshot;
+		const assistant = turn2.find((m) => m.role === "assistant");
+		const toolResults = turn2.filter((m) => m.role === "toolResult");
+		assert.equal(toolResults.length, 1, "every assistant toolCall receives a toolResult");
+		assert.deepEqual(
+			toolResults.map((r) => r.toolCallId),
+			assistant.content.filter((p) => p.type === "toolCall").map((p) => p.id),
+		);
+		assert.equal(toolResults[0].isError, true);
+		assert.match(toolResults[0].content[0].text, /read_lines returned no result/);
+		assert.equal(result.structuredContent.lines_provided, 0);
+		assert.equal(result.text, "Recovered.");
 	} finally {
 		db.close();
 		cleanupDir(dir);

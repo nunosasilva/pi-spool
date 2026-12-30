@@ -227,8 +227,9 @@ function isPositiveInt(value: unknown): boolean {
  * Canonical key for an effective read_lines filter. Default-equivalent forms collapse
  * (omitted/"" pattern, omitted/"both" stream, omitted/true regex, omitted/1 start_line,
  * omitted/default effective limit), while the pattern itself stays case-sensitive.
- * The limit must be the clamped effective limit passed to db.getLines so distinct
- * requested limits that clamp identically cannot execute and double-count the same lines.
+ * The signature limit is the requested limit clamped to maxLinesPerTurn, independent of
+ * turnLinesUsed: the per-turn line cap is enforced separately when calling db.getLines,
+ * so an identical effective request keeps one signature within a turn.
  */
 function readLinesSignature(opts: {
 	stream?: string;
@@ -287,12 +288,18 @@ function clipEphemeral(text: string, maxChars: number): string {
 	let chars = 0;
 	for (const rawLine of text.split("\n")) {
 		const line = clipEphemeralLine(rawLine).text;
-		const candidate = kept.length ? `${kept.join("\n")}\n${line}` : line;
-		if (candidate.length + EPHEMERAL_RESULT_CLIP_NOTE.length + 1 > maxChars) {
-			return kept.length ? `${kept.join("\n")}\n${EPHEMERAL_RESULT_CLIP_NOTE}` : EPHEMERAL_RESULT_CLIP_NOTE;
+		const cost = line.length + (kept.length > 0 ? 1 : 0);
+		if (chars + cost + EPHEMERAL_RESULT_CLIP_NOTE.length + 1 > maxChars) {
+			if (kept.length === 0) {
+				// Keep diagnostic text from an oversized first line (e.g. a failed read) instead
+				// of collapsing the entire result to the bare clip note.
+				const room = maxChars - EPHEMERAL_RESULT_CLIP_NOTE.length;
+				return room > 0 ? `${line.slice(0, room)}${EPHEMERAL_RESULT_CLIP_NOTE}` : EPHEMERAL_RESULT_CLIP_NOTE;
+			}
+			return `${kept.join("\n")}\n${EPHEMERAL_RESULT_CLIP_NOTE}`;
 		}
 		kept.push(line);
-		chars = candidate.length;
+		chars += cost;
 	}
 	return kept.join("\n");
 }
@@ -547,7 +554,10 @@ export async function investigate(
 			if (stopReason === "length") tokenLimitHit = true;
 			const text = extractText(response);
 			if (text) accumulatedText = accumulatedText ? `${accumulatedText}\n${text}` : text;
-			const toolCalls = extractToolCalls(response);
+			// Drop surplus assistant toolCall parts beyond the per-turn cap: turning them into
+			// isError stubs would flood the transcript past the declared char ceiling, and
+			// unmatched toolCalls break the next provider request.
+			const toolCalls = extractToolCalls(response).slice(0, maxToolCallsPerTurn);
 			// Models may emit empty or duplicate toolCallIds; synthesize unique ids so the
 			// assistant toolCall parts and their toolResult responses stay valid.
 			const resolvedIds: string[] = [];
@@ -562,13 +572,15 @@ export async function investigate(
 				usedToolCallIds.add(id);
 				resolvedIds.push(id);
 			}
+			// Enumerate toolCall parts by position, not object identity: a model may reuse the
+			// same part object for multiple calls, and indexOf would alias them to one id.
+			let toolCallIndex = 0;
 			const assistantContent = Array.isArray(response?.content)
-				? response.content.map((part: any) => {
-					if (part?.type !== "toolCall") return part;
-					const index = toolCalls.indexOf(part);
-					return index >= 0 && resolvedIds[index] !== part.id
-						? { ...part, id: resolvedIds[index] }
-						: part;
+				? response.content.flatMap((part: any) => {
+					if (part?.type !== "toolCall") return [part];
+					const index = toolCallIndex++;
+					if (index >= maxToolCallsPerTurn) return [];
+					return [resolvedIds[index] !== part.id ? { ...part, id: resolvedIds[index] } : part];
 				})
 				: [];
 			messages.push(
@@ -725,6 +737,8 @@ export async function investigate(
 				}
 
 				const effectiveRequestedLimit = requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number);
+				// db.getLines still receives the remaining per-turn line budget, but the dedup
+				// signature stays stable within a turn by signing only the maxLinesPerTurn clamp.
 				const limit = Math.min(effectiveRequestedLimit, maxLinesPerTurn - turnLinesUsed);
 				const signature = readLinesSignature({
 					stream: stream as string | undefined,
@@ -732,7 +746,7 @@ export async function investigate(
 					regex: regex as boolean | undefined,
 					startLine: startLine as number | undefined,
 					endLine: endLine as number | undefined,
-					limit,
+					limit: Math.min(effectiveRequestedLimit, maxLinesPerTurn),
 				});
 				const firstTurn = executedReads.get(signature);
 				if (firstTurn !== undefined) {
@@ -799,7 +813,16 @@ export async function investigate(
 				} finally {
 					if (scanBudget) remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
 				}
-				if (!lineResult) continue;
+				if (!lineResult) {
+					pushToolResult(
+						toolCallId,
+						toolName,
+						clipEphemeral("read_lines returned no result", 512),
+						true,
+						reserveChars,
+					);
+					continue;
+				}
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
 					budgetExceeded: lineResult.budgetExceeded,
@@ -891,8 +914,15 @@ export async function investigate(
 	if (duplicateReads > 0) disclosure.push(`${duplicateReads} duplicate reads skipped`);
 	const suffix = disclosure.length > 0 ? `; ${disclosure.join("; ")}` : "";
 	const base = finalAnswer.trimEnd() || "(no final answer)";
-	const text = boundAnswerWithDisclosure(deps.boundContext, base, suffix);
-	record(text);
+	let text: string;
+	try {
+		text = boundAnswerWithDisclosure(deps.boundContext, base, suffix);
+		record(text);
+	} catch {
+		// A throwing bounder must never reject a completed answer or lose the telemetry row.
+		text = `${base.slice(0, Math.max(0, 2000 - suffix.length))}${suffix}`.slice(0, 2000);
+		record(text);
+	}
 	const flagsOut = {
 		...onlyTrueFlags(flags),
 		...(linesOmittedByCharBudget > 0 ? { linesOmittedByCharBudget } : {}),

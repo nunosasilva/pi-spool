@@ -1426,3 +1426,19 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 	assert.match(contract, /SELECT \.\.\. LIMIT 2/);
 	assert.match(contract, /two aggregate statements/);
 });
+
+test("CONTRACT.md and README.md document read-path storage failures and dbError classification", () => {
+	const root = join(dirname(new URL(import.meta.url).pathname), "..");
+	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	for (const [label, doc] of [["CONTRACT.md", contract], ["README.md", readme]]) {
+		assert.match(doc, /Stored output could not be read; no command was executed; fix storage\s+and retry the query\./, `${label} should document read-failure banner wording`);
+		assert.match(doc, /readFailure: true/, `${label} should document the readFailure flag`);
+		assert.match(doc, /spool-query[\s\S]{0,400}?spool-list[\s\S]{0,300}?spool-investigate/, `${label} should cover all read-path tools`);
+		assert.match(doc, /Note: dbError:/, `${label} should document non-storage dbError notes`);
+		assert.match(doc, /isStorageError/, `${label} should document storage classification`);
+		assert.match(doc, /recentStorageErrors/, `${label} should document the doctor ring`);
+	}
+	assert.match(contract, /isStorageError\(new Error\(dbErrorMessage\)\)/);
+	assert.match(contract, /freeBytes` is `null`/);
+});

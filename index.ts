@@ -242,6 +242,10 @@ function recordStorageError(message: string): void {
 const STORAGE_ERROR_BANNER = "SPOOL STORAGE ERROR — STOP AND REPORT TO USER";
 const STORAGE_ERROR_FIX =
 	"Fix storage (free space / permissions / /spool prune days=7 --yes) and decide with the user whether the command is safe to repeat.";
+const STORAGE_ERROR_READ_STOP =
+	"Stored output could not be read; no command was executed; fix storage and retry the query.";
+const STORAGE_ERROR_READ_FIX =
+	"Fix storage (free space / permissions / /spool prune days=7 --yes); no command was executed, so retrying the read is safe.";
 const STORAGE_ERROR_RE =
 	/\b(?:SQLITE_[A-Z0-9_]+|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed)\b/i;
 const STORAGE_PREFIX_RE = /^\[pi-spool\]\s+[A-Za-z]+\s+failed(?:\s*\([^)]*\))?:\s*/;
@@ -253,6 +257,13 @@ function isStorageError(err: unknown): boolean {
 	const message = err instanceof Error ? err.message : String(err ?? "");
 	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
 	return STORAGE_ERROR_RE.test(message) || STORAGE_ERROR_RE.test(code);
+}
+
+/** Preserve a storage error `code` when it is not already present in the message. */
+function storageErrorMessage(err: unknown): string {
+	const rawMessage = err instanceof Error ? err.message : String(err);
+	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+	return code && STORAGE_ERROR_RE.test(code) && !rawMessage.includes(code) ? `${code}: ${rawMessage}` : rawMessage;
 }
 
 function clipErrorLine(line: string, max: number): { text: string; clipped: boolean } {
@@ -286,19 +297,22 @@ function storageErrorText(args: {
 	doctorSummary: string;
 	bounder: ContextBounder;
 	commandRan: boolean;
+	readFailure?: boolean;
 	streamError?: string;
 }): string {
-	const { run, dbErrorMessage, bounder, commandRan } = args;
+	const { run, dbErrorMessage, bounder, commandRan, readFailure } = args;
 	const banner = STORAGE_ERROR_BANNER;
 	const doctor = clipErrorLine(
 		args.doctorSummary,
 		Math.min(MAX_DOCTOR_SUMMARY_CHARS, Math.max(80, Math.floor(bounder.maxChars / 3))),
 	).text;
 	const streamNote = streamErrorNote(args.streamError);
-	const stopLine = commandRan && run
-		? `The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`
-		: "The command did NOT start; after fixing storage you may retry.";
-	const trailing = [stopLine, doctor, STORAGE_ERROR_FIX];
+	const stopLine = readFailure
+		? STORAGE_ERROR_READ_STOP
+		: commandRan && run
+			? `The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`
+			: "The command did NOT start; after fixing storage you may retry.";
+	const trailing = [stopLine, doctor, readFailure ? STORAGE_ERROR_READ_FIX : STORAGE_ERROR_FIX];
 	const required = [banner, ...(streamNote ? [streamNote] : []), ...trailing];
 	const requiredLen = required.join("\n").length;
 	// Keep the actual ec line before the no-rerun warning; drop the id first if space is tight.
@@ -363,13 +377,14 @@ function storageErrorResponse(args: {
 	bounder: ContextBounder;
 	dbErrorMessage: string;
 	commandRan: boolean;
+	readFailure?: boolean;
 	run?: ExecuteRunResult;
 	streamError?: string;
 	extraDetails?: Record<string, unknown>;
 	dbPath?: string;
 	openError?: string;
 }) {
-	const { db, bounder, dbErrorMessage, commandRan, run } = args;
+	const { db, bounder, dbErrorMessage, commandRan, readFailure, run } = args;
 	recordStorageError(dbErrorMessage);
 	const diagnosis = diagnoseStorage(db, recentStorageErrors, {
 		...(db === undefined ? { dbPath: args.dbPath, openError: args.openError } : {}),
@@ -380,6 +395,7 @@ function storageErrorResponse(args: {
 		doctorSummary: formatDoctorSummary(diagnosis),
 		bounder,
 		commandRan,
+		readFailure,
 		streamError: args.streamError,
 	});
 	return errorResult(text, {
@@ -399,6 +415,7 @@ function storageErrorResponse(args: {
 			...(run.ansiStripped ? { ansiStripped: true } : {}),
 		} : {}),
 		...args.extraDetails,
+		...(readFailure ? { readFailure: true } : {}),
 		dbError: dbErrorMessage,
 		...(args.streamError ? { streamError: args.streamError } : {}),
 		doctor: {
@@ -408,6 +425,22 @@ function storageErrorResponse(args: {
 			lines: diagnosis.lines,
 			ephemeralQueries: diagnosis.ephemeralQueries,
 		},
+	});
+}
+
+/** Read-path storage failure in a query/list/investigate outer catch: banner + doctor ring. */
+function readStorageFailureResponse(
+	toolName: string,
+	err: unknown,
+	db: ToolCallsDB,
+	bounder: ContextBounder,
+) {
+	return storageErrorResponse({
+		db,
+		bounder,
+		dbErrorMessage: `${toolName} failed: ${storageErrorMessage(err)}`,
+		commandRan: false,
+		readFailure: true,
 	});
 }
 
@@ -1654,14 +1687,25 @@ export default function (pi: ExtensionAPI) {
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
 				if (dbErrorMessage !== undefined) {
-					return storageErrorResponse({
-						db,
-						bounder,
-						dbErrorMessage,
-						commandRan: true,
-						run,
-						...(run.streamError ? { streamError: run.streamError } : {}),
-					});
+					if (isStorageError(new Error(dbErrorMessage))) {
+						return storageErrorResponse({
+							db,
+							bounder,
+							dbErrorMessage,
+							commandRan: true,
+							run,
+							...(run.streamError ? { streamError: run.streamError } : {}),
+						});
+					}
+					// Non-storage dbError (e.g. appendLines validation): no disk/permissions advice
+					// or doctor ring, but still isError, bounded, and honest that the command ran.
+					return errorResult(
+						bounder.boundContext(
+							`Note: dbError: ${dbErrorMessage}\n` +
+							`The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`,
+						),
+						{ dbError: dbErrorMessage },
+					);
 				}
 				const outputLines = params.output_lines;
 				const totalLines = run.stdoutLines + run.stderrLines;
@@ -1836,11 +1880,7 @@ export default function (pi: ExtensionAPI) {
 				};
 				return textResult(finalText, details);
 			} catch (err) {
-				const rawMessage = err instanceof Error ? err.message : String(err);
-				const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-				const message = code && STORAGE_ERROR_RE.test(code) && !rawMessage.includes(code)
-					? `${code}: ${rawMessage}`
-					: rawMessage;
+				const message = storageErrorMessage(err);
 				if (isStorageError(err)) {
 					return storageErrorResponse({
 						db,
@@ -2119,7 +2159,8 @@ export default function (pi: ExtensionAPI) {
 					},
 				);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`spool-query failed: ${err instanceof Error ? err.message : String(err)}`));
+				if (isStorageError(err)) return readStorageFailureResponse("spool-query", err, db, bounder);
+				return errorResult(bounder.boundContext(`spool-query failed: ${storageErrorMessage(err)}`));
 			}
 		},
 	});
@@ -2260,7 +2301,8 @@ export default function (pi: ExtensionAPI) {
 					...meta,
 				});
 			} catch (err) {
-				return errorResult(bounder.boundContext(`spool-list failed: ${err instanceof Error ? err.message : String(err)}`));
+				if (isStorageError(err)) return readStorageFailureResponse("spool-list", err, db, bounder);
+				return errorResult(bounder.boundContext(`spool-list failed: ${storageErrorMessage(err)}`));
 			}
 		},
 	});
@@ -2416,7 +2458,8 @@ export default function (pi: ExtensionAPI) {
 					answer.structuredContent,
 				);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`spool-investigate failed: ${err instanceof Error ? err.message : String(err)}`));
+				if (isStorageError(err)) return readStorageFailureResponse("spool-investigate", err, db, bounder);
+				return errorResult(bounder.boundContext(`spool-investigate failed: ${storageErrorMessage(err)}`));
 			}
 		},
 	});
