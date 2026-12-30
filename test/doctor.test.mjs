@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { cleanupDir, findJiti, tempDir } from "./harness.mjs";
@@ -565,6 +565,90 @@ test("doctor: /spool doctor works when DB initialization fails", async () => {
 		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
 		else process.env.PI_SPOOL_DB_PATH = origPath;
 		await fire("session_shutdown");
+		rmSync(dirname(unwritable), { force: true });
+	}
+});
+
+test("spool-execute rejects non-positive and non-finite timeout_ms", async () => {
+	for (const timeout_ms of [-5, 0, NaN, Infinity]) {
+		const res = await execute({ command: "true", timeout_ms });
+		assert.equal(res.isError, true);
+		assert.match(textOf(res), /timeout_ms must be a finite number >= 1/);
+	}
+});
+
+test("doctor: /spool doctor closes its temporary diagnostic handle", async () => {
+	await fire("session_shutdown");
+	const before = readdirSync("/proc/self/fd").length;
+	const notes = await doctorCommand("doctor");
+	assert.match(notes[0].message, /quick_check: ok/);
+	assert.equal(readdirSync("/proc/self/fd").length, before, "no diagnostic handle leaked");
+	// A subsequent tool call still initializes cleanly.
+	const res = await execute({ command: "printf 'after-doctor\\n'", output_lines: "all" });
+	assert.match(textOf(res), /after-doctor/);
+});
+
+test("doctor: a non-storage per-call snippet error keeps collected rows and discloses it", async () => {
+	await execute({ command: "printf 'first row\\nsecond row\\n'", purpose: "snippet-partial" });
+	const original = dbModule.ToolCallsDB.prototype.findFirstMatch;
+	let calls = 0;
+	dbModule.ToolCallsDB.prototype.findFirstMatch = function (...args) {
+		if (++calls === 1) throw new Error("unexpected snippet decode error");
+		return original.apply(this, args);
+	};
+	try {
+		const result = await tools.get("spool-list").execute(
+			"call-list-partial-snippet",
+			{ output_pattern: "first|second" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		assert.equal(result.isError, undefined);
+		assert.equal(result.details.snippetErrors, 1);
+		const text = textOf(result);
+		assert.match(text, /1 snippet lookup\(s\) failed$/m);
+		assert.match(text, /snippet-partial/, "good rows are retained");
+	} finally {
+		dbModule.ToolCallsDB.prototype.findFirstMatch = original;
+	}
+});
+
+test("doctor: session_start DB failure notifies the user and records a doctor ring entry", async () => {
+	const unwritable = join(dir, "start-fail-dir", "calls.sqlite");
+	writeFileSync(dirname(unwritable), "not a directory");
+	const origPath = process.env.PI_SPOOL_DB_PATH;
+	process.env.PI_SPOOL_DB_PATH = unwritable;
+	try {
+		const isolated = makePi();
+		const notices = [];
+		const isolatedCtx = makeCtx({ notify: (message, level) => notices.push({ message, level }) });
+		const jitiFail = createJiti(import.meta.url, {
+			interopDefault: true,
+			moduleCache: false,
+			fsCache: false,
+			virtualModules: {
+				"@earendil-works/pi-coding-agent": { getAgentDir: () => agentDir },
+				...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+			},
+			...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+		});
+		const isolatedExtension = (await jitiFail.import("../index.ts")).default;
+		isolatedExtension(isolated.pi);
+		for (const handler of isolated.handlers.get("session_start") ?? []) await handler({}, isolatedCtx);
+		assert.equal(notices.length, 1);
+		assert.match(notices[0].message, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(notices[0].message, /session_start failed:/);
+		assert.match(notices[0].message, /Doctor \(auto\):/);
+		const reportNotes = [];
+		await isolated.commands.get("spool").handler("doctor", {
+			...isolatedCtx,
+			ui: { notify: (message) => reportNotes.push(message) },
+		});
+		assert.match(reportNotes[0] ?? "", /session_start: EEXIST/);
+	} finally {
+		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+		else process.env.PI_SPOOL_DB_PATH = origPath;
 		rmSync(dirname(unwritable), { force: true });
 	}
 });

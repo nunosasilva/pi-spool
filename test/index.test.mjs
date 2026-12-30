@@ -3174,3 +3174,45 @@ test("count/exists declare schema fields and keep large outputs compact within t
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 	}
 });
+
+test("session_shutdown defers closing the DB until an in-flight spool-execute drains", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	const jitiDelayed = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
+				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
+				runCommand: async (opts) => {
+					await new Promise((resolve) => setTimeout(resolve, 120));
+					return runnerModule.runCommand(opts);
+				},
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const isolatedExtension = (await jitiDelayed.import("../index.ts")).default;
+	const isolated = makePi();
+	isolatedExtension(isolated.pi);
+	const isolatedCtx = makeCtx(isolated.pi).ctx;
+	const pending = isolated.tools.get("spool-execute").execute(
+		"call-shutdown-inflight",
+		{ command: "printf 'no-db-error\\n'", output_lines: "all" },
+		undefined,
+		() => {},
+		isolatedCtx,
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, isolatedCtx);
+	const result = await pending;
+	assert.equal(result.isError, undefined);
+	assert.match(textOf(result), /no-db-error/);
+	assert.doesNotMatch(textOf(result), /database is not open/);
+	// Once drained, the deferred close has released the handle.
+	for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, isolatedCtx);
+});

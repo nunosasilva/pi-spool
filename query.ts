@@ -1,6 +1,6 @@
 /** Deterministic line selection and bounded ephemeral LLM querying. */
 import { randomUUID } from "node:crypto";
-import type { ToolCallsConfig } from "./config.ts";
+import { redactHeadersForAudit, type ToolCallsConfig } from "./config.ts";
 import { expectedEcFromSpec, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
 import type {
@@ -353,7 +353,7 @@ export async function queryLlm(
 			mode: "llm",
 			model: modelLabel,
 			lines_provided: selected.length,
-			header_sent: JSON.stringify(headers),
+			header_sent: JSON.stringify(redactHeadersForAudit(headers)),
 			created_at: new Date().toISOString(),
 			response_chars: text.length,
 			...(error ? { error } : {}),

@@ -215,9 +215,12 @@ and returns it in `RunCommandResultWithExtras.streamError` (never `dbError`). `s
 `streamError` as a truthful `Note: <streamError> (stored output may be incomplete)` on the normal result,
 without the STOP banner, doctor, or `recentStorageErrors` ring; if a real `dbError` also occurred, the
 storage banner wins and the streamError note is included alongside it. The runner also guards against
-hung pipes: `close` is primary, a 1s exit-drain backstop after the direct child exits destroys still-open
-stdio and settles the promise, and a post-SIGKILL hard fallback (2.25s after SIGKILL) destroys stdio if
-an escaped grandchild holds the write ends open.
+hung pipes: `close` is primary, a 1s exit-drain backstop after the direct child exits kills the lingering
+process group and destroys still-open stdio before settling, and a post-SIGKILL hard fallback (2.25s after
+SIGKILL) destroys stdio if an escaped grandchild holds the write ends open (on Windows, `taskkill /t /f`
+replaces `process.kill(-pid)`). Audit rows for ephemeral LLM calls record header names and the mandatory
+`x-session-ephemeral: 1` marker but redact all other header values so configured auth headers never land in
+plaintext in SQLite.
 
 Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
 in an existing Pi session. Use `/spool stats`, `/spool doctor`, `/spool prune [days|days=N] [--yes]` (default 7 days,

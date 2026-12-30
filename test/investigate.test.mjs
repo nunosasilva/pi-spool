@@ -2153,6 +2153,31 @@ test("a db.getLines returning no result pushes an isError toolResult instead of 
 	}
 });
 
+test("investigate audit row redacts custom header values while sending them verbatim", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Done.")] }]);
+		await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralHeader: { "x-session-ephemeral": "1", "x-auth": "secret-token" } }),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+			},
+			{ call, question: "Audit redaction" },
+		);
+		assert.equal(registry.calls[0].options.headers["x-auth"], "secret-token");
+		const row = ephemeralQueries(db)[0];
+		assert.equal(JSON.parse(row.header_sent)["x-session-ephemeral"], "1");
+		assert.equal(JSON.parse(row.header_sent)["x-auth"], "[redacted]");
+		assert.equal(row.header_sent.includes("secret-token"), false);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
 test("a read truncated by remaining turn budget is not deduplicated on retry", async () => {
 	const stdoutTexts = Array.from({ length: 20 }, (_, i) => `row ${i + 1}`);
 	const { db, dir, call } = setupDb(stdoutTexts, []);

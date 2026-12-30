@@ -2458,6 +2458,21 @@ test("runner: exit-drain fallback discloses truncated capture when an escaped pr
 	assert.ok(Date.now() - started < 5000, `runCommand hung on escaped grandchild: ${result.durationMs}ms`);
 });
 
+test("runner: exit-drain backstop kills the lingering process group", { timeout: 8000 }, async (t) => {
+	const { database, dir } = newDB(t);
+	const pidFile = join(dir, "lingering.pid");
+	const result = await runCommand(runOpts(database, dir, {
+		command: `(sleep 30 & echo $! > "${pidFile}")`,
+		timeoutMs: 10000,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.truncated, true);
+	assert.equal(result.killed, true);
+	const pid = Number(readFileSync(pidFile, "utf8").trim());
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.throws(() => process.kill(pid, 0), /ESRCH/, "lingering grandchild was killed");
+});
+
 test("runner: piped stdout/stderr stream errors are handled instead of crashing Pi", async (t) => {
 	const { database, dir } = newDB(t);
 	// jiti's CJS require path reads node:child_process.spawn at call time, so wrapping it
@@ -3089,6 +3104,38 @@ test("db: pattern+tail and findFirstMatch use the multi-literal SQL prefilter", 
 	} finally {
 		database.db.prepare = realPrepare;
 	}
+});
+
+test("db: appendLines and deleteCalls use BEGIN IMMEDIATE to avoid lock-upgrade SQLITE_BUSY", (t) => {
+	const { database } = newDB(t);
+	const id = "20260101_000000_000_beginimmediate";
+	database.createCall(callRec(id));
+	const begins = [];
+	const original = database.db.exec.bind(database.db);
+	database.db.exec = (sql, ...args) => {
+		if (typeof sql === "string" && /^BEGIN/i.test(sql.trim())) begins.push(sql.trim());
+		return original(sql, ...args);
+	};
+	try {
+		database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "ok" }]);
+		assert.deepEqual(begins, ["BEGIN IMMEDIATE"]);
+		begins.length = 0;
+		database.deleteCalls({ id, confirm: true, include_current: true });
+		assert.deepEqual(begins, ["BEGIN IMMEDIATE"]);
+	} finally {
+		database.db.exec = original;
+	}
+});
+
+test("db: huge older_than_days is clamped instead of overflowing Date", (t) => {
+	const { database } = newDB(t);
+	const id = "20260101_000000_000_hugedays";
+	database.createCall(callRec(id));
+	// A 1e300-day cutoff is far in the past, so no modern call qualifies — but it must
+	// not crash with RangeError from Date(-Infinity).toISOString().
+	const result = database.deleteCalls({ older_than_days: 1e300, include_current: true, confirm: true });
+	assert.equal(result.deleted_calls, 0);
+	assert.ok(database.getCall(id));
 });
 
 test("db: getStreamRanges uses an incremental cache and detects external appends", (t) => {

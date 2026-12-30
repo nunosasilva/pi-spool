@@ -5,6 +5,15 @@ import type { ToolCallsConfig } from "./types.ts";
 
 export type { ToolCallsConfig } from "./types.ts";
 
+/** Audit-safe header snapshot: keep header names and the mandatory ephemeral marker, redact other values. */
+export function redactHeadersForAudit(headers: Record<string, string>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(headers ?? {})) {
+		out[key] = key.toLowerCase() === "x-session-ephemeral" ? value : "[redacted]";
+	}
+	return out;
+}
+
 const CONFIG_FILE = "pi-spool.json";
 const DB_DIR = "pi-spool";
 const DB_FILE = "calls.sqlite";

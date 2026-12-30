@@ -380,7 +380,15 @@ test("queryLlm forces x-session-ephemeral: 1 even when config.ephemeralHeader is
 		for (const [k, v] of Object.entries(overridden)) {
 			if (k !== "x-session-ephemeral") assert.equal(captured.options.headers[k], v);
 		}
-		assert.equal(queryRecords[0].header_sent, JSON.stringify(captured.options.headers));
+		// Audit rows keep header names and the ephemeral marker, but redact other values.
+		assert.equal(
+			queryRecords[0].header_sent,
+			JSON.stringify(Object.fromEntries(
+				Object.entries(captured.options.headers).map(([k, v]) =>
+					[k, k.toLowerCase() === "x-session-ephemeral" ? v : "[redacted]"]),
+			)),
+		);
+		assert.doesNotMatch(queryRecords[0].header_sent, /"(?:abc|t1)"/);
 		assert.equal(config.ephemeralHeader, overridden, "queryLlm must not mutate config.ephemeralHeader");
 	}
 });
@@ -572,7 +580,7 @@ test("queryLlm drops case-variant x-session-ephemeral headers at call time", asy
 		config: makeConfig({ ephemeralHeader: overridden }),
 	});
 	assert.deepEqual(captured.headers, { "x-custom": "keep", "x-session-ephemeral": "1" });
-	assert.equal(queryRecords[0].header_sent, JSON.stringify(captured.headers));
+	assert.equal(queryRecords[0].header_sent, JSON.stringify({ "x-custom": "[redacted]", "x-session-ephemeral": "1" }));
 	assert.equal(configUnchanged(overridden), true);
 });
 

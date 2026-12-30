@@ -448,7 +448,9 @@ export class ToolCallsDB {
 		const stmt = this.db.prepare(
 			"INSERT INTO lines (call_id, seq, stream, line_no, text) VALUES (?, ?, ?, ?, ?)",
 		);
-		this.db.exec("BEGIN");
+		// IMMEDIATE acquires the write lock up front; a deferred BEGIN would hit SQLITE_BUSY
+		// on read->write upgrade under two concurrent writers despite busy_timeout.
+		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			for (let i = 0; i < lines.length; i++) {
 				const line = lines[i];
@@ -1053,7 +1055,13 @@ export class ToolCallsDB {
 			if (!Number.isFinite(opts.older_than_days) || opts.older_than_days < 0) {
 				throw new Error("deleteCalls: older_than_days must be a non-negative number");
 			}
-			const cutoff = new Date(Date.now() - opts.older_than_days * 86400000).toISOString();
+			// Clamp absurdly large day counts before Date arithmetic; multiplying by 86400000
+			// can overflow to -Infinity and make toISOString() throw RangeError. Keep the cutoff
+			// in the 4-digit ISO year range so string comparison with stored started_at stays valid.
+			const days = Math.min(opts.older_than_days, 365 * 1900);
+			const cutoff = new Date(
+				Math.max(Date.parse("0001-01-01T00:00:00.000Z"), Date.now() - days * 86400000),
+			).toISOString();
 			conditions.push("started_at < ?");
 			params.push(cutoff);
 		}
@@ -1092,7 +1100,7 @@ export class ToolCallsDB {
 		if (opts.confirm !== true) throw new Error("deleteCalls requires confirm: true");
 		const selection = this.deleteSelection(opts);
 		if (!selection) return { deleted_calls: 0, deleted_lines: 0 };
-		this.db.exec("BEGIN");
+		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			const result = this.countDeletedSelection(selection.where, selection.params);
 			this.db.prepare(`DELETE FROM calls WHERE ${selection.where}`).run(...selection.params);

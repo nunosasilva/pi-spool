@@ -227,6 +227,9 @@ class ContextBounder {
 let loadedConfig: ToolCallsConfig | undefined;
 let loadedDb: ToolCallsDB | undefined;
 let loadedBounder: ContextBounder | undefined;
+/** In-flight spool-execute runs; shutdown defers closing the DB until they drain. */
+let inFlightRuns = 0;
+let shutdownPending = false;
 
 /** Recent storage failures for `/spool doctor`; newest last, capped at 10. */
 const MAX_RECENT_STORAGE_ERRORS = 10;
@@ -368,7 +371,11 @@ function storageErrorText(args: {
 			if (required.every((line) => bounded.text.includes(line))) return bounded.text;
 		}
 	}
-	return bounder.boundContext([banner, ...trailing].join("\n"));
+	// Never emit a STOP banner without any trace of the original storage error.
+	const fallbackEssence = essence || dbErrorMessage.replace(/\s+/g, " ").slice(0, 200) || "(empty error message)";
+	return bounder.boundContext(
+		[banner, `dbError: ${clipErrorLine(fallbackEssence, Math.min(MAX_ERROR_LINE_CHARS, 120)).text}`, ...trailing].join("\n"),
+	);
 }
 
 /** Single STOP-banner response for every spool-execute storage failure point. */
@@ -446,11 +453,45 @@ function readStorageFailureResponse(
 
 const FALLBACK_BOUNDER = new ContextBounder(10 * 1024);
 
+function closeLoadedDb(): void {
+	try {
+		loadedDb?.close();
+	} catch (err) {
+		console.error(`pi-spool: close failed: ${err instanceof Error ? err.message : String(err)}`);
+	} finally {
+		loadedDb = undefined;
+		loadedConfig = undefined;
+		loadedBounder = undefined;
+		shutdownPending = false;
+	}
+}
+
+function endInFlightRun(): void {
+	inFlightRuns = Math.max(0, inFlightRuns - 1);
+	if (shutdownPending && inFlightRuns === 0) closeLoadedDb();
+}
+
+/** Hold the DB open for the duration of a spool-execute run, even across session_shutdown. */
+function withInFlightRun<T>(fn: (...args: any[]) => Promise<T>): (...args: any[]) => Promise<T> {
+	return async (...args: any[]) => {
+		if (shutdownPending) {
+			return errorResult(FALLBACK_BOUNDER.boundContext("pi-spool is shutting down")) as T;
+		}
+		inFlightRuns++;
+		try {
+			return await fn(...args);
+		} finally {
+			endInFlightRun();
+		}
+	};
+}
+
 function ensureState(cwd?: string): {
 	config: ToolCallsConfig;
 	db: ToolCallsDB;
 	bounder: ContextBounder;
 } {
+	if (shutdownPending) throw new Error("pi-spool is shutting down");
 	if (!loadedConfig) loadedConfig = loadConfig({ agentDir: getAgentDir(), cwd });
 	if (!loadedDb) loadedDb = new ToolCallsDB(loadedConfig.dbPath);
 	if (!loadedBounder) loadedBounder = new ContextBounder(loadedConfig.maxContextChars);
@@ -617,6 +658,10 @@ function renderBudgetedBody(groups: BudgetedGroup[], bodyBudget: number, bounder
 	}
 	const totalLines = groupStats.reduce((sum, stat) => sum + stat.total, 0);
 	const shown = [...chosen.values()].sort((a, b) => a.seq - b.seq || a.id - b.id);
+	if (shown.length === 0 && totalLines > 0 && contentBudget <= 0) {
+		// Header exhausted the context budget: disclose the hidden body explicitly.
+		return { body: RESULT_CLIP_NOTE, shown: [], lineClipped: false, omitted: totalLines, groups: groupStats };
+	}
 	if (shown.length === 0 && totalLines > 0 && contentBudget > 0) {
 		// Even with a tiny budget, include one representative (possibly clipped) line.
 		const preferred = groups.find((group) => group.lines.length > 0)!;
@@ -1533,12 +1578,17 @@ export default function (pi: ExtensionAPI) {
 			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path. Pass output_lines: N for the last N stored lines in arrival order.",
 		],
 		parameters: executeParameters,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+		execute: withInFlightRun(async (_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) => {
 			const ready = safeEnsureState("spool-execute", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
-			if (params.timeout_ms !== undefined && params.timeout_ms > MAX_TIMEOUT_MS) {
-				return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
+			if (params.timeout_ms !== undefined) {
+				if (typeof params.timeout_ms !== "number" || !Number.isFinite(params.timeout_ms) || params.timeout_ms < 1) {
+					return errorResult(bounder.boundContext("timeout_ms must be a finite number >= 1"));
+				}
+				if (params.timeout_ms > MAX_TIMEOUT_MS) {
+					return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
+				}
 			}
 			const hasCommand = params.command !== undefined;
 			const hasScript = params.script_path !== undefined;
@@ -1894,7 +1944,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				return errorResult(bounder.boundContext(`spool-execute failed: ${message}`));
 			}
-		},
+		}),
 	});
 
 	pi.registerTool({
@@ -2216,6 +2266,7 @@ export default function (pi: ExtensionAPI) {
 					inputTruncated: matchResult?.inputTruncated,
 				});
 				let snippetBudgetExceeded = false;
+				let snippetErrors = 0;
 				const rows: string[] = [];
 				const structuredRows: Array<{
 					id: string;
@@ -2248,19 +2299,25 @@ export default function (pi: ExtensionAPI) {
 					if (withOutput) {
 						// Bounded per-call stream: stop at the first match instead of scanning all lines.
 						const snippetFlags: DegradationFlags = {};
-						const rawFirst: unknown = db.findFirstMatch(
-							call.id,
-							{
-								pattern: params.output_pattern,
-								regex: params.output_regex,
-							},
-							regexBudget,
-							snippetFlags,
-						);
-						const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
-						if (!isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object") {
-							Object.assign(snippetFlags, rawFirst as DegradationFlags);
+						let rawFirst: unknown;
+						try {
+							rawFirst = db.findFirstMatch(
+								call.id,
+								{
+									pattern: params.output_pattern,
+									regex: params.output_regex,
+								},
+								regexBudget,
+								snippetFlags,
+							);
+						} catch (err) {
+							// Storage errors still STOP and reach the doctor ring; other per-call
+							// snippet errors must not discard the already collected rows.
+							if (isStorageError(err)) throw err;
+							snippetErrors++;
+							rawFirst = undefined;
 						}
+						const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
 						if (snippetFlags.regexFallback) listFlags.regexFallback = true;
 						if (snippetFlags.budgetExceeded) {
 							listFlags.budgetExceeded = true;
@@ -2284,10 +2341,12 @@ export default function (pi: ExtensionAPI) {
 					`id | ec | lines (out/err) | purpose [scanned ${scannedCalls} calls]` +
 					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
 					`${matchedApproximate ? "; matched count approximate" : ""}` +
-					`${snippetBudgetExceeded ? "; partial snippets" : ""}`;
+					`${snippetBudgetExceeded ? "; partial snippets" : ""}` +
+					`${snippetErrors > 0 ? `; ${snippetErrors} snippet lookup(s) failed` : ""}`;
 				const meta = {
 					count: calls.length,
 					scannedCalls,
+					...(snippetErrors > 0 ? { snippetErrors } : {}),
 					...(matchResult
 						? {
 								scanCapped: matchResult.scanCapped,
@@ -2466,24 +2525,35 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		const ready = safeEnsureState("session_start", ctx.cwd);
+		if (ready.error) {
+			const config = loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd });
+			const diagnosis = diagnoseStorage(undefined, recentStorageErrors, {
+				dbPath: config.dbPath,
+				openError: ready.error,
+			});
+			const notice = `${STORAGE_ERROR_BANNER}\n${ready.error}\n${formatDoctorSummary(diagnosis)}`;
+			console.error(`pi-spool: ${notice}`);
+			try {
+				ctx.ui?.notify(notice, "error");
+			} catch {
+				// Console error and the doctor ring still record the failure.
+			}
+			return;
+		}
 		try {
-			const { config } = ensureState(ctx.cwd);
-			applyToolSet(pi, config);
+			applyToolSet(pi, ready.state.config);
 		} catch (err) {
 			console.error(`pi-spool: session_start failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	});
 
 	pi.on("session_shutdown", async () => {
-		try {
-			loadedDb?.close();
-		} catch (err) {
-			console.error(`pi-spool: close failed: ${err instanceof Error ? err.message : String(err)}`);
-		} finally {
-			loadedDb = undefined;
-			loadedConfig = undefined;
-			loadedBounder = undefined;
+		if (inFlightRuns > 0) {
+			shutdownPending = true;
+			return;
 		}
+		closeLoadedDb();
 	});
 
 	pi.registerCommand("spool", {
@@ -2496,24 +2566,30 @@ export default function (pi: ExtensionAPI) {
 					// error, and the recent-error ring still explain the storage failure.
 					const config = loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd });
 					let db: ToolCallsDB | undefined = loadedDb;
+					let ownDb: ToolCallsDB | undefined;
 					let openError: string | undefined;
 					if (!db) {
 						try {
-							db = new ToolCallsDB(config.dbPath);
-							loadedDb = db;
+							ownDb = new ToolCallsDB(config.dbPath);
+							db = ownDb;
 						} catch (err) {
 							openError = err instanceof Error ? err.message : String(err);
 							recordStorageError(`/spool doctor: ${openError}`);
 						}
 					}
-					ctx.ui.notify(
-						formatDoctorReport(diagnoseStorage(db, recentStorageErrors, {
-							full: true,
-							dbPath: config.dbPath,
-							openError,
-						})),
-						"info",
-					);
+					try {
+						ctx.ui.notify(
+							formatDoctorReport(diagnoseStorage(db, recentStorageErrors, {
+								full: true,
+								dbPath: config.dbPath,
+								openError,
+							})),
+							"info",
+						);
+					} finally {
+						// Temporary diagnostic handle: never leave it attached to loadedDb.
+						ownDb?.close();
+					}
 					return;
 				}
 				const { config, db } = ensureState(ctx.cwd);

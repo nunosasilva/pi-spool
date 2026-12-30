@@ -452,11 +452,19 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		const killGroup = (sig: NodeJS.Signals = "SIGTERM"): void => {
 			const pid = child?.pid;
 			if (pid === undefined || finished) return;
-			try {
-				process.kill(-pid, sig);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-					// Ignore other kill errors (e.g. EPERM); the SIGKILL fallback will retry.
+			if (process.platform === "win32") {
+				// process.kill(-pid) is unsupported on Windows; taskkill /t kills the whole tree.
+				try {
+					const taskkill = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore" });
+					taskkill.on("error", () => {});
+				} catch {
+					// Ignore spawn failures; the force-kill fallback still settles the promise.
+				}
+			} else {
+				try {
+					process.kill(-pid, sig);
+				} catch {
+					// Ignore ESRCH/EPERM; the SIGKILL fallback will retry.
 				}
 			}
 			if (sig === "SIGTERM" && killTimer === undefined) {
@@ -623,8 +631,11 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			exitTimer = setTimeout(() => {
 				if (finished) return;
 				// Pipes still open past the drain grace: any output arriving after this
-				// point will not be captured, so disclose incomplete capture.
+				// point will not be captured, so disclose incomplete capture. Kill the
+				// surviving process group before settling so no untracked work continues.
 				if (!child?.stdout?.readableEnded || !child?.stderr?.readableEnded) truncated = true;
+				killed = true;
+				killGroup("SIGKILL");
 				child?.stdout?.destroy();
 				child?.stderr?.destroy();
 				finish(exitCode);

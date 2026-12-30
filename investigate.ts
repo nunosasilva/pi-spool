@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { ToolCallsConfig } from "./config.ts";
+import { redactHeadersForAudit, type ToolCallsConfig } from "./config.ts";
 import { createRegexBudget, expectedEcFromSpec, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
 import type { CallRecord, EphemeralQueryRecord, LineQueryResult, LineRecord } from "./types.ts";
@@ -500,7 +500,7 @@ export async function investigate(
 			mode: "investigate",
 			model: modelLabel,
 			lines_provided: linesProvided,
-			header_sent: JSON.stringify(headers),
+			header_sent: JSON.stringify(redactHeadersForAudit(headers)),
 			created_at: new Date().toISOString(),
 			response_chars: text.length,
 			...(error ? { error } : {}),
