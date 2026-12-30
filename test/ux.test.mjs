@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after, beforeEach } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -203,10 +203,10 @@ test("spool-execute inlines small outputs with the full-output note", async () =
 	assert.match(text, /\[stdout:1\] one/);
 	assert.match(text, /\[stdout:2\] two/);
 	assert.match(text, /\[stderr:1\] err/);
-	assert.match(text, /Hint: output is already shown above/);
+	assert.match(text, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
 	assert.equal(text.includes("no spool-query needed"), false);
 	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
-		assert.ok(text.includes(token), `inline hint should advertise ${token}`);
+		assert.equal(text.includes(token), false, `inline hint should not repeat the full menu (${token})`);
 	}
 	assert.equal(text.includes("preview stdout"), false);
 	assert.equal(text.includes("preview stderr"), false);
@@ -854,7 +854,7 @@ test("spool-query mode summary states its selection policy and char-clipped disc
 	const header = text.split("\n")[1];
 	assert.match(
 		header,
-		/^showing \d+ of 31 matched lines \(31 total\); summary selection: stderr\/error-like lines prioritized plus stdout head\/tail, bounded by \d+ lines \/ 8192 chars; line text clipped to 8192 chars; truncated$/,
+		/^showing \d+ of 31 matched lines \(31 total\); summary selection: stderr\/error-like lines prioritized plus stdout head\/tail, bounded by \d+ lines \/ 8192 chars; line text clipped to 8192 chars; truncated; next: offset=\d+ \(\d+ more matched\)$/,
 	);
 	assert.equal((text.match(/line text clipped to \d+ chars/g) ?? []).length, 1, "clip disclosure must not repeat");
 	assert.ok(text.includes("FATAL startup"), "error-like lines must be prioritized");
@@ -1261,4 +1261,62 @@ test("line-labeled range summary stays compact and bounded in stub and header", 
 	});
 	assert.ok(pathological.length <= 240, `range summary too long: ${pathological.length}`);
 	assert.match(pathological, /more ranges/);
+});
+
+test("display-clipped spool-query results stay bounded and include a matching next: pointer", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "node -e 'for (let i=1;i<=60;i++) console.log(\"row\"+i+\" \"+\"z\".repeat(4000))'",
+		purpose: "ux-paging-display-clip",
+	});
+	const id = seeded.details.id;
+
+	const head = await callTool("spool-query", { id, mode: "lines", limit: 60 });
+	const text = textOf(head);
+	assertBoundedResult(text);
+	const shown = numberedLines(text).length;
+	assert.ok(shown < 60);
+	assert.match(text, new RegExp(`; next: offset=${shown} \\(${60 - shown} more matched\\)`));
+	assert.equal(head.details.next_offset, shown);
+	assert.equal(head.details.remaining, 60 - shown);
+	assert.equal(head.structuredContent.next_offset, shown);
+	assert.equal(head.structuredContent.remaining, 60 - shown);
+	assert.match(text, /mode=lines\|errors\|head\|tail\|around\|summary\|llm/, "deterministic query keeps the full query menu");
+
+	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 60 });
+	const singleText = textOf(singleStream);
+	assertBoundedResult(singleText);
+	assert.match(singleText, new RegExp(`; next: start_line=${numberedLines(singleText).length + 1}`));
+	assert.equal(singleStream.details.next_start_line, numberedLines(singleText).length + 1);
+	assert.equal(singleStream.structuredContent.next_start_line, singleStream.details.next_start_line);
+});
+
+test("compact stub advertises the next: pointer within the context cap", async () => {
+	const stub = await callTool("spool-execute", { command: "seq 1 1200", purpose: "ux-stub-next" });
+	const text = textOf(stub);
+	assertBoundedResult(text);
+	assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} mode=errors, or start_line=6`));
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), true);
+});
+
+test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, and WAL durability", () => {
+	const root = join(dirname(new URL(import.meta.url).pathname), "..");
+	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	for (const [label, doc] of [["CONTRACT.md", contract], ["README.md", readme]]) {
+		for (const token of [
+			"next_offset",
+			"remaining",
+			"next_start_line",
+			'"any"',
+			"[0,1]",
+			"shell syntax error",
+			"WAL",
+		]) {
+			assert.ok(doc.includes(token), `${label} should document ${token}`);
+		}
+	}
+	assert.match(contract, /formatExpectedEc/);
+	assert.match(contract, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.match(readme, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.match(readme, /exp any/);
 });

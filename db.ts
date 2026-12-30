@@ -15,6 +15,7 @@ import type {
 	DeleteOptions,
 	DeleteResult,
 	EphemeralQueryRecord,
+	ExpectedEc,
 	LineFilter,
 	LineInput,
 	LineQueryResult,
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS calls (
 	cwd TEXT NOT NULL,
 	command TEXT NOT NULL,
 	expected_ec INTEGER NOT NULL,
+	expected_ec_spec TEXT,
 	actual_ec INTEGER,
 	purpose TEXT NOT NULL,
 	started_at TEXT NOT NULL,
@@ -116,6 +118,29 @@ export interface RegexBudget {
 
 export function createRegexBudget(timeoutMs: number): RegexBudget {
 	return { deadlineMs: Date.now() + timeoutMs, calls: 0 };
+}
+
+/** Canonical stored spec for an expected EC: null for plain 0, "any", or JSON. */
+export function encodeExpectedEcSpec(spec: ExpectedEc): string | null {
+	if (spec === "any") return "any";
+	if (Array.isArray(spec)) return JSON.stringify(spec);
+	return spec === 0 ? null : JSON.stringify(spec);
+}
+
+/** Decode a stored expected_ec_spec; null/malformed values fall back to plain 0. */
+export function expectedEcFromSpec(spec: string | null): ExpectedEc {
+	if (spec === null || spec === "") return 0;
+	if (spec === "any") return "any";
+	try {
+		const parsed: unknown = JSON.parse(spec);
+		if (Array.isArray(parsed)) {
+			return parsed.every((n) => typeof n === "number" && Number.isFinite(n)) ? parsed : 0;
+		}
+		if (typeof parsed === "number" && Number.isFinite(parsed)) return parsed;
+	} catch {
+		// Malformed legacy spec: fall back to the numeric column semantics.
+	}
+	return 0;
 }
 
 /** Contiguous global arrival-position coverage per stream, with anchors when ranges are capped. */
@@ -254,15 +279,33 @@ export class ToolCallsDB {
 		this.db = new DatabaseSync(dbPath);
 		this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
 		this.db.exec(SCHEMA);
+		this.migrateCalls();
+	}
+
+	/** Idempotently add expected_ec_spec to legacy calls tables and backfill non-zero numeric expectations. */
+	private migrateCalls(): void {
+		const columns = this.db.prepare("PRAGMA table_info(calls)").all() as Array<{ name: string }>;
+		if (columns.some((col) => col.name === "expected_ec_spec")) return;
+		this.db.exec("ALTER TABLE calls ADD COLUMN expected_ec_spec TEXT");
+		this.db.exec("UPDATE calls SET expected_ec_spec = CAST(expected_ec AS TEXT) WHERE expected_ec != 0");
 	}
 
 	createCall(rec: NewCallRecord): void {
 		this.db
 			.prepare(
-				`INSERT INTO calls (id, pi_session_id, cwd, command, expected_ec, purpose, started_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO calls (id, pi_session_id, cwd, command, expected_ec, expected_ec_spec, purpose, started_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
-			.run(rec.id, rec.pi_session_id, rec.cwd, rec.command, rec.expected_ec, rec.purpose, rec.started_at);
+			.run(
+				rec.id,
+				rec.pi_session_id,
+				rec.cwd,
+				rec.command,
+				typeof rec.expected_ec === "number" ? rec.expected_ec : 0,
+				encodeExpectedEcSpec(rec.expected_ec),
+				rec.purpose,
+				rec.started_at,
+			);
 	}
 
 	finishCall(id: string, patch: CallPatch): void {

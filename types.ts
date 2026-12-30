@@ -2,12 +2,18 @@
 
 export type StreamName = "stdout" | "stderr";
 
+/** Expected exit code: a single code, any code, or an allowed list of codes. */
+export type ExpectedEc = number | "any" | number[];
+
 export interface CallRecord {
   id: string;
   pi_session_id: string;
   cwd: string;
   command: string;
+  /** Numeric fallback for the legacy column; use expected_ec_spec for the full spec. */
   expected_ec: number;
+  /** Canonical spec: null for plain 0, "any", or JSON (array / nonzero number). */
+  expected_ec_spec: string | null;
   actual_ec: number | null;
   purpose: string;
   started_at: string;
@@ -28,7 +34,7 @@ export interface NewCallRecord {
   pi_session_id: string;
   cwd: string;
   command: string;
-  expected_ec: number;
+  expected_ec: ExpectedEc;
   purpose: string;
   started_at: string;
 }
@@ -169,7 +175,7 @@ export interface RunCommandOptions {
   command: string;
   cwd: string;
   piSessionId: string;
-  expectedEc: number;
+  expectedEc: ExpectedEc;
   purpose: string;
   timeoutMs: number;
   maxBytesPerStream: number;
@@ -182,7 +188,7 @@ export interface RunCommandOptions {
 export interface RunCommandResult {
   id: string;
   actualEc: number | null;
-  expectedEc: number;
+  expectedEc: ExpectedEc;
   matched: boolean;
   stdoutLines: number;
   stderrLines: number;

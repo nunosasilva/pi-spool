@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
 
-const { ToolCallsDB } = dbMod;
-const { generateCallId, runCommand } = runnerMod;
+const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+const { ToolCallsDB, expectedEcFromSpec, encodeExpectedEcSpec } = dbMod;
+const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc } = runnerMod;
 
 function withTemp(t, prefix = "pi-spool-robust-") {
 	const dir = tempDir(prefix);
@@ -43,6 +45,125 @@ async function waitFor(predicate, timeoutMs = 5000) {
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Legacy schema migration and flexible expected EC
+// ---------------------------------------------------------------------------
+
+test("db: manually constructed legacy calls table without expected_ec_spec migrates on open", (t) => {
+	const dir = withTemp(t);
+	const dbPath = join(dir, "legacy-calls.sqlite");
+	const legacyId = "20260101_000000_000_legacy01";
+	const raw = new DatabaseSync(dbPath);
+	raw.exec(`
+		PRAGMA journal_mode = WAL;
+		CREATE TABLE calls (
+			id TEXT PRIMARY KEY,
+			pi_session_id TEXT NOT NULL,
+			cwd TEXT NOT NULL,
+			command TEXT NOT NULL,
+			expected_ec INTEGER NOT NULL,
+			actual_ec INTEGER,
+			purpose TEXT NOT NULL,
+			started_at TEXT NOT NULL,
+			ended_at TEXT,
+			duration_ms INTEGER,
+			stdout_lines INTEGER NOT NULL DEFAULT 0,
+			stderr_lines INTEGER NOT NULL DEFAULT 0,
+			stdout_bytes INTEGER NOT NULL DEFAULT 0,
+			stderr_bytes INTEGER NOT NULL DEFAULT 0,
+			truncated INTEGER NOT NULL DEFAULT 0,
+			killed INTEGER NOT NULL DEFAULT 0,
+			timed_out INTEGER NOT NULL DEFAULT 0,
+			expected_ec_matched INTEGER
+		);
+		CREATE TABLE lines (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			stream TEXT NOT NULL,
+			line_no INTEGER NOT NULL,
+			text TEXT NOT NULL
+		);
+		INSERT INTO calls (id, pi_session_id, cwd, command, expected_ec, purpose, started_at)
+		VALUES ('${legacyId}', 'session-1', '/tmp', 'exit 5', 5, 'legacy call', '2026-01-01T00:00:00.000Z');
+	`);
+	raw.prepare("INSERT INTO lines (call_id, seq, stream, line_no, text) VALUES (?, 1, 'stdout', 1, 'legacy line')").run(legacyId);
+	raw.close();
+
+	let database = new ToolCallsDB(dbPath);
+	let reopened;
+	t.after(() => {
+		for (const handle of [reopened, database]) {
+			try { handle?.close(); } catch { /* already closed */ }
+		}
+	});
+	const probe = new DatabaseSync(dbPath);
+	const info = probe.prepare("PRAGMA table_info(calls)").all();
+	probe.close();
+	assert.equal(info.filter((col) => col.name === "expected_ec_spec").length, 1);
+
+	const legacy = database.getCall(legacyId);
+	assert.equal(legacy.expected_ec, 5);
+	assert.equal(legacy.expected_ec_spec, "5");
+	assert.deepEqual(expectedEcFromSpec(legacy.expected_ec_spec), 5);
+	assert.equal(encodeExpectedEcSpec(5), legacy.expected_ec_spec);
+	assert.deepEqual(database.getLines(legacyId).lines.map((l) => l.text), ["legacy line"]);
+	database.finishCall(legacyId, { actual_ec: 5, expected_ec_matched: 1 });
+	assert.equal(database.getCall(legacyId).expected_ec_matched, 1);
+
+	// New flexible specs work on the upgraded DB and survive reopening.
+	const listId = generateCallId();
+	database.createCall({
+		id: listId,
+		pi_session_id: "session-1",
+		cwd: "/tmp",
+		command: "true",
+		expected_ec: [0, 1],
+		purpose: "flexible call",
+		started_at: "2026-01-02T00:00:00.000Z",
+	});
+	assert.equal(database.getCall(listId).expected_ec, 0);
+	assert.equal(database.getCall(listId).expected_ec_spec, "[0,1]");
+	database.close();
+	reopened = new ToolCallsDB(dbPath);
+	assert.equal(reopened.getCall(legacyId).expected_ec_spec, "5");
+	assert.deepEqual(expectedEcFromSpec(reopened.getCall(listId).expected_ec_spec), [0, 1]);
+});
+
+test("runner: spawn-error EC -1 honors any and list expectedEc", async (t) => {
+	const { database, dir } = newDB(t);
+	const anyResult = await runCommand(runOpts(database, dir, {
+		cwd: join(dir, "does-not-exist"),
+		command: "echo never",
+		expectedEc: "any",
+	}));
+	assert.equal(anyResult.actualEc, -1);
+	assert.equal(anyResult.matched, true);
+	assert.equal(matchesExpectedEc(anyResult.actualEc, anyResult.expectedEc), true);
+	assert.equal(formatExpectedEc(anyResult.expectedEc), "any");
+	assert.equal(database.getCall(anyResult.id).expected_ec_spec, "any");
+	assert.equal(database.getCall(anyResult.id).expected_ec_matched, 1);
+
+	const listResult = await runCommand(runOpts(database, dir, {
+		cwd: join(dir, "does-not-exist"),
+		command: "echo never",
+		expectedEc: [-1, 0],
+	}));
+	assert.equal(listResult.actualEc, -1);
+	assert.equal(listResult.matched, true);
+	assert.equal(formatExpectedEc(listResult.expectedEc), "-1|0");
+	assert.equal(database.getCall(listResult.id).expected_ec_spec, "[-1,0]");
+	assert.equal(database.getCall(listResult.id).expected_ec_matched, 1);
+
+	const missResult = await runCommand(runOpts(database, dir, {
+		cwd: join(dir, "does-not-exist"),
+		command: "echo never",
+		expectedEc: [0, 1],
+	}));
+	assert.equal(missResult.matched, false);
+	assert.equal(database.getCall(missResult.id).expected_ec_matched, 0);
+});
 
 // ---------------------------------------------------------------------------
 // Concurrency

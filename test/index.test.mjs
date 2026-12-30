@@ -214,7 +214,7 @@ test("spool-execute returns a compact stub with ID and EC mismatch hint", async 
 	assert.match(textOf(ok), /id: \d{8}_\d{6}_\d{3}_[0-9a-f]{8}/);
 	assert.match(textOf(ok), /ec: 0 \(expected 0\) OK/);
 	assert.match(textOf(ok), /\[stdout:1\] alpha/);
-	assert.match(textOf(ok), /Hint: output is already shown above/);
+	assert.match(textOf(ok), /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
 	assert.equal(ok.details.matched, true);
 
 	const mismatch = await callTool("spool-execute", {
@@ -464,6 +464,7 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 		virtualModules: {
 			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
 			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
 				runCommand: async (opts) => ({
 					...(await runnerModule.runCommand(opts)),
@@ -592,6 +593,7 @@ test("spool-execute bounds final dbError text and error catch messages", async (
 		virtualModules: {
 			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
 			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
 				runCommand: async (opts) => {
 					if (thrownError) throw new Error(thrownError);
@@ -1183,6 +1185,8 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 		matched: 5,
 		total: 5,
 		truncated: true,
+		next_offset: 2,
+		remaining: 3,
 		lineRanges: expectedRanges,
 	});
 
@@ -1588,6 +1592,7 @@ test("spool-execute script_path passes canonical realpaths to runCommand to clos
 		virtualModules: {
 			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
 			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
 				runCommand: async (opts) => {
 					captured = { scriptPath: opts.scriptPath, cwd: opts.cwd, command: opts.command };
@@ -1857,4 +1862,159 @@ test("spool-delete rejects blank id instead of letting it bypass age selectors",
 		else process.env.PI_SPOOL_DB_PATH = origPath;
 		await fire("session_shutdown");
 	}
+});
+
+test("spool-query clipped results advertise next_offset, remaining, start_line, and tail end_line", async () => {
+	const seeded = await callTool("spool-execute", { command: "seq 1 10", purpose: "paging-seed" });
+	const id = seeded.details.id;
+	const schema = tools.get("spool-query").outputSchema;
+	for (const key of ["next_offset", "remaining", "next_start_line", "next_end_line"]) {
+		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
+		assert.equal(schema.required.includes(key), false, `${key} must be optional`);
+	}
+
+	const limited = await callTool("spool-query", { id, limit: 3 });
+	const limitedText = textOf(limited);
+	assert.match(limitedText, /; next: offset=3 \(7 more matched\)/);
+	assert.equal(limited.details.next_offset, 3);
+	assert.equal(limited.details.remaining, 7);
+	assert.equal(limited.structuredContent.next_offset, 3);
+	assert.equal(limited.structuredContent.remaining, 7);
+	assert.equal(limited.details.next_start_line, undefined);
+
+	const offset = await callTool("spool-query", { id, limit: 3, offset: 2 });
+	assert.match(textOf(offset), /; next: offset=5 \(5 more matched\)/);
+	assert.equal(offset.details.next_offset, 5);
+	assert.equal(offset.details.remaining, 5);
+	assert.match(textOf(offset), /\[stdout:3\] 3/);
+
+	// getLines caps its scan at offset + limit + 1 matches, so matched_count is 4 here.
+	const pattern = await callTool("spool-query", { id, pattern: "^[0-9]$", limit: 3 });
+	assert.match(textOf(pattern), /; next: offset=3 \(1 more matched\)/);
+	assert.equal(pattern.details.next_offset, 3);
+	assert.equal(pattern.details.remaining, 1);
+	assert.equal(pattern.details.next_start_line, undefined);
+
+	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 3 });
+	assert.match(textOf(singleStream), /; next: start_line=4/);
+	assert.equal(singleStream.details.next_offset, 3);
+	assert.equal(singleStream.details.remaining, 7);
+	assert.equal(singleStream.details.next_start_line, 4);
+	assert.equal(singleStream.structuredContent.next_start_line, 4);
+	const nextPage = await callTool("spool-query", { id, stream: "stdout", start_line: 4, limit: 3 });
+	assert.match(textOf(nextPage), /\[stdout:4\] 4/);
+	assert.match(textOf(nextPage), /\[stdout:6\] 6/);
+
+	const tail = await callTool("spool-query", { id, mode: "tail", limit: 3 });
+	assert.match(textOf(tail), /; next: end_line=7/);
+	assert.equal(tail.details.next_offset, 3);
+	assert.equal(tail.details.remaining, 7);
+	assert.equal(tail.details.next_end_line, 7);
+	assert.equal(tail.structuredContent.next_end_line, 7);
+	const earlier = await callTool("spool-query", { id, start_line: 1, end_line: 7 });
+	assert.match(textOf(earlier), /\[stdout:1\] 1/);
+	assert.match(textOf(earlier), /\[stdout:7\] 7/);
+	assert.equal(textOf(earlier).includes("; next:"), false);
+
+	const complete = await callTool("spool-query", { id });
+	assert.equal(textOf(complete).includes("; next:"), false);
+	assert.equal(complete.details.next_offset, undefined);
+	assert.equal(complete.structuredContent.remaining, undefined);
+});
+
+test("spool-execute compact stub points to spool-query with the next start_line", async () => {
+	process.env.PI_SPOOL_INLINE_LINES = "3";
+	await fire("session_shutdown");
+	try {
+		const stub = await callTool("spool-execute", { command: "seq 1 20", purpose: "stub-next-pointer" });
+		assert.equal(stub.details.inline, false);
+		const text = textOf(stub);
+		assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} mode=errors, or start_line=6`));
+		assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors\|head\|tail\|around\|summary\|llm/);
+	} finally {
+		delete process.env.PI_SPOOL_INLINE_LINES;
+		await fire("session_shutdown");
+	}
+});
+
+test("flexible expected_ec accepts any and [0,1] across execute, query, and list", async () => {
+	const executeProps = tools.get("spool-execute").parameters.properties.expected_ec;
+	assert.ok(Array.isArray(executeProps.anyOf), "expected_ec must be a union");
+	assert.ok(executeProps.anyOf.some((option) => option.const === "any"));
+	assert.ok(executeProps.anyOf.some((option) => option.type === "array"));
+	assert.match(tools.get("spool-execute").description, /"any"/);
+	assert.match(tools.get("spool-execute").description, /\[0,1\]/);
+	assert.ok(tools.get("spool-execute").promptGuidelines.some((rule) => rule.includes('"any"') && rule.includes("[0,1]")));
+
+	const anyExit = await callTool("spool-execute", {
+		command: "exit 7",
+		expected_ec: "any",
+		purpose: "ux-expected-ec-any",
+	});
+	assert.equal(anyExit.isError, undefined);
+	assert.equal(anyExit.details.matched, true);
+	assert.equal(anyExit.details.expectedEc, "any");
+	assert.match(textOf(anyExit), /ec: 7 \(expected any\) OK/);
+
+	const matchZero = await callTool("spool-execute", {
+		command: "printf 'alpha\\n' | grep alpha",
+		expected_ec: [0, 1],
+		purpose: "ux-expected-ec-list-zero",
+	});
+	assert.equal(matchZero.details.matched, true);
+	assert.match(textOf(matchZero), /ec: 0 \(expected 0\|1\) OK/);
+
+	const matchOne = await callTool("spool-execute", {
+		command: "printf 'alpha\\n' | grep missing",
+		expected_ec: [0, 1],
+		purpose: "ux-expected-ec-list-one",
+	});
+	assert.equal(matchOne.details.matched, true);
+	assert.match(textOf(matchOne), /ec: 1 \(expected 0\|1\) OK/);
+
+	const mismatch = await callTool("spool-execute", {
+		command: "exit 2",
+		expected_ec: [0, 1],
+		purpose: "ux-expected-ec-list-mismatch",
+	});
+	assert.equal(mismatch.details.matched, false);
+	assert.deepEqual(mismatch.details.expectedEc, [0, 1]);
+	assert.match(textOf(mismatch), /ec: 2 \(expected 0\|1\) MISMATCH/);
+
+	const queried = await callTool("spool-query", { id: anyExit.details.id, limit: 1 });
+	assert.match(textOf(queried).split("\n")[0], /ec: 7 \(expected any\)/);
+	const queriedList = await callTool("spool-query", { id: matchZero.details.id, limit: 1 });
+	assert.match(textOf(queriedList).split("\n")[0], /ec: 0 \(expected 0\|1\)/);
+
+	const listed = await callTool("spool-list", { filter: "ux-expected-ec-" });
+	assert.match(textOf(listed), new RegExp(`${anyExit.details.id} \\| 7 \\(exp any\\)`));
+	assert.match(textOf(listed), new RegExp(`${matchOne.details.id} \\| 1 \\(exp 0\\|1\\)`));
+	assert.match(textOf(listed), new RegExp(`${mismatch.details.id} \\| 2 \\(exp 0\\|1\\)`));
+	const rows = new Map(listed.structuredContent.rows.map((row) => [row.id, row]));
+	assert.deepEqual(rows.get(anyExit.details.id).expected_ec, "any");
+	assert.deepEqual(rows.get(matchOne.details.id).expected_ec, [0, 1]);
+	assert.deepEqual(rows.get(mismatch.details.id).expected_ec, [0, 1]);
+});
+
+test("inline hint is short, shell syntax errors suggest script_path, and normal stderr does not", async () => {
+	const small = await callTool("spool-execute", { command: "printf 'ok\\n'", purpose: "short-hint-seed" });
+	const smallText = textOf(small);
+	assert.match(smallText, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.equal(smallText.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+
+	for (const command of ["if true; then", "echo >", 'echo "unclosed']) {
+		const res = await callTool("spool-execute", { command, purpose: "shell-syntax-seed" });
+		assert.equal(res.isError, undefined);
+		assert.equal(res.details.matched, false);
+		assert.match(
+			textOf(res),
+			/Note: shell syntax error; use script_path with write for multi-line or complex commands\./,
+			command,
+		);
+	}
+	const ordinaryFailure = await callTool("spool-execute", {
+		command: "echo 'plain runtime error' >&2; exit 1",
+		purpose: "ordinary-stderr-seed",
+	});
+	assert.equal(textOf(ordinaryFailure).includes("shell syntax error"), false);
 });

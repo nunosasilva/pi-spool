@@ -10,8 +10,8 @@ const safeRegexMod = await createJiti(import.meta.url, { interopDefault: true })
 const { compileSafeRegex, isNativeSafeRegex, requiredLiteral } = safeRegexMod;
 
 const { loadConfig } = configMod;
-const { ToolCallsDB, formatRangeSummary } = dbMod;
-const { generateCallId, runCommand } = runnerMod;
+const { ToolCallsDB, formatRangeSummary, encodeExpectedEcSpec, expectedEcFromSpec } = dbMod;
+const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc } = runnerMod;
 
 function withTemp(t, prefix = "pi-spool-") {
 	const dir = tempDir(prefix);
@@ -49,6 +49,7 @@ function callRec(id, overrides = {}) {
 		cwd: "/tmp",
 		command: "echo hi",
 		expected_ec: 0,
+		expected_ec_spec: null,
 		purpose: "example",
 		started_at: "2026-01-10T10:00:00.000Z",
 		...overrides,
@@ -300,6 +301,84 @@ test("db: CRUD, seq ordering, per-stream line_no, and stats", (t) => {
 		response_chars: 42,
 	});
 	assert.equal(database.stats().ephemeral_queries, 1);
+});
+
+test("db: expected_ec_spec persists and decodes plain, any, list, and nonzero numbers", (t) => {
+	const { database } = newDB(t);
+	const cases = [
+		{ id: "20260101_000000_000_plain00", spec: 0, fallback: 0, encoded: null },
+		{ id: "20260101_000000_001_any0000", spec: "any", fallback: 0, encoded: "any" },
+		{ id: "20260101_000000_002_list01", spec: [0, 1], fallback: 0, encoded: "[0,1]" },
+		{ id: "20260101_000000_003_list07", spec: [7, 126], fallback: 0, encoded: "[7,126]" },
+		{ id: "20260101_000000_004_num007", spec: 7, fallback: 7, encoded: "7" },
+	];
+	for (const { id, spec, fallback, encoded } of cases) {
+		assert.equal(encodeExpectedEcSpec(spec), encoded, `encode ${JSON.stringify(spec)}`);
+		database.createCall(callRec(id, { expected_ec: spec, started_at: "2026-01-01T00:00:00.000Z" }));
+		const call = database.getCall(id);
+		assert.equal(call.expected_ec, fallback, `numeric fallback for ${id}`);
+		assert.equal(call.expected_ec_spec, encoded, `encoded spec for ${id}`);
+		assert.deepEqual(expectedEcFromSpec(call.expected_ec_spec), spec, `decode ${id}`);
+	}
+	const listed = database.listCalls({});
+	assert.equal(listed.length, cases.length);
+	for (const { id, spec } of cases) {
+		const row = listed.find((c) => c.id === id);
+		assert.deepEqual(expectedEcFromSpec(row.expected_ec_spec), spec);
+	}
+	database.finishCall(cases[2].id, { expected_ec_matched: 1 });
+	assert.equal(database.getCall(cases[2].id).expected_ec_matched, 1);
+	assert.equal(database.getCall(cases[2].id).expected_ec_spec, "[0,1]");
+	assert.equal(expectedEcFromSpec(null), 0);
+	assert.equal(expectedEcFromSpec(""), 0);
+	assert.equal(expectedEcFromSpec("not json"), 0);
+	assert.equal(expectedEcFromSpec('{"bad":1}'), 0);
+	assert.deepEqual(expectedEcFromSpec("[0,1]"), [0, 1]);
+});
+
+test("db: idempotent migration adds expected_ec_spec to an existing legacy DB", (t) => {
+	const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+	const dir = withTemp(t);
+	const dbPath = join(dir, "legacy-upgrade.sqlite");
+	const zeroId = "20260101_000000_000_legacy0";
+	const nonzeroId = "20260101_000000_001_legacy7";
+
+	const seed = new ToolCallsDB(dbPath);
+	seed.createCall(callRec(zeroId, { started_at: "2026-01-01T00:00:00.000Z" }));
+	seed.createCall(callRec(nonzeroId, { expected_ec: 7, started_at: "2026-01-01T00:00:01.000Z" }));
+	seed.appendLines(nonzeroId, [{ seq: 1, stream: "stdout", line_no: 1, text: "legacy output" }]);
+	seed.close();
+
+	// Simulate a DB created before expected_ec_spec existed.
+	const raw = new DatabaseSync(dbPath);
+	raw.exec("ALTER TABLE calls DROP COLUMN expected_ec_spec");
+	raw.close();
+
+	// Opening twice proves the migration is idempotent and preserves existing data.
+	for (let pass = 0; pass < 2; pass++) {
+		const migrated = new ToolCallsDB(dbPath);
+		const probe = new DatabaseSync(dbPath);
+		const columns = probe.prepare("PRAGMA table_info(calls)").all();
+		probe.close();
+		assert.equal(columns.filter((c) => c.name === "expected_ec_spec").length, 1);
+		assert.equal(migrated.getCall(zeroId).expected_ec_spec, null);
+		assert.deepEqual(expectedEcFromSpec(migrated.getCall(zeroId).expected_ec_spec), 0);
+		assert.equal(migrated.getCall(nonzeroId).expected_ec, 7);
+		assert.equal(migrated.getCall(nonzeroId).expected_ec_spec, "7");
+		assert.deepEqual(expectedEcFromSpec(migrated.getCall(nonzeroId).expected_ec_spec), 7);
+		assert.deepEqual(
+			migrated.getLines(nonzeroId).lines.map((l) => l.text),
+			["legacy output"],
+		);
+		if (pass === 0) {
+			migrated.createCall(callRec("20260102_000000_000_newany", { expected_ec: "any" }));
+			migrated.createCall(callRec("20260102_000000_001_newlist", { expected_ec: [0, 1] }));
+		} else {
+			assert.equal(migrated.getCall("20260102_000000_000_newany").expected_ec_spec, "any");
+			assert.equal(migrated.getCall("20260102_000000_001_newlist").expected_ec_spec, "[0,1]");
+		}
+		migrated.close();
+	}
 });
 
 test("db: exact match and unique vs ambiguous prefix resolution", (t) => {
@@ -1789,6 +1868,78 @@ test("db: requiredLiteral never produces false negatives for native-approved pat
 // ---------------------------------------------------------------------------
 // runner.ts
 // ---------------------------------------------------------------------------
+
+test("runner: matchesExpectedEc and formatExpectedEc for numbers, any, and lists", () => {
+	assert.equal(matchesExpectedEc(0, 0), true);
+	assert.equal(matchesExpectedEc(0, 7), false);
+	assert.equal(matchesExpectedEc(7, 7), true);
+	assert.equal(matchesExpectedEc(-1, 0), false);
+	for (const ec of [-1, 0, 1, 7, 143]) {
+		assert.equal(matchesExpectedEc(ec, "any"), true, `any matches ${ec}`);
+	}
+	assert.equal(matchesExpectedEc(0, [0, 1]), true);
+	assert.equal(matchesExpectedEc(1, [0, 1]), true);
+	assert.equal(matchesExpectedEc(2, [0, 1]), false);
+	assert.equal(matchesExpectedEc(-1, [0, 1]), false);
+	assert.equal(matchesExpectedEc(7, [7]), true);
+	assert.equal(matchesExpectedEc(0, []), false);
+
+	assert.equal(formatExpectedEc(0), "0");
+	assert.equal(formatExpectedEc(7), "7");
+	assert.equal(formatExpectedEc(-1), "-1");
+	assert.equal(formatExpectedEc("any"), "any");
+	assert.equal(formatExpectedEc([0, 1]), "0|1");
+	assert.equal(formatExpectedEc([1, 2, 7]), "1|2|7");
+	assert.equal(formatExpectedEc([]), "none");
+});
+
+test("runner: flexible expectedEc computes matched and persists canonical specs", async (t) => {
+	const { database, dir } = newDB(t);
+	const anyOk = await runCommand(runOpts(database, dir, {
+		command: "true",
+		expectedEc: "any",
+	}));
+	assert.deepEqual(anyOk.expectedEc, "any");
+	assert.equal(anyOk.matched, true);
+	assert.equal(database.getCall(anyOk.id).expected_ec, 0);
+	assert.equal(database.getCall(anyOk.id).expected_ec_spec, "any");
+	assert.equal(database.getCall(anyOk.id).expected_ec_matched, 1);
+
+	const anyFail = await runCommand(runOpts(database, dir, {
+		command: "exit 9",
+		expectedEc: "any",
+	}));
+	assert.equal(anyFail.actualEc, 9);
+	assert.equal(anyFail.matched, true);
+	assert.equal(database.getCall(anyFail.id).expected_ec_matched, 1);
+
+	const listHit = await runCommand(runOpts(database, dir, {
+		command: "exit 1",
+		expectedEc: [0, 1],
+	}));
+	assert.deepEqual(listHit.expectedEc, [0, 1]);
+	assert.equal(listHit.matched, true);
+	assert.equal(database.getCall(listHit.id).expected_ec, 0);
+	assert.equal(database.getCall(listHit.id).expected_ec_spec, "[0,1]");
+	assert.equal(database.getCall(listHit.id).expected_ec_matched, 1);
+	assert.deepEqual(expectedEcFromSpec(database.getCall(listHit.id).expected_ec_spec), [0, 1]);
+
+	const listMiss = await runCommand(runOpts(database, dir, {
+		command: "exit 2",
+		expectedEc: [0, 1],
+	}));
+	assert.equal(listMiss.matched, false);
+	assert.equal(database.getCall(listMiss.id).expected_ec_matched, 0);
+
+	const nonzero = await runCommand(runOpts(database, dir, {
+		command: "exit 7",
+		expectedEc: 7,
+	}));
+	assert.equal(nonzero.matched, true);
+	assert.equal(database.getCall(nonzero.id).expected_ec, 7);
+	assert.equal(database.getCall(nonzero.id).expected_ec_spec, "7");
+	assert.deepEqual(expectedEcFromSpec(database.getCall(nonzero.id).expected_ec_spec), 7);
+});
 
 test("runner: generateCallId format, timestamp prefix, and uniqueness", () => {
 	const fixed = new Date("2026-03-04T05:06:07.089Z");

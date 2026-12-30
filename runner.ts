@@ -4,7 +4,7 @@ import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
-import type { LineInput, RunCommandOptions, RunCommandResult, StreamName } from "./types.ts";
+import type { ExpectedEc, LineInput, RunCommandOptions, RunCommandResult, StreamName } from "./types.ts";
 
 const BATCH_LINES = 100;
 const BATCH_MS = 100;
@@ -173,6 +173,20 @@ class OutputSanitizer {
 		this.pending = "";
 		return escapeControlText(text, this);
 	}
+}
+
+/** Whether an actual exit code satisfies the expected EC spec. */
+export function matchesExpectedEc(actualEc: number, expected: ExpectedEc): boolean {
+	if (expected === "any") return true;
+	if (Array.isArray(expected)) return expected.includes(actualEc);
+	return actualEc === expected;
+}
+
+/** Compact human-readable rendering of an expected EC spec (e.g. `any`, `0|1`, `0`). */
+export function formatExpectedEc(expected: ExpectedEc): string {
+	if (expected === "any") return "any";
+	if (Array.isArray(expected)) return expected.length > 0 ? expected.map(String).join("|") : "none";
+	return String(expected);
 }
 
 /** `YYYYMMDD_HHMMSS_ms_<8-char hex>` (UTC timestamp + pid + random entropy). */
@@ -357,7 +371,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			if (finished) return;
 			finished = true;
 			const actualEc = spawnError ? -1 : exitCode;
-			const matched = actualEc === opts.expectedEc;
+			const matched = matchesExpectedEc(actualEc, opts.expectedEc);
 			const durationMs = Date.now() - startedMs;
 			const result: RunCommandResultWithExtras = {
 				id: opts.id,

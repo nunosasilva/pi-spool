@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import {
 	createRegexBudget,
+	expectedEcFromSpec,
 	formatRangeSummary,
 	LIST_REGEX_SCAN_BUDGET_MS,
 	makePatternMatcher,
@@ -22,8 +23,8 @@ import {
 	type QueryLlmContext,
 } from "./query.ts";
 import { investigate, investigateOutputSchema } from "./investigate.ts";
-import { generateCallId, runCommand } from "./runner.ts";
-import type { LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
+import { formatExpectedEc, generateCallId, runCommand } from "./runner.ts";
+import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 const OUR_TOOLS = ["spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
@@ -276,11 +277,12 @@ function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
 	return [...new Set(nos)].slice(0, cap);
 }
 
+const SHELL_SYNTAX_ERROR = /Syntax error:|redirection unexpected|unexpected EOF|syntax error near/i;
 const QUERY_MENU =
 	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm); for large/unfamiliar output use spool-investigate (paged ephemeral LLM with read_lines)';
 const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
 const inlineHint = (): string =>
-	`Hint: output is already shown above; call spool-query with this id later only if you need: ${QUERY_MENU}.`;
+	"Hint: full output above (also in SQLite); call spool-query for filters/question.";
 const stubHint = (id: string): string =>
 	`Hint: stored output is in SQLite as ${id}; call spool-query with this id using: ${QUERY_MENU}.`;
 
@@ -425,6 +427,56 @@ function bodyGroupsForMode(
 	return [{ label: "all", lines: result.lines, budget: bodyBudget, keepTail: mode === "tail" }];
 }
 
+interface PagingMeta {
+	next_offset: number;
+	remaining: number;
+	next_start_line?: number;
+	next_end_line?: number;
+	clause: string;
+}
+
+/** Compute a concrete follow-up query pointer when a deterministic result was clipped or truncated. */
+function computePaging(
+	params: {
+		offset?: number;
+		pattern?: string;
+		stream?: "stdout" | "stderr" | "both";
+	},
+	mode: string,
+	result: LineQueryResult,
+	rendered: BudgetRender,
+): PagingMeta | undefined {
+	const clipped = rendered.omitted > 0 || result.truncated || rendered.lineClipped;
+	if (!clipped || rendered.shown.length === 0) return undefined;
+	const next_offset = (params.offset ?? 0) + rendered.shown.length;
+	const remaining = Math.max(0, result.matched_count - next_offset);
+	const singleStream = params.stream === "stdout" || params.stream === "stderr";
+	let next_start_line: number | undefined;
+	let next_end_line: number | undefined;
+	let clause: string;
+	if (mode === "tail") {
+		const firstShownLine = rendered.shown[0].line_no;
+		if (firstShownLine > 1) {
+			next_end_line = firstShownLine - 1;
+			clause = `; next: end_line=${next_end_line}`;
+		} else {
+			clause = `; next: offset=${next_offset} (${remaining} more matched)`;
+		}
+	} else if (!params.pattern && singleStream) {
+		next_start_line = (rendered.shown.at(-1)?.line_no ?? 0) + 1;
+		clause = `; next: start_line=${next_start_line}`;
+	} else {
+		clause = `; next: offset=${next_offset} (${remaining} more matched)`;
+	}
+	return {
+		next_offset,
+		remaining,
+		...(next_start_line !== undefined ? { next_start_line } : {}),
+		...(next_end_line !== undefined ? { next_end_line } : {}),
+		clause,
+	};
+}
+
 interface AroundMeta {
 	matchedIds: Set<number>;
 	matchedTotal: number;
@@ -539,10 +591,20 @@ const executeParameters = Type.Object({
 		}),
 	),
 	expected_ec: Type.Optional(
-		Type.Integer({
-			description:
-				"Expected exit code (default 0). Set it to the code you actually expect, e.g. 1 for grep/rg or shell test/[ checks where no match is normal, to avoid spurious MISMATCH warnings.",
-		}),
+		Type.Union(
+			[
+				Type.Integer({ description: "Single expected exit code (default 0); e.g. 1 for grep/rg or test/[ where no match is normal" }),
+				Type.Literal("any"),
+				Type.Array(Type.Integer(), {
+					minItems: 1,
+					description: "Non-empty list of acceptable exit codes, e.g. [0,1] for grep pipelines (0 = match, 1 = no match, >1 = error)",
+				}),
+			],
+			{
+				description:
+					"Expected exit code(s) (default 0): an integer, \"any\" to accept any exit code, or a non-empty array such as [0,1] for grep/rg pipelines where 1 means no match (avoiding spurious MISMATCH warnings).",
+			},
+		),
 	),
 	purpose: Type.Optional(Type.String({ description: "Short reason for running this command, shown in spool-list" })),
 	cwd: Type.Optional(
@@ -617,6 +679,18 @@ const queryOutputSchema = Type.Object({
 	matched: Type.Integer({ description: "Number of matched lines (lines provided in llm mode)" }),
 	total: Type.Integer({ description: "Total stored lines" }),
 	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
+	next_offset: Type.Optional(
+		Type.Integer({ description: "Suggested offset for the next spool-query call when results were clipped or truncated" }),
+	),
+	remaining: Type.Optional(
+		Type.Integer({ description: "Approximate number of matched lines after next_offset" }),
+	),
+	next_start_line: Type.Optional(
+		Type.Integer({ description: "Suggested start_line for the next single-stream query (when no pattern was used)" }),
+	),
+	next_end_line: Type.Optional(
+		Type.Integer({ description: "Suggested end_line for the next tail query (earlier lines before the first shown line)" }),
+	),
 	lineRanges: Type.Optional(
 		Type.Object(
 			{
@@ -669,7 +743,10 @@ const listOutputSchema = Type.Object({
 			ec: Type.Union([Type.Integer(), Type.Null()], {
 				description: "Actual exit code, or null if not recorded",
 			}),
-			expected_ec: Type.Integer({ description: "Expected exit code" }),
+			expected_ec: Type.Union(
+				[Type.Integer(), Type.Literal("any"), Type.Array(Type.Integer())],
+				{ description: "Expected exit code(s): integer, \"any\", or an array of acceptable codes" },
+			),
 			purpose: Type.String({ description: "Call purpose (or command fallback), clipped to 100 chars" }),
 			stdout_lines: Type.Integer({ description: "Number of stored stdout lines" }),
 			stderr_lines: Type.Integer({ description: "Number of stored stderr lines" }),
@@ -956,15 +1033,15 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem. Small outputs are included inline; larger outputs return a compact stub with a call ID.",
+			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem: an integer for a single code, \"any\" when any exit code is fine, or a non-empty array such as [0,1] for grep/rg pipelines where 1 means no match. Small outputs are included inline; larger outputs return a compact stub with a call ID and a next: pointer.",
 		promptSnippet:
-			"Run command (or script_path via write for multi-line scripts) with expected_ec and purpose; small output inline, larger output stored in SQLite with compact stub ID",
+			"Run command (or script_path via write for multi-line scripts) with expected_ec (integer, \"any\", or [0,1]) and purpose; small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use spool-execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
 			"For multi-line scripts, use write to create a script file and pass script_path to spool-execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
-			"Always pass expected_ec to spool-execute (the exit code you expect, default 0); set it to 1 for grep/rg or shell test/[ checks where no match is normal, to avoid a spurious MISMATCH.",
+			"Always pass expected_ec to spool-execute (default 0): use 1 for simple grep/rg or shell test/[ checks where no match is normal, \"any\" when any exit code is acceptable, or an array like [0,1] for pipelines where several exit codes are valid (0 = match, 1 = no match, >1 = error) to avoid a spurious MISMATCH.",
 			"Include a short purpose with spool-execute so the call is easy to find later with spool-list.",
-			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question.",
+			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped results to page through the rest.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
@@ -979,7 +1056,7 @@ export default function (pi: ExtensionAPI) {
 			if (hasCommand === hasScript) {
 				return errorResult(bounder.boundContext("spool-execute requires exactly one of command or script_path"));
 			}
-			const expectedEc = params.expected_ec ?? 0;
+			const expectedEc: ExpectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
 			try {
 				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
@@ -1071,7 +1148,7 @@ export default function (pi: ExtensionAPI) {
 					run.stdoutBytes + run.stderrBytes <= config.inlineByteThreshold;
 				const parts = [
 					`id: ${run.id}`,
-					`ec: ${run.actualEc ?? "?"} (expected ${run.expectedEc}) ${run.matched ? "OK" : "MISMATCH"}`,
+					`ec: ${run.actualEc ?? "?"} (expected ${formatExpectedEc(run.expectedEc)}) ${run.matched ? "OK" : "MISMATCH"}`,
 					`${formatRangeSummary(lineRanges)}; bytes: stdout ${run.stdoutBytes}, stderr ${run.stderrBytes}`,
 					`duration: ${run.durationMs}ms${run.truncated ? "; truncated" : ""}${run.killed ? "; killed" : ""}${run.timedOut ? "; timed out" : ""}`,
 				];
@@ -1123,6 +1200,12 @@ export default function (pi: ExtensionAPI) {
 							`preview stdout (additional last ${outAdditionalLines.length}):\n${bounder.boundFormattedLines(outAdditionalLines)}`,
 						);
 					}
+					const lastShownLine = outPreviewLines.at(-1)?.line_no ?? errPreviewLines.at(-1)?.line_no;
+					if (lastShownLine !== undefined) {
+						parts.push(
+							`next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`,
+						);
+					}
 					parts.push(stubHint(run.id));
 				}
 				if (!run.matched) {
@@ -1141,6 +1224,12 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (run.ansiStripped) {
 					parts.push("Note: ANSI escape sequences were stripped from stored lines.");
+				}
+				const stderrSample = db.getLines(id, { stream: "stderr", limit: 50 }).lines
+					.map((line) => line.text)
+					.join("\n");
+				if (SHELL_SYNTAX_ERROR.test(stderrSample)) {
+					parts.push("Note: shell syntax error; use script_path with write for multi-line or complex commands.");
 				}
 				const details = {
 					id: run.id,
@@ -1235,7 +1324,7 @@ export default function (pi: ExtensionAPI) {
 					return textResult(
 						bounder.boundContext(
 							[
-								`id: ${resolved.id}  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)${llmDegradation}`,
+								`id: ${resolved.id}  ec: ${resolved.actual_ec ?? "?"} (expected ${formatExpectedEc(expectedEcFromSpec(resolved.expected_ec_spec))})  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)${llmDegradation}`,
 								answer.selectionNote,
 								answer.text || "(empty answer)",
 							].join("\n"),
@@ -1272,7 +1361,8 @@ export default function (pi: ExtensionAPI) {
 				const mode = params.mode ?? "lines";
 				const hint = `Hint: on id "${call.id}", spool-query also supports: ${QUERY_MENU}.`;
 				const lineRanges = db.getStreamRanges(call.id);
-				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})  ${formatRangeSummary(lineRanges)}`;
+				const expectedEcText = formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec));
+				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${expectedEcText})  ${formatRangeSummary(lineRanges)}`;
 				const basePolicy = out.policy ??
 					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
 				const headerWith = (policy: string) => [headerId, policy].join("\n");
@@ -1290,9 +1380,12 @@ export default function (pi: ExtensionAPI) {
 					aroundMeta: out.aroundMeta,
 					summaryMeta: out.summaryMeta,
 				});
-				// Re-render once against the actual final header length if the disclosure grew.
-				if (headerWith(selectionLine).length > headerWith(basePolicy).length) {
-					rendered = renderFor(selectionLine);
+				let paging = computePaging(params, mode, result, rendered);
+				let finalPolicy = `${selectionLine}${paging?.clause ?? ""}`;
+				// Re-render against the actual final header length if the disclosure or next: pointer grew.
+				for (let i = 0; i < 3 && headerWith(finalPolicy).length > headerWith(basePolicy).length; i++) {
+					const prevPolicy = finalPolicy;
+					rendered = renderFor(finalPolicy);
 					selectionLine = displaySelectionLine({
 						basePolicy,
 						mode,
@@ -1302,11 +1395,22 @@ export default function (pi: ExtensionAPI) {
 						aroundMeta: out.aroundMeta,
 						summaryMeta: out.summaryMeta,
 					});
+					paging = computePaging(params, mode, result, rendered);
+					finalPolicy = `${selectionLine}${paging?.clause ?? ""}`;
+					if (finalPolicy === prevPolicy) break;
 				}
 				const displayClipped = rendered.omitted > 0 || rendered.lineClipped;
 				const truncated = Boolean(
 					result.truncated || rendered.omitted > 0 || rendered.shown.length < result.lines.length,
 				);
+				const pagingFields = paging
+					? {
+							next_offset: paging.next_offset,
+							remaining: paging.remaining,
+							...(paging.next_start_line !== undefined ? { next_start_line: paging.next_start_line } : {}),
+							...(paging.next_end_line !== undefined ? { next_end_line: paging.next_end_line } : {}),
+						}
+					: {};
 				const matchedLineNos = dedupeLineNos(
 					out.aroundMeta
 						? out.aroundMeta.matchedLineNos
@@ -1314,7 +1418,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				const resultFlags = degradationFlags(result);
 				return textResult(
-					bounder.boundContext([headerWith(selectionLine), hint, rendered.body].filter(Boolean).join("\n")),
+					bounder.boundContext([headerWith(finalPolicy), hint, rendered.body].filter(Boolean).join("\n")),
 					{
 						id: call.id,
 						mode,
@@ -1324,6 +1428,7 @@ export default function (pi: ExtensionAPI) {
 						truncated,
 						displayClipped,
 						lineRanges,
+						...pagingFields,
 						...resultFlags,
 					},
 					{
@@ -1335,6 +1440,7 @@ export default function (pi: ExtensionAPI) {
 						total: result.total_lines,
 						truncated,
 						lineRanges,
+						...pagingFields,
 						...resultFlags,
 					},
 				);
@@ -1398,7 +1504,7 @@ export default function (pi: ExtensionAPI) {
 				const structuredRows: Array<{
 					id: string;
 					ec: number | null;
-					expected_ec: number;
+					expected_ec: ExpectedEc;
 					purpose: string;
 					stdout_lines: number;
 					stderr_lines: number;
@@ -1408,17 +1514,18 @@ export default function (pi: ExtensionAPI) {
 				}> = [];
 				for (const call of calls) {
 					const purpose = truncate(call.purpose || call.command, 100);
+					const expectedEc = expectedEcFromSpec(call.expected_ec_spec);
 					const structuredRow: (typeof structuredRows)[number] = {
 						id: call.id,
 						ec: call.actual_ec ?? null,
-						expected_ec: call.expected_ec,
+						expected_ec: expectedEc,
 						purpose,
 						stdout_lines: call.stdout_lines,
 						stderr_lines: call.stderr_lines,
 					};
 					let row = [
 						call.id,
-						`${call.actual_ec ?? "?"} (exp ${call.expected_ec})`,
+						`${call.actual_ec ?? "?"} (exp ${formatExpectedEc(expectedEc)})`,
 						`${call.stdout_lines}/${call.stderr_lines}`,
 						purpose,
 					].join(" | ");
@@ -1620,7 +1727,7 @@ export default function (pi: ExtensionAPI) {
 					.map((note) => `; ${note}`)
 					.join("");
 				const headerParts = [
-					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})`,
+					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec))})`,
 					formatRangeSummary(db.getStreamRanges(call.id)),
 					`ephemeral investigate: ${invDetails.turns} turns, ${invDetails.linesProvided} lines provided (no shell/tools; main context unchanged)${disclosure}`,
 				];
