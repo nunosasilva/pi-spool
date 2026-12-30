@@ -23,7 +23,7 @@ import {
 	type QueryLlmContext,
 } from "./query.ts";
 import { investigate, investigateOutputSchema } from "./investigate.ts";
-import { formatExpectedEc, generateCallId, runCommand } from "./runner.ts";
+import { formatExpectedEc, generateCallId, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
 import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 const OUR_TOOLS = ["spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"] as const;
@@ -444,6 +444,37 @@ function lastRenderedLineNo(text: string): number | undefined {
 	return last;
 }
 
+/** Count `[stream:line_no]` lines actually present in bounded result text. */
+function countRenderedLines(text: string): number {
+	let count = 0;
+	for (const _match of text.matchAll(/^\[(?:stdout|stderr):\d+\]/gm)) count++;
+	return count;
+}
+
+/** Diagnostic notes shared by default and output_lines-controlled execute results. */
+function executeNotes(run: RunCommandResultWithExtras, commandText: string, stderrSample: string): string[] {
+	const notes: string[] = [];
+	if (!run.matched) {
+		if (run.stderrLines === 0) notes.push("stderr: (empty)");
+		// A timeout or abort kills the pipeline before grep/test can report a real "no match".
+		// Capture truncation does not affect the exit code, so it does not suppress the note.
+		const stage = !run.timedOut && !run.killed ? noMatchPipelineStage(commandText) : undefined;
+		if (stage) {
+			notes.push(`Note: final pipeline stage is ${stage}; a nonzero EC can mean "no match" rather than an error.`);
+		}
+	}
+	if (run.binaryDetected) {
+		notes.push("Note: binary/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines.");
+	}
+	if (run.ansiStripped) {
+		notes.push("Note: ANSI escape sequences were stripped from stored lines.");
+	}
+	if (SHELL_SYNTAX_ERROR.test(stderrSample)) {
+		notes.push("Note: shell syntax error; use script_path with write for multi-line or complex commands.");
+	}
+	return notes;
+}
+
 /** Compute a follow-up pointer ONLY when the rendered selection is sequential head-to-tail. */
 function computePaging(
 	params: {
@@ -644,6 +675,15 @@ const executeParameters = Type.Object({
 	),
 	timeout_ms: Type.Optional(
 		Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Override timeout in milliseconds (max 600000)" }),
+	),
+	output_lines: Type.Optional(
+		Type.Union(
+			[Type.Integer({ minimum: 0 }), Type.Literal("all")],
+			{
+				description:
+					"How many trailing output lines to include in the tool result (default: full inline for small outputs, compact stub with previews for large ones): 0 = no line text, positive integer N = last N stored lines in arrival order, \"all\" = force full inline output (bounded by the context cap). Full output always remains in SQLite and is retrievable with spool-query.",
+			},
+		),
 	),
 });
 
@@ -1069,14 +1109,15 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem: an integer for a single code, \"any\" when any exit code is fine, or a non-empty array such as [0,1] for grep/rg pipelines where 1 means no match. Small outputs are included inline; larger outputs return a compact stub with a call ID and a next: pointer.",
+			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem: an integer for a single code, \"any\" when any exit code is fine, or a non-empty array such as [0,1] for grep/rg pipelines where 1 means no match. Optional output_lines controls inline line text: 0 for none, a positive integer N for the last N stored lines, or \"all\" to force full inline output (bounded by the context cap); full output always remains in SQLite and is retrievable via spool-query. By default small outputs are included inline and larger outputs return a compact stub with a call ID and a next: pointer.",
 		promptSnippet:
-			"Run command (or script_path via write for multi-line scripts) with expected_ec (integer, \"any\", or [0,1]) and purpose; small output inline, larger output stored in SQLite with compact stub ID",
+			"Run command (or script_path via write for multi-line scripts) with expected_ec (integer, \"any\", or [0,1]), purpose, and optional output_lines (0 | N | \"all\"); small output inline, larger output stored in SQLite with compact stub ID",
 		promptGuidelines: [
 			"Use spool-execute instead of bash for shell commands; small outputs appear inline and larger ones return a compact stub with an ID.",
 			"For multi-line scripts, use write to create a script file and pass script_path to spool-execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
 			"Always pass expected_ec to spool-execute (default 0): use 1 for simple grep/rg or shell test/[ checks where no match is normal, \"any\" when any exit code is acceptable, or an array like [0,1] for pipelines where several exit codes are valid (0 = match, 1 = no match, >1 = error) to avoid a spurious MISMATCH.",
 			"Include a short purpose with spool-execute so the call is easy to find later with spool-list.",
+			"Pass output_lines to save context: 0 shows no line text, a positive integer N shows only the last N stored lines, and \"all\" forces full inline output; full output always stays in SQLite for spool-query.",
 			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page through the rest.",
 		],
 		parameters: executeParameters,
@@ -1174,13 +1215,15 @@ export default function (pi: ExtensionAPI) {
 				const dbErrorMessage = dbError !== undefined
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
+				const outputLines = params.output_lines;
+				const totalLines = run.stdoutLines + run.stderrLines;
 				const preview = Math.min(Math.max(0, config.previewLines), 50);
 				const lineRanges: StreamRangeSummary = db.getStreamRanges(id);
 				const rawInlineEligible =
 					dbErrorMessage === undefined &&
 					!run.truncated &&
-					run.stdoutLines + run.stderrLines > 0 &&
-					run.stdoutLines + run.stderrLines <= config.inlineLineThreshold &&
+					totalLines > 0 &&
+					totalLines <= config.inlineLineThreshold &&
 					run.stdoutBytes + run.stderrBytes <= config.inlineByteThreshold;
 				const parts = [
 					`id: ${run.id}`,
@@ -1188,113 +1231,132 @@ export default function (pi: ExtensionAPI) {
 					`${formatRangeSummary(lineRanges)}; bytes: stdout ${run.stdoutBytes}, stderr ${run.stderrBytes}`,
 					`duration: ${run.durationMs}ms${run.truncated ? "; truncated" : ""}${run.killed ? "; killed" : ""}${run.timedOut ? "; timed out" : ""}`,
 				];
-				const inlineBody = rawInlineEligible
-					? bounder.boundFormattedLinesDetailed(db.getLines(id).lines)
-					: { text: "", clipped: true };
-				const inlineStub = rawInlineEligible
-					? [
-							...parts,
-							inlineNote(run.id),
-							...(inlineBody.text ? [inlineBody.text] : []),
-							inlineHint(),
-						].join("\n")
-					: "";
-				const inlineBound = rawInlineEligible ? bounder.boundContextDetailed(inlineStub) : undefined;
-				const inlineOutput = Boolean(
-					rawInlineEligible && inlineBound && !inlineBody.clipped && !inlineBound.clipped,
-				);
-				if (inlineOutput) {
-					parts.push(inlineNote(run.id));
-					if (inlineBody.text) parts.push(inlineBody.text);
-					parts.push(inlineHint());
-				} else {
-					const outPreviewLines = preview > 0 ? db.getLines(id, { stream: "stdout", limit: preview }).lines : [];
-					const errPreviewLines = preview > 0 ? db.getLines(id, { stream: "stderr", limit: preview }).lines : [];
-					const outPreviewIds = new Set(outPreviewLines.map((line) => line.id));
-					const errPreviewIds = new Set(errPreviewLines.map((line) => line.id));
-					const errAdditionalLines = !run.matched
-						? db.getLines(id, { stream: "stderr", tail: MISMATCH_STDERR_TAIL }).lines.filter(
-								(line) => !errPreviewIds.has(line.id),
-							)
-						: [];
-					const outAdditionalLines = !run.matched
-						? db.getLines(id, { stream: "stdout", tail: MISMATCH_STDOUT_TAIL }).lines.filter(
-								(line) => !outPreviewIds.has(line.id),
-							)
-						: [];
-					const outPreview = bounder.boundFormattedLines(outPreviewLines);
-					const errPreview = bounder.boundFormattedLines(errPreviewLines);
-					if (outPreview) parts.push(`preview stdout (first ${preview}):\n${outPreview}`);
-					if (errPreview) parts.push(`preview stderr (first ${preview}):\n${errPreview}`);
-					if (errAdditionalLines.length > 0) {
-						const errAdditional = bounder.boundFormattedLines(errAdditionalLines);
-						if (errAdditional) {
-							parts.push(`preview stderr (additional last ${errAdditionalLines.length}):\n${errAdditional}`);
-						}
-					}
-					if (outAdditionalLines.length > 0) {
-						const outAdditional = bounder.boundFormattedLines(outAdditionalLines);
-						if (outAdditional) {
-							parts.push(`preview stdout (additional last ${outAdditionalLines.length}):\n${outAdditional}`);
-						}
-					}
-					parts.push(stubHint(run.id));
-				}
-				if (!run.matched) {
-					if (run.stderrLines === 0) parts.push("stderr: (empty)");
-					// A timeout or abort kills the pipeline before grep/test can report a real "no match".
-					// Capture truncation does not affect the exit code, so it does not suppress the note.
-					const stage = !run.timedOut && !run.killed ? noMatchPipelineStage(commandText) : undefined;
-					if (stage) {
-						parts.push(
-							`Note: final pipeline stage is ${stage}; a nonzero EC can mean "no match" rather than an error.`,
-						);
-					}
-				}
-				if (run.binaryDetected) {
-					parts.push("Note: binary/invalid UTF-8 bytes detected; NUL and invalid sequences were escaped in stored lines.");
-				}
-				if (run.ansiStripped) {
-					parts.push("Note: ANSI escape sequences were stripped from stored lines.");
-				}
 				const stderrSample = db.getLines(id, { stream: "stderr", limit: 50 }).lines
 					.map((line) => line.text)
 					.join("\n");
-				if (SHELL_SYNTAX_ERROR.test(stderrSample)) {
-					parts.push("Note: shell syntax error; use script_path with write for multi-line or complex commands.");
-				}
-				const details = {
-					id: run.id,
-					actualEc: run.actualEc,
-					expectedEc: run.expectedEc,
-					matched: run.matched,
-					stdoutLines: run.stdoutLines,
-					stderrLines: run.stderrLines,
-					stdoutBytes: run.stdoutBytes,
-					stderrBytes: run.stderrBytes,
-					lineRanges,
-					truncated: run.truncated,
-					killed: run.killed,
-					timedOut: run.timedOut,
-					inline: inlineOutput,
-					...(run.binaryDetected ? { binaryDetected: true } : {}),
-					...(run.ansiStripped ? { ansiStripped: true } : {}),
-				};
-				// Derive the stub pointer from the HEAD preview block only (never from raw DB rows
-				// or from EC-mismatch "additional last N" tail sections, which would skip middle lines).
-				const hint = stubHint(run.id);
-				const hintIndex = parts.indexOf(hint);
+				const notes = executeNotes(run, commandText, stderrSample);
+				let inlineOutput = false;
+				let outputLinesMeta: { outputLines: number; outputLinesLimited: boolean } | undefined;
+				let allNoteIndex = -1;
+				let allBodyClipped = false;
 				let pointer: string | undefined;
-				if (hintIndex >= 0) {
-					const headPreview =
-						(parts.find((part) => typeof part === "string" && /^preview stdout \(first /.test(part)) as string | undefined) ??
-						(parts.find((part) => typeof part === "string" && /^preview stderr \(first /.test(part)) as string | undefined) ??
-						"";
-					const deliveredHead = bounder.boundContextDetailed(headPreview).text;
-					const lastShownLine = lastRenderedLineNo(deliveredHead);
-					if (lastShownLine !== undefined) {
-						pointer = `next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`;
-						parts.splice(hintIndex, 0, pointer);
+				if (outputLines === "all") {
+					inlineOutput = true;
+					const allBody = bounder.boundFormattedLinesDetailed(db.getLines(id).lines);
+					allBodyClipped = allBody.clipped;
+					allNoteIndex = parts.push(
+						`(output_lines=all; full output included inline; also stored in SQLite as ID ${run.id})`,
+					) - 1;
+					if (allBody.text) parts.push(allBody.text);
+					parts.push(inlineHint());
+				} else if (typeof outputLines === "number") {
+					const hint = stubHint(run.id);
+					const tailN = Math.floor(outputLines);
+					const tailLines = tailN > 0 ? db.getLines(id, { tail: tailN }).lines : [];
+					const provisionalClause = `showing last ${tailLines.length} of ${totalLines} lines (output_lines=${tailN}); full output in SQLite`;
+					const provisionalPointer = totalLines > 0
+						? `next: spool-query id ${run.id} mode=errors, or start_line=1`
+						: "";
+					const headerEstimate = [
+						...parts,
+						provisionalClause,
+						provisionalPointer,
+						hint,
+						...notes,
+						...(dbErrorMessage !== undefined ? [`dbError: ${dbErrorMessage} (stored output may be incomplete)`] : []),
+					].filter(Boolean).join("\n");
+					const bodyBudget = bounder.bodyBudgetFor(headerEstimate, hint);
+					const rendered = tailLines.length > 0
+						? renderBudgetedBody(
+								[{ label: "tail", lines: tailLines, budget: bodyBudget, keepTail: true }],
+								bodyBudget,
+								bounder,
+							)
+						: { body: "", shown: [], lineClipped: false, omitted: 0, groups: [] };
+					const shown = rendered.shown.length;
+					const clause =
+						`showing last ${shown} of ${totalLines} lines (output_lines=${tailN}); full output in SQLite` +
+						(rendered.lineClipped ? "; line text clipped" : "") +
+						(rendered.omitted > 0 ? "; display clipped" : "");
+					parts.push(clause);
+					if (rendered.body) parts.push(rendered.body);
+					if (shown < totalLines) {
+						pointer = `next: spool-query id ${run.id} mode=errors, or start_line=${rendered.shown[0]?.line_no ?? 1}`;
+						parts.push(pointer);
+					}
+					parts.push(hint);
+					outputLinesMeta = { outputLines: shown, outputLinesLimited: shown < totalLines };
+				} else {
+					const inlineBody = rawInlineEligible
+						? bounder.boundFormattedLinesDetailed(db.getLines(id).lines)
+						: { text: "", clipped: true };
+					const inlineStub = rawInlineEligible
+						? [
+								...parts,
+								inlineNote(run.id),
+								...(inlineBody.text ? [inlineBody.text] : []),
+								inlineHint(),
+							].join("\n")
+						: "";
+					const inlineBound = rawInlineEligible ? bounder.boundContextDetailed(inlineStub) : undefined;
+					inlineOutput = Boolean(
+						rawInlineEligible && inlineBound && !inlineBody.clipped && !inlineBound.clipped,
+					);
+					if (inlineOutput) {
+						parts.push(inlineNote(run.id));
+						if (inlineBody.text) parts.push(inlineBody.text);
+						parts.push(inlineHint());
+					} else {
+						const outPreviewLines = preview > 0 ? db.getLines(id, { stream: "stdout", limit: preview }).lines : [];
+						const errPreviewLines = preview > 0 ? db.getLines(id, { stream: "stderr", limit: preview }).lines : [];
+						const outPreviewIds = new Set(outPreviewLines.map((line) => line.id));
+						const errPreviewIds = new Set(errPreviewLines.map((line) => line.id));
+						const errAdditionalLines = !run.matched
+							? db.getLines(id, { stream: "stderr", tail: MISMATCH_STDERR_TAIL }).lines.filter(
+									(line) => !errPreviewIds.has(line.id),
+								)
+							: [];
+						const outAdditionalLines = !run.matched
+							? db.getLines(id, { stream: "stdout", tail: MISMATCH_STDOUT_TAIL }).lines.filter(
+									(line) => !outPreviewIds.has(line.id),
+								)
+							: [];
+						const outPreview = bounder.boundFormattedLines(outPreviewLines);
+						const errPreview = bounder.boundFormattedLines(errPreviewLines);
+						if (outPreview) parts.push(`preview stdout (first ${preview}):\n${outPreview}`);
+						if (errPreview) parts.push(`preview stderr (first ${preview}):\n${errPreview}`);
+						if (errAdditionalLines.length > 0) {
+							const errAdditional = bounder.boundFormattedLines(errAdditionalLines);
+							if (errAdditional) {
+								parts.push(`preview stderr (additional last ${errAdditionalLines.length}):\n${errAdditional}`);
+							}
+						}
+						if (outAdditionalLines.length > 0) {
+							const outAdditional = bounder.boundFormattedLines(outAdditionalLines);
+							if (outAdditional) {
+								parts.push(`preview stdout (additional last ${outAdditionalLines.length}):\n${outAdditional}`);
+							}
+						}
+						parts.push(stubHint(run.id));
+					}
+				}
+				parts.push(...notes);
+				// Derive the default stub pointer from the HEAD preview block only (never from raw DB rows
+				// or from EC-mismatch "additional last N" tail sections, which would skip middle lines).
+				if (outputLines === undefined) {
+					const hint = stubHint(run.id);
+					const hintIndex = parts.indexOf(hint);
+					if (hintIndex >= 0) {
+						const headPreview =
+							(parts.find((part) => typeof part === "string" && /^preview stdout \(first /.test(part)) as string | undefined) ??
+							(parts.find((part) => typeof part === "string" && /^preview stderr \(first /.test(part)) as string | undefined) ??
+							"";
+						const deliveredHead = bounder.boundContextDetailed(headPreview).text;
+						const lastShownLine = lastRenderedLineNo(deliveredHead);
+						if (lastShownLine !== undefined) {
+							pointer = `next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`;
+							parts.splice(hintIndex, 0, pointer);
+						}
 					}
 				}
 				let finalText = parts.filter(Boolean).join("\n");
@@ -1304,8 +1366,21 @@ export default function (pi: ExtensionAPI) {
 				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
 				// When close to the cap, drop earlier *whole lines* so the next: pointer and all
 				// trailing Hint:/Note:/dbError: disclosures survive without gluing onto a clipped line.
-				const boundedFinal = bounder.boundContext(finalText);
-				if (pointer && !boundedFinal.includes(pointer)) {
+				const boundedFinal = bounder.boundContextDetailed(finalText);
+				if (outputLines === "all") {
+					const clipped = allBodyClipped || boundedFinal.clipped;
+					parts[allNoteIndex] = clipped
+						? `(output_lines=all; output clipped to context cap; full output in SQLite as ID ${run.id})`
+						: `(output_lines=all; full output included inline; also stored in SQLite as ID ${run.id})`;
+					finalText = parts.filter(Boolean).join("\n");
+					if (dbErrorMessage !== undefined) {
+						finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
+					}
+					const boundedAll = bounder.boundContext(finalText);
+					const shown = countRenderedLines(boundedAll);
+					outputLinesMeta = { outputLines: shown, outputLinesLimited: shown < totalLines };
+					finalText = boundedAll;
+				} else if (pointer && !boundedFinal.text.includes(pointer)) {
 					const idx = finalText.indexOf(pointer);
 					if (idx >= 0) {
 						const headerLines = finalText.slice(0, idx).split("\n");
@@ -1327,13 +1402,37 @@ export default function (pi: ExtensionAPI) {
 							if (fits(mid)) low = mid;
 							else high = mid - 1;
 						}
-						finalText = fits(low) ? assemble(low) : boundedFinal;
+						finalText = fits(low) ? assemble(low) : boundedFinal.text;
 					} else {
-						finalText = boundedFinal;
+						finalText = boundedFinal.text;
 					}
 				} else {
-					finalText = boundedFinal;
+					finalText = boundedFinal.text;
 				}
+				if (outputLinesMeta) {
+					const delivered = typeof outputLines === "number" ? countRenderedLines(finalText) : outputLinesMeta.outputLines;
+					outputLinesMeta = { outputLines: delivered, outputLinesLimited: delivered < totalLines };
+				}
+				const details = {
+					id: run.id,
+					actualEc: run.actualEc,
+					expectedEc: run.expectedEc,
+					matched: run.matched,
+					stdoutLines: run.stdoutLines,
+					stderrLines: run.stderrLines,
+					stdoutBytes: run.stdoutBytes,
+					stderrBytes: run.stderrBytes,
+					lineRanges,
+					truncated: run.truncated,
+					killed: run.killed,
+					timedOut: run.timedOut,
+					inline: inlineOutput,
+					...(outputLinesMeta
+						? { outputLines: outputLinesMeta.outputLines, outputLinesLimited: outputLinesMeta.outputLinesLimited }
+						: {}),
+					...(run.binaryDetected ? { binaryDetected: true } : {}),
+					...(run.ansiStripped ? { ansiStripped: true } : {}),
+				};
 				return dbErrorMessage !== undefined
 					? errorResult(finalText, { ...details, dbError: dbErrorMessage })
 					: textResult(finalText, details);

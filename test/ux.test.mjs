@@ -1340,6 +1340,8 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 			"[0,1]",
 			"shell syntax error",
 			"WAL",
+			"output_lines",
+			"outputLines",
 		]) {
 			assert.ok(doc.includes(token), `${label} should document ${token}`);
 		}

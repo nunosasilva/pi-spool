@@ -4,7 +4,7 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 
 | Tool | Purpose |
 |---|---|
-| `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec` (`0`, `"any"`, or a list like `[0,1]` for grep pipelines), `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID and a `next:` pointer for larger ones |
+| `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec` (`0`, `"any"`, or a list like `[0,1]` for grep pipelines), `purpose`, optional `cwd`/`timeout_ms`/`output_lines`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID and a `next:` pointer for larger ones; `output_lines` (`0`, positive `N`, or `"all"`) controls inline line text while full output always stays in SQLite |
 | `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; clipped sequential results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, and the LLM `answer` text for codemode scripts |
 | `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch (`ec` rows show `exp any`, `exp 0|1`, etc.), **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
@@ -66,6 +66,15 @@ When stderr contains a shell parse error, `spool-execute` adds
 `expected_ec` defaults to `0` and also accepts `"any"` (accept any exit code) or a non-empty array of allowed
 codes such as `[0,1]` for grep/rg pipelines where `1` means no match; headers and `spool-list` rows display the
 specifier (`any`, `0|1`, `0`).
+
+`output_lines` on `spool-execute` lets you cap the line text returned to main context without losing data:
+omit it for the default (full inline for small outputs, compact stub with previews for large ones), pass `0`
+for zero line text (ID, EC, range summary, duration, notes, `Hint`, and `next:` pointer only), pass a positive
+integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of <total> lines
+(output_lines=<N>); full output in SQLite`, with `next: ... start_line=<firstShownLine>` when earlier lines
+remain), or pass `"all"` to force full inline output (bounded by `maxContextChars`, with truthful clipping
+disclosure). Full output always remains in SQLite and can be retrieved with `spool-query`; `details.outputLines`
+and `details.outputLinesLimited` report the delivered line count and whether lines were omitted.
 
 `spool-list` likewise declares `outputSchema` and returns `structuredContent` with `rows` (`id`, `ec`,
 `expected_ec`, `purpose`, `stdout_lines`, `stderr_lines`, and optional `snippet`, `snippet_stream`,

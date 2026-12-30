@@ -2125,3 +2125,184 @@ test("paging pointer is emitted when lines are omitted AND a line is text-clippe
 		await fire("session_shutdown");
 	}
 });
+
+test("spool-execute declares output_lines and documents the 0 | N | \"all\" protocol", () => {
+	const execute = tools.get("spool-execute");
+	const schema = execute.parameters.properties.output_lines;
+	assert.ok(schema, "output_lines parameter must be declared");
+	assert.ok(Array.isArray(schema.anyOf), "output_lines must be a union");
+	assert.ok(schema.anyOf.some((option) => option.type === "integer" && option.minimum === 0));
+	assert.ok(schema.anyOf.some((option) => option.const === "all"));
+	assert.match(schema.description, /SQLite/);
+	assert.match(execute.description, /output_lines/);
+	assert.match(execute.promptSnippet, /output_lines/);
+	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("output_lines") && rule.includes("SQLite")));
+});
+
+test("spool-execute default leaves output_lines details unset", async () => {
+	const res = await callTool("spool-execute", { command: "printf 'one\\ntwo\\n'", purpose: "default-output-lines" });
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, true);
+	assert.equal(res.details.outputLines, undefined);
+	assert.equal(res.details.outputLinesLimited, undefined);
+	assert.match(textOf(res), /full output included inline/);
+});
+
+test("spool-execute output_lines: 0 shows zero line text but keeps EC, range summary, notes, hint, and pointer", async () => {
+	const res = await callTool("spool-execute", {
+		command: "seq 1 40; echo BOOM >&2; exit 3",
+		output_lines: 0,
+		purpose: "zero-output-lines",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.outputLines, 0);
+	assert.equal(res.details.outputLinesLimited, true);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.actualEc, 3);
+	assert.match(text, new RegExp(`id: ${res.details.id}`));
+	assert.match(text, /ec: 3 \(expected 0\) MISMATCH/);
+	assert.match(text, /lines: 41 total/);
+	assert.match(text, /duration: \d+ms/);
+	assert.match(text, /showing last 0 of 41 lines \(output_lines=0\); full output in SQLite/);
+	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} mode=errors, or start_line=1`));
+	assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors/);
+	assert.equal(numberedLines(text).length, 0, "no inline or preview line text");
+	assert.equal(text.includes("preview stdout"), false);
+	assert.equal(text.includes("preview stderr"), false);
+	assert.equal(text.includes("full output included inline"), false);
+
+	// Full output remains retrievable in SQLite.
+	const stored = await callTool("spool-query", { id: res.details.id, mode: "lines", limit: 200 });
+	assert.equal(stored.details.total, 41);
+	assert.match(textOf(stored), /\[stdout:40\] 40/);
+	assert.match(textOf(stored), /\[stderr:1\] BOOM/);
+
+	// Mismatch notes still appear with output_lines: 0.
+	const emptyStderr = await callTool("spool-execute", {
+		command: "printf 'alpha\\n'; grep nomatch",
+		output_lines: 0,
+		purpose: "zero-lines-no-match",
+	});
+	const emptyText = textOf(emptyStderr);
+	assert.equal(emptyStderr.details.outputLines, 0);
+	assert.equal(numberedLines(emptyText).length, 0);
+	assert.match(emptyText, /ec: 1 \(expected 0\) MISMATCH/);
+	assert.match(emptyText, /stderr: \(empty\)/);
+	assert.match(emptyText, /Note: final pipeline stage is grep/);
+});
+
+test("spool-execute output_lines: N renders last N stored lines with arrival-seq labels and accurate next pointer", async () => {
+	const res = await callTool("spool-execute", {
+		command: "printf 'a\\nb\\nc\\nd\\ne\\n'; echo E1 >&2; echo E2 >&2",
+		output_lines: 3,
+		purpose: "tail-three-lines",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.outputLines, 3);
+	assert.equal(res.details.outputLinesLimited, true);
+	assert.deepEqual(numberedLines(text), ["[stdout:5] e", "[stderr:1] E1", "[stderr:2] E2"]);
+	assert.match(text, /showing last 3 of 7 lines \(output_lines=3\); full output in SQLite/);
+	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} mode=errors, or start_line=5`));
+	assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors/);
+	assert.equal(text.includes("preview stdout"), false);
+	assert.equal(text.includes("preview stderr"), false);
+
+	// N larger than the stored line count shows all lines without a stale next pointer.
+	const all = await callTool("spool-execute", {
+		command: "printf 'x\\ny\\n'",
+		output_lines: 100,
+		purpose: "tail-n-exceeds-total",
+	});
+	assert.equal(all.details.outputLines, 2);
+	assert.equal(all.details.outputLinesLimited, false);
+	assert.match(textOf(all), /showing last 2 of 2 lines \(output_lines=100\); full output in SQLite/);
+	assert.equal(textOf(all).includes("next: spool-query"), false);
+});
+
+test("spool-execute output_lines: \"all\" forces full inline output beyond normal inline thresholds", async () => {
+	const res = await callTool("spool-execute", {
+		command: "i=1; while [ \"$i\" -le 105 ]; do printf '%079d\\n' \"$i\"; i=$((i+1)); done",
+		output_lines: "all",
+		purpose: "force-all-inline",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, true);
+	assert.equal(res.details.outputLines, 105);
+	assert.equal(res.details.outputLinesLimited, false);
+	assert.equal(numberedLines(text).length, 105);
+	assert.match(text, /full output included inline/);
+	assert.match(text, /\[stdout:105\]/);
+	assert.equal(text.includes("preview stdout"), false);
+});
+
+test("spool-execute output_lines: N and \"all\" disclose bounder clipping within maxContextChars", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		const tail = await callTool("spool-execute", {
+			command: 'node -e \'for (let i=1;i<=100;i++) console.log("row"+i+" "+"x".repeat(120))\'',
+			output_lines: 100,
+			purpose: "output-lines-bounder-clip",
+		});
+		const tailText = textOf(tail);
+		assert.ok(tailText.length <= 2048, "result stays within the context cap");
+		assert.equal(tail.details.outputLines, numberedLines(tailText).length);
+		assert.ok(tail.details.outputLines > 0 && tail.details.outputLines < 100);
+		assert.equal(tail.details.outputLinesLimited, true);
+		assert.match(
+			tailText,
+			new RegExp(`showing last ${tail.details.outputLines} of 100 lines \\(output_lines=100\\); full output in SQLite`),
+		);
+		assert.match(tailText, /; display clipped/);
+		assert.match(tailText, /… \[result clipped\]/);
+		const firstShown = Number(/^\[stdout:(\d+)\]/.exec(numberedLines(tailText)[0])[1]);
+		assert.match(
+			tailText,
+			new RegExp(`next: spool-query id ${tail.details.id} mode=errors, or start_line=${firstShown}`),
+		);
+
+		const forced = await callTool("spool-execute", {
+			command: 'node -e \'for (let i=1;i<=100;i++) console.log("row"+i+" "+"x".repeat(120))\'',
+			output_lines: "all",
+			purpose: "output-lines-all-bounder-clip",
+		});
+		const forcedText = textOf(forced);
+		assert.ok(forcedText.length <= 2048, "forced inline result stays within the context cap");
+		assert.equal(forced.details.inline, true);
+		assert.equal(forced.details.outputLines, numberedLines(forcedText).length);
+		assert.ok(forced.details.outputLines < 100);
+		assert.equal(forced.details.outputLinesLimited, true);
+		assert.match(forcedText, /output clipped to context cap/);
+		assert.match(forcedText, /… \[result clipped\]/);
+		assert.equal(forcedText.includes("preview stdout"), false);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("spool-execute output_lines: N clips individual long lines with a truthful disclosure", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "20000";
+	try {
+		const res = await callTool("spool-execute", {
+			command: 'node -e \'for (let i=1;i<=3;i++) console.log("row"+i+" "+"x".repeat(9000))\'',
+			output_lines: 2,
+			purpose: "output-lines-line-clip",
+		});
+		const text = textOf(res);
+		assert.equal(res.details.outputLines, 2);
+		assert.equal(res.details.outputLinesLimited, true);
+		assert.deepEqual(numberedLines(text).map((line) => line.slice(0, 10)), ["[stdout:2]", "[stdout:3]"]);
+		assert.match(text, /showing last 2 of 3 lines \(output_lines=2\); full output in SQLite; line text clipped/);
+		assert.match(text, /… \[clip\]/);
+		assert.match(text, /next: spool-query id .* mode=errors, or start_line=2/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
