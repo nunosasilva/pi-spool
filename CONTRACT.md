@@ -37,8 +37,8 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   Regex modes test **full lines** (no per-line regex input cap). `regex: false` forces native
   `String.includes` literal substring matching over full lines with **no regex deadline** (still
   bounded by line-scan caps: 5000 candidate lines per call for `findFirstMatch` (after the
-  `requiredLiterals` SQL prefilter) and 5000 source lines per call for `listCallsWithMatches`,
-  100000 candidate lines for `getLines` and global `listCallsWithMatches`).
+  `requiredLiterals` SQL prefilter), 100000 candidate lines for `getLines`, and 5000 source lines
+  per call / 100000 source lines globally for `listCallsWithMatches` (no SQL prefilter)).
 - Hybrid regex: native `RegExp` is used for screened-safe patterns (fast path); risky patterns
   (nested/overlapping quantifiers such as `(a+)+b`, `.*.*.*b`, `(a|aa)+`) are compiled by
   `compileSafeRegex` (`./safe-regex.ts`) into a Thompson NFA and simulated with active-state sets
