@@ -7,8 +7,8 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 | `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec`, `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID for larger ones |
 | `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, and the LLM `answer` text for codemode scripts |
 | `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
-| `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory |
-| `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days] [--yes]` (previews affected calls first; `--yes` confirms) |
+| `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch, **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
+| `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days|days=N] [--yes]` (default 7 days, `days > 0`; previews affected calls first; `--yes` confirms) |
 
 The ephemeral LLM call uses the **exact active model** with a short, fixed system prompt and only
 a small bounded window of output (defaults: 160 lines / 16000 chars, further capped using the
@@ -48,11 +48,15 @@ rejected with structured errors. The default `purpose` for `script_path` is clip
 positions per stream, whereas `[stream:line_no]` labels are per-stream), `matched_line_nos` / `shown_line_nos`
 (per-stream line numbers), `matched`, `total`, `truncated`, `ephemeral`, `answer` (the ephemeral LLM answer text
 in `llm` mode), and optional degradation flags so codemode scripts can consume exact line numbers, answers,
-range summaries, and matcher status directly.
+range summaries, and matcher status directly. `spool-list` likewise declares `outputSchema` and returns
+`structuredContent` with `rows` (`id`, `ec`, `expected_ec`, `purpose`, `stdout_lines`, `stderr_lines`, and optional
+`snippet`, `snippet_stream`, `snippet_line_no`), `count`, `scannedCalls`, `scanCapped`, `scannedLines`, and optional
+degradation flags so codemode scripts can consume list results without parsing the bounded text.
 
 Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
-in an existing Pi session. Use `/spool stats`, `/spool prune [days] [--yes]`, `/spool path`, or
-`/spool help` to inspect and maintain the database.
+in an existing Pi session. Use `/spool stats`, `/spool prune [days|days=N] [--yes]` (default 7 days, must be > 0;
+use `days=1 --yes` for broad cleanup; previews before deleting and protects the current session), `/spool path`,
+or `/spool help` to inspect and maintain the database.
 
 ## Configuration
 

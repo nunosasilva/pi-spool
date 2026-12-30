@@ -50,6 +50,7 @@ const minimalType = {
 	Number: (options) => ({ type: "number", ...options }),
 	Integer: (options) => ({ type: "integer", ...options }),
 	Boolean: (options) => ({ type: "boolean", ...options }),
+	Null: () => ({ type: "null" }),
 	Optional: (schema) => schema,
 	Union: (anyOf) => ({ anyOf }),
 	Literal: (constValue) => ({ type: "literal", const: constValue }),
@@ -763,45 +764,72 @@ test("spool-execute warns about escaped binary bytes and stripped ANSI sequences
 	assert.ok(ansiText.length <= 10 * 1024);
 });
 
-test("/spool prune previews affected calls and requires --yes", async () => {
+test("/spool prune supports days=N and bare days, previews first, and requires --yes", async () => {
 	await fire("session_shutdown");
 	const origPath = process.env.PI_SPOOL_DB_PATH;
 	const pruneDbPath = join(dir, "prune.sqlite");
 	process.env.PI_SPOOL_DB_PATH = pruneDbPath;
 	const seed = new dbModule.ToolCallsDB(pruneDbPath);
+	const daysAgo = (d) => new Date(Date.now() - d * 86400000).toISOString();
 	const old = "20200101_000000_000_aaaaaaaa";
 	const current = "20200101_000000_001_bbbbbbbb";
-	seed.createCall({
-		id: old,
-		pi_session_id: "session-OTHER",
-		cwd: dir,
-		command: "echo old",
-		expected_ec: 0,
-		purpose: "old call",
-		started_at: "2020-01-01T00:00:00.000Z",
-	});
-	seed.createCall({
-		id: current,
-		pi_session_id: "session-A",
-		cwd: dir,
-		command: "echo current",
-		expected_ec: 0,
-		purpose: "current call",
-		started_at: "2020-01-01T00:00:00.000Z",
-	});
+	const tenDays = "20200101_000000_002_cccccccc";
+	const threeDays = "20200101_000000_003_dddddddd";
+	const seedCall = (id, pi_session_id, purpose, started_at) =>
+		seed.createCall({
+			id,
+			pi_session_id,
+			cwd: dir,
+			command: `echo ${purpose}`,
+			expected_ec: 0,
+			purpose,
+			started_at,
+		});
+	seedCall(old, "session-OTHER", "old call", "2020-01-01T00:00:00.000Z");
+	seedCall(current, "session-A", "current call", "2020-01-01T00:00:00.000Z");
+	seedCall(tenDays, "session-OTHER", "ten days old", daysAgo(10));
+	seedCall(threeDays, "session-OTHER", "three days old", daysAgo(3));
 	seed.close();
 
 	const command = commands.get("spool");
-	const previewCtx = makeCtx(env.pi);
-	await command.handler("prune 0", previewCtx.ctx);
+	assert.match(command.description, /prune \[days\|days=N\] \[--yes\]/);
+	const helpCtx = makeCtx(env.pi);
+	await command.handler("help", helpCtx.ctx);
 	assert.ok(
-		previewCtx.notifications.some((n) => n.message.includes("would delete 1 calls") && n.message.includes("--yes")),
-		JSON.stringify(previewCtx.notifications),
+		helpCtx.notifications.some(
+			(n) =>
+				n.message.includes("/spool prune [days|days=N] [--yes]") &&
+				n.message.includes("default 7 days") &&
+				n.message.includes("days must be > 0"),
+		),
+		JSON.stringify(helpCtx.notifications),
 	);
-	const check1 = new dbModule.ToolCallsDB(pruneDbPath);
-	assert.ok(check1.getCall(old), "preview must not delete anything");
-	assert.ok(check1.getCall(current));
-	check1.close();
+
+	// Bare numeric and keyed days=14 previews both disclose the same bounded deletion without mutating.
+	for (const arg of ["prune 14", "prune days=14"]) {
+		const previewCtx = makeCtx(env.pi);
+		await command.handler(arg, previewCtx.ctx);
+		assert.ok(
+			previewCtx.notifications.some(
+				(n) => n.message.includes("would delete 1 calls") && n.message.includes(`${arg} --yes`),
+			),
+			`${arg}: ${JSON.stringify(previewCtx.notifications)}`,
+		);
+		const check = new dbModule.ToolCallsDB(pruneDbPath);
+		assert.ok(check.getCall(old), "preview must not delete anything");
+		assert.ok(check.getCall(tenDays));
+		assert.ok(check.getCall(threeDays));
+		assert.ok(check.getCall(current));
+		check.close();
+	}
+
+	// Default remains 7 days (would delete 2020 and 10-day-old calls, but not 3-day-old).
+	const defaultCtx = makeCtx(env.pi);
+	await command.handler("prune", defaultCtx.ctx);
+	assert.ok(
+		defaultCtx.notifications.some((n) => n.message.includes("would delete 2 calls")),
+		JSON.stringify(defaultCtx.notifications),
+	);
 
 	for (const badArgs of [
 		"prune -1 --yes",
@@ -809,22 +837,56 @@ test("/spool prune previews affected calls and requires --yes", async () => {
 		"prune 30d --yes",
 		"prune --days=30 --yes",
 		"prune 3 5 --yes",
+		"prune 14 days=14 --yes",
+		"prune days=7 7 --yes",
+		"prune days=7 days=14 --yes",
 	]) {
 		const badCtx = makeCtx(env.pi);
 		await command.handler(badArgs, badCtx.ctx);
-		assert.ok(badCtx.notifications.some((n) => n.level === "error" && n.message.includes("Invalid prune argument")), badArgs);
+		assert.ok(
+			badCtx.notifications.some((n) => n.level === "error" && n.message.includes("Invalid prune argument")),
+			badArgs,
+		);
+	}
+	for (const badArgs of ["prune 0 --yes", "prune days=0 --yes", "prune 0.0 --yes", "prune days=0"]) {
+		const badCtx = makeCtx(env.pi);
+		await command.handler(badArgs, badCtx.ctx);
+		assert.ok(
+			badCtx.notifications.some(
+				(n) =>
+					n.level === "error" &&
+					n.message === "Invalid prune days: must be > 0; use days=1 --yes to delete everything older than 1 day",
+			),
+			`${badArgs}: ${JSON.stringify(badCtx.notifications)}`,
+		);
 	}
 	const checkMalformed = new dbModule.ToolCallsDB(pruneDbPath);
-	assert.ok(checkMalformed.getCall(old), "malformed prune args must never delete calls");
+	for (const id of [old, tenDays, threeDays, current]) {
+		assert.ok(checkMalformed.getCall(id), `invalid/conflicting prune args must never delete calls (${id})`);
+	}
 	checkMalformed.close();
 
+	// Keyed days=14 --yes deletes only calls older than 14 days; current session stays protected.
 	const confirmCtx = makeCtx(env.pi);
-	await command.handler("prune 0 --yes", confirmCtx.ctx);
+	await command.handler("prune days=14 --yes", confirmCtx.ctx);
 	assert.ok(confirmCtx.notifications.some((n) => n.message.includes("pruned 1 calls")));
 	const check2 = new dbModule.ToolCallsDB(pruneDbPath);
 	assert.equal(check2.getCall(old), undefined);
+	assert.ok(check2.getCall(tenDays));
+	assert.ok(check2.getCall(threeDays));
 	assert.ok(check2.getCall(current), "current session call must be protected");
 	check2.close();
+
+	// Deliberate broad cleanup with days=1 --yes (positive decimals > 0 are allowed too).
+	const broadCtx = makeCtx(env.pi);
+	await command.handler("prune days=1 --yes", broadCtx.ctx);
+	assert.ok(broadCtx.notifications.some((n) => n.message.includes("pruned 2 calls")));
+	const check3 = new dbModule.ToolCallsDB(pruneDbPath);
+	assert.equal(check3.getCall(tenDays), undefined);
+	assert.equal(check3.getCall(threeDays), undefined);
+	assert.ok(check3.getCall(current), "current session call must never be pruned");
+	check3.close();
+
 	if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
 	else process.env.PI_SPOOL_DB_PATH = origPath;
 	await fire("session_shutdown");

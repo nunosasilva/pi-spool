@@ -38,6 +38,7 @@ const minimalType = {
 	Number: (options) => ({ type: "number", ...options }),
 	Integer: (options) => ({ type: "integer", ...options }),
 	Boolean: (options) => ({ type: "boolean", ...options }),
+	Null: () => ({ type: "null" }),
 	Optional: (schema) => schema,
 	Union: (anyOf) => ({ anyOf }),
 	Literal: (constValue) => ({ type: "literal", const: constValue }),
@@ -1054,9 +1055,93 @@ test("spool-list header discloses degradation flags alongside [scan capped]", as
 		assert.equal(res.details.regexFallback, true);
 		assert.equal(res.details.budgetExceeded, true);
 		assert.equal(res.details.inputTruncated, true);
+		assert.equal(res.structuredContent.scanCapped, true);
+		assert.equal(res.structuredContent.scannedCalls, 3);
+		assert.equal(res.structuredContent.scannedLines, 5000);
+		assert.equal(res.structuredContent.regexFallback, true);
+		assert.equal(res.structuredContent.budgetExceeded, true);
+		assert.equal(res.structuredContent.inputTruncated, true);
 	} finally {
 		dbModule.ToolCallsDB.prototype.listCallsWithMatches = original;
 	}
+});
+
+test("spool-list declares outputSchema and returns structuredContent rows matching text and snippet fields", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "printf 'first STDOUT_CANARY line\\n'; echo 'std ERR_CANARY' >&2",
+		purpose: "ux-list-structured",
+	});
+	const schema = tools.get("spool-list").outputSchema;
+	assert.ok(schema && schema.properties.rows && schema.properties.count && schema.properties.scannedCalls);
+	assert.ok(schema.properties.rows.items.properties.id);
+	assert.ok(schema.properties.rows.items.properties.ec);
+	assert.ok(schema.properties.rows.items.properties.expected_ec);
+	assert.ok(schema.properties.rows.items.properties.purpose);
+	assert.ok(schema.properties.rows.items.properties.stdout_lines);
+	assert.ok(schema.properties.rows.items.properties.stderr_lines);
+	for (const key of ["snippet", "snippet_stream", "snippet_line_no", "scanCapped", "scannedLines", "regexFallback", "budgetExceeded", "inputTruncated"]) {
+		assert.ok(schema.properties[key] ?? schema.properties.rows.items.properties[key], `outputSchema must declare ${key}`);
+	}
+	assert.match(tools.get("spool-list").description, /structuredContent/);
+	assert.ok(tools.get("spool-list").promptGuidelines.some((rule) => /structuredContent/.test(rule)));
+
+	const plain = await callTool("spool-list", { filter: "ux-list-structured" });
+	assert.equal(plain.isError, undefined);
+	const plainTextRow = textOf(plain).split("\n")[1];
+	assert.equal(plainTextRow, `${seeded.details.id} | 0 (exp 0) | 1/1 | ux-list-structured`);
+	assert.equal(plain.structuredContent.count, 1);
+	assert.equal(plain.structuredContent.scannedCalls, plain.details.scannedCalls);
+	assert.equal(plain.structuredContent.scanCapped, undefined);
+	assert.equal(plain.structuredContent.scannedLines, undefined);
+	assert.equal(plain.structuredContent.rows.length, 1);
+	assert.deepEqual(plain.structuredContent.rows[0], {
+		id: seeded.details.id,
+		ec: 0,
+		expected_ec: 0,
+		purpose: "ux-list-structured",
+		stdout_lines: 1,
+		stderr_lines: 1,
+	});
+
+	const matched = await callTool("spool-list", { filter: "ux-list-structured", output_pattern: "CANARY" });
+	assert.equal(matched.isError, undefined);
+	const matchedTextRow = textOf(matched).split("\n")[1];
+	const sRow = matched.structuredContent.rows[0];
+	assert.equal(matchedTextRow, `${matchedTextRow.split(" | match ")[0]} | match [${sRow.snippet_stream}:${sRow.snippet_line_no}] ${sRow.snippet}`);
+	assert.equal(matched.structuredContent.count, 1);
+	assert.equal(matched.structuredContent.scannedCalls, matched.details.scannedCalls);
+	assert.equal(matched.structuredContent.scannedLines, matched.details.scannedLines);
+	assert.equal(matched.structuredContent.scanCapped, matched.details.scanCapped);
+	assert.equal(sRow.id, seeded.details.id);
+	assert.equal(sRow.ec, 0);
+	assert.equal(sRow.expected_ec, 0);
+	assert.equal(sRow.stdout_lines, 1);
+	assert.equal(sRow.stderr_lines, 1);
+	assert.equal(sRow.snippet, "first STDOUT_CANARY line");
+	assert.equal(sRow.snippet_stream, "stdout");
+	assert.equal(sRow.snippet_line_no, 1);
+
+	// Unfinished calls expose null ec (text shows "?") while matching the text row.
+	const unfinishedId = "20260201_000000_099_99999999";
+	const seedDb = new dbModule.ToolCallsDB(dbPath);
+	try {
+		seedDb.createCall({
+			id: unfinishedId,
+			pi_session_id: "session-ux",
+			cwd: dir,
+			command: "echo unfinished",
+			expected_ec: 0,
+			purpose: "ux-list-unfinished",
+			started_at: "2026-02-01T00:00:00.000Z",
+		});
+	} finally {
+		seedDb.close();
+	}
+	const unfinished = await callTool("spool-list", { filter: "ux-list-unfinished" });
+	assert.equal(textOf(unfinished).split("\n")[1], `${unfinishedId} | ? (exp 0) | 0/0 | ux-list-unfinished`);
+	assert.equal(unfinished.structuredContent.rows[0].ec, null);
+	assert.equal(unfinished.structuredContent.rows[0].expected_ec, 0);
+	assert.equal(unfinished.structuredContent.rows[0].snippet, undefined);
 });
 
 test("LLM budget expiry and spool-list degradation stay loudly disclosed within the context cap", async () => {

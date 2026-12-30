@@ -661,6 +661,39 @@ const listParameters = Type.Object({
 	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max rows (default 50, max 200)" })),
 });
 
+/** Machine-readable list result for codemode scripts (Pi passes structuredContent instead of text). */
+const listOutputSchema = Type.Object({
+	rows: Type.Array(
+		Type.Object({
+			id: Type.String({ description: "Call ID" }),
+			ec: Type.Union([Type.Integer(), Type.Null()], {
+				description: "Actual exit code, or null if not recorded",
+			}),
+			expected_ec: Type.Integer({ description: "Expected exit code" }),
+			purpose: Type.String({ description: "Call purpose (or command fallback), clipped to 100 chars" }),
+			stdout_lines: Type.Integer({ description: "Number of stored stdout lines" }),
+			stderr_lines: Type.Integer({ description: "Number of stored stderr lines" }),
+			snippet: Type.Optional(
+				Type.String({ description: "First bounded matching output line (when output_pattern is set)" }),
+			),
+			snippet_stream: Type.Optional(
+				Type.String({ description: "Stream of the matching snippet (stdout or stderr)" }),
+			),
+			snippet_line_no: Type.Optional(
+				Type.Integer({ description: "Per-stream line number of the matching snippet" }),
+			),
+		}),
+		{ description: "Matching call rows in the same order as the bounded text output" },
+	),
+	count: Type.Integer({ description: "Number of returned rows" }),
+	scannedCalls: Type.Integer({ description: "Number of calls scanned" }),
+	scanCapped: Type.Optional(Type.Boolean({ description: "True when the output line scan hit its budget" })),
+	scannedLines: Type.Optional(Type.Integer({ description: "Number of stored lines scanned for output_pattern" })),
+	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
+	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
+	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
+});
+
 const deleteParameters = Type.Object({
 	confirm: Type.Boolean({ description: "Must be true to delete anything" }),
 	id: Type.Optional(
@@ -1315,14 +1348,16 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-list",
 		label: "spool-list (stored calls)",
 		description:
-			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored stdout/stderr output text and show a matching line snippet per call.",
+			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored stdout/stderr output text and show a matching line snippet per call. Also returns typed structuredContent (outputSchema) with rows, snippet fields, counts, and degradation flags for codemode scripts.",
 		promptSnippet:
-			"Find call IDs by purpose/command/date/session/EC, or search stored output text with output_pattern to turn the DB into a searchable memory",
+			"Find call IDs by purpose/command/date/session/EC, or search stored output text with output_pattern; returns typed structuredContent for codemode scripts",
 		promptGuidelines: [
 			"Use spool-list to recover a call ID when you need to query earlier command output with spool-query.",
 			"Pass output_pattern (with optional output_regex) to spool-list to search stored stdout/stderr line text — not purpose/command — and get a bounded matching snippet per call; this turns the DB into a searchable memory.",
+			"Codemode scripts can consume spool-list's typed structuredContent (outputSchema): rows with id, ec, expected_ec, purpose, stdout_lines, stderr_lines, and optional snippet/snippet_stream/snippet_line_no, plus count, scannedCalls, scanCapped, scannedLines, and degradation flags, instead of parsing the bounded text.",
 		],
 		parameters: listParameters,
+		outputSchema: listOutputSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-list", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
@@ -1359,45 +1394,73 @@ export default function (pi: ExtensionAPI) {
 					inputTruncated: matchResult?.inputTruncated,
 				});
 				let snippetBudgetExceeded = false;
-				const rows = calls.map((call) => {
-					const row = [
+				const rows: string[] = [];
+				const structuredRows: Array<{
+					id: string;
+					ec: number | null;
+					expected_ec: number;
+					purpose: string;
+					stdout_lines: number;
+					stderr_lines: number;
+					snippet?: string;
+					snippet_stream?: string;
+					snippet_line_no?: number;
+				}> = [];
+				for (const call of calls) {
+					const purpose = truncate(call.purpose || call.command, 100);
+					const structuredRow: (typeof structuredRows)[number] = {
+						id: call.id,
+						ec: call.actual_ec ?? null,
+						expected_ec: call.expected_ec,
+						purpose,
+						stdout_lines: call.stdout_lines,
+						stderr_lines: call.stderr_lines,
+					};
+					let row = [
 						call.id,
 						`${call.actual_ec ?? "?"} (exp ${call.expected_ec})`,
 						`${call.stdout_lines}/${call.stderr_lines}`,
-						truncate(call.purpose || call.command, 100),
+						purpose,
 					].join(" | ");
-					if (!withOutput) return row;
-					// Bounded per-call stream: stop at the first match instead of scanning all lines.
-					const snippetFlags: DegradationFlags = {};
-					const rawFirst: unknown = db.findFirstMatch(
-						call.id,
-						{
-							pattern: params.output_pattern,
-							regex: params.output_regex,
-						},
-						regexBudget,
-						snippetFlags,
-					);
-					const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
-					if (!isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object") {
-						Object.assign(snippetFlags, rawFirst as DegradationFlags);
+					if (withOutput) {
+						// Bounded per-call stream: stop at the first match instead of scanning all lines.
+						const snippetFlags: DegradationFlags = {};
+						const rawFirst: unknown = db.findFirstMatch(
+							call.id,
+							{
+								pattern: params.output_pattern,
+								regex: params.output_regex,
+							},
+							regexBudget,
+							snippetFlags,
+						);
+						const first = isLineRecord(rawFirst) ? rawFirst : (rawFirst as { line?: LineRecord } | undefined)?.line;
+						if (!isLineRecord(rawFirst) && rawFirst && typeof rawFirst === "object") {
+							Object.assign(snippetFlags, rawFirst as DegradationFlags);
+						}
+						if (snippetFlags.regexFallback) listFlags.regexFallback = true;
+						if (snippetFlags.budgetExceeded) {
+							listFlags.budgetExceeded = true;
+							snippetBudgetExceeded = true;
+						}
+						if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
+						if (first) {
+							const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
+							structuredRow.snippet = snippet;
+							structuredRow.snippet_stream = first.stream;
+							structuredRow.snippet_line_no = first.line_no;
+							row += ` | match [${first.stream}:${first.line_no}] ${snippet}`;
+						}
 					}
-					if (snippetFlags.regexFallback) listFlags.regexFallback = true;
-					if (snippetFlags.budgetExceeded) {
-						listFlags.budgetExceeded = true;
-						snippetBudgetExceeded = true;
-					}
-					if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
-					if (!first) return row;
-					const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
-					return `${row} | match [${first.stream}:${first.line_no}] ${snippet}`;
-				});
+					rows.push(row);
+					structuredRows.push(structuredRow);
+				}
 				const scannedCalls = matchResult ? matchResult.scannedCalls : calls.length;
 				const header =
 					`id | ec | lines (out/err) | purpose [scanned ${scannedCalls} calls]` +
 					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
 					`${snippetBudgetExceeded ? "; partial snippets" : ""}`;
-				return textResult(bounder.boundContext([header, ...rows].join("\n")), {
+				const meta = {
 					count: calls.length,
 					scannedCalls,
 					...(matchResult
@@ -1407,6 +1470,10 @@ export default function (pi: ExtensionAPI) {
 							}
 						: {}),
 					...listFlags,
+				};
+				return textResult(bounder.boundContext([header, ...rows].join("\n")), meta, {
+					rows: structuredRows,
+					...meta,
 				});
 			} catch (err) {
 				return errorResult(bounder.boundContext(`spool-list failed: ${err instanceof Error ? err.message : String(err)}`));
@@ -1590,7 +1657,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("spool", {
-		description: "Inspect pi-spool: stats, prune [days] [--yes], path, help",
+		description: "Inspect pi-spool: stats, prune [days|days=N] [--yes], path, help",
 		handler: async (args, ctx) => {
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			try {
@@ -1604,22 +1671,51 @@ export default function (pi: ExtensionAPI) {
 				} else if (sub === "prune") {
 					const tokens = rest.filter(Boolean);
 					let days = 7;
+					let daysLabel = "7";
 					let hasDays = false;
 					let confirmed = false;
 					let invalid: string | undefined;
+					let invalidDays = false;
+					let duplicateDays: string | undefined;
 					for (const token of tokens) {
 						if (token === "--yes" || token === "-y") {
 							confirmed = true;
-						} else if (/^\d+(\.\d+)?$/.test(token) && !hasDays) {
-							days = Number(token);
-							hasDays = true;
-						} else {
+							continue;
+						}
+						const match = /^(?:days=)?(\d+(?:\.\d+)?)$/.exec(token);
+						if (!match) {
 							invalid = token;
 							break;
 						}
+						if (hasDays) {
+							duplicateDays = token;
+							break;
+						}
+						const parsed = Number(match[1]);
+						if (!Number.isFinite(parsed) || parsed <= 0) {
+							invalidDays = true;
+							break;
+						}
+						days = parsed;
+						daysLabel = token;
+						hasDays = true;
 					}
-					if (invalid !== undefined || !Number.isFinite(days) || days < 0) {
-						ctx.ui.notify(`Invalid prune argument: ${invalid ?? rest[0]}; expected prune [days] [--yes]`, "error");
+					if (duplicateDays !== undefined) {
+						ctx.ui.notify(
+							`Invalid prune argument: ${duplicateDays}; specify days only once (use days=N or a bare number, not both)`,
+							"error",
+						);
+						return;
+					}
+					if (invalidDays) {
+						ctx.ui.notify(
+							"Invalid prune days: must be > 0; use days=1 --yes to delete everything older than 1 day",
+							"error",
+						);
+						return;
+					}
+					if (invalid !== undefined) {
+						ctx.ui.notify(`Invalid prune argument: ${invalid}; expected prune [days|days=N] [--yes]`, "error");
 						return;
 					}
 					if (!config.deleteEnabled) {
@@ -1634,9 +1730,9 @@ export default function (pi: ExtensionAPI) {
 					});
 					if (!confirmed) {
 						ctx.ui.notify(
-							`/spool prune ${days}: would delete ${preview.deleted_calls} calls ` +
+							`/spool prune ${daysLabel}: would delete ${preview.deleted_calls} calls ` +
 								`(${preview.deleted_lines} lines) outside the current session; ` +
-								`run "/spool prune ${days} --yes" to confirm`,
+								`run "/spool prune ${daysLabel} --yes" to confirm`,
 							"info",
 						);
 						return;
@@ -1655,7 +1751,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(config.dbPath, "info");
 				} else {
 					ctx.ui.notify(
-						"/spool stats | /spool prune [days] [--yes] (default 7 days; preview first, current session protected) | /spool path | /spool help",
+						"/spool stats | /spool prune [days|days=N] [--yes] (default 7 days; days must be > 0; preview first, current session protected) | /spool path | /spool help",
 						"info",
 					);
 				}
