@@ -1,7 +1,8 @@
 /** Deterministic line selection and bounded ephemeral LLM querying. */
 import { randomUUID } from "node:crypto";
 import type { ToolCallsConfig } from "./config.ts";
-import type { ToolCallsDB } from "./db.ts";
+import { expectedEcFromSpec, type ToolCallsDB } from "./db.ts";
+import { formatExpectedEc } from "./runner.ts";
 import type {
 	CallRecord,
 	EphemeralQueryRecord,
@@ -315,7 +316,7 @@ export async function queryLlm(
 		`call_id: ${call.id}`,
 		`purpose: ${clipText(call.purpose, PURPOSE_CAP)}`,
 		`command: ${clipText(call.command, COMMAND_CAP)}`,
-		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
+		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec))})`,
 		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 		`lines_provided: ${selected.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} total)`,
 		`selection_policy: ${selectionNote}`,

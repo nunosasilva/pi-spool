@@ -5,7 +5,7 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 | Tool | Purpose |
 |---|---|
 | `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec` (`0`, `"any"`, or a list like `[0,1]` for grep pipelines), `purpose`, optional `cwd`/`timeout_ms`; store every stdout/stderr line in SQLite and return the full output inline for small results (≤8 KiB / 1000 lines) or a compact stub with a call ID and a `next:` pointer for larger ones |
-| `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; clipped results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, and the LLM `answer` text for codemode scripts |
+| `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; clipped sequential results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, and the LLM `answer` text for codemode scripts |
 | `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch (`ec` rows show `exp any`, `exp 0|1`, etc.), **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
 | `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days|days=N] [--yes]` (default 7 days, `days > 0`; previews affected calls first; `--yes` confirms) |
@@ -49,10 +49,16 @@ positions per stream, whereas `[stream:line_no]` labels are per-stream), `matche
 (per-stream line numbers), `matched`, `total`, `truncated`, optional paging fields (`next_offset`, `remaining`,
 `next_start_line`, `next_end_line`), `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), and
 optional degradation flags so codemode scripts can consume exact line numbers, answers, range summaries, and
-matcher status directly. When a deterministic query clips or truncates lines, its policy header appends a short
-`; next: offset=<next_offset> (<remaining> more matched)`, `; next: start_line=<next_start_line>` (single-stream,
-no pattern), or `; next: end_line=<firstShownLine - 1>` (`mode: "tail"`) pointer; compact `spool-execute` stubs
-likewise include `next: spool-query id <id> mode=errors, or start_line=<lastShownLine + 1>` for large outputs.
+matcher status directly. Paging pointers are emitted only for sequential head-to-tail selections (`mode: lines` /
+`head` and `tail`), never for the non-contiguous `around`, `errors`, or `summary` modes (which keep only their
+honest `; truncated` / omission disclosures) and never for text-only line clipping. For `lines` / `head`, clipped
+results append `; next: offset=<next_offset> (<remaining> more matched)`, plus optional `; start_line=<lastShownLine + 1>`
+(single-stream contiguous, no pattern); `start_line`/`end_line` filters prefer `next_start_line` and omit `next_offset`.
+When a regex or scan cap stopped the scan, the header appends `; more lines may remain (scan capped/budget exceeded)`
+without numeric paging fields. `mode: "tail"` emits only `; next: end_line=<firstShownLine - 1> (use mode lines)` for
+a follow-up `mode: lines` query (no `next_offset`/`remaining`). Compact `spool-execute` stubs include
+`next: spool-query id <id> mode=errors, or start_line=<lastShownLine + 1>` for large outputs, deriving
+`lastShownLine` from the last `[stdout:N]` / `[stderr:N]` line actually rendered after context bounding.
 Small inline results use only a short hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.`), while compact stubs and deterministic `spool-query` results keep the full query menu.
 When stderr contains a shell parse error, `spool-execute` adds
 `Note: shell syntax error; use script_path with write for multi-line or complex commands.`

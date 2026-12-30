@@ -712,3 +712,36 @@ test("queryLlm propagates getLines degradation flags into result, selectionNote,
 	assert.equal(clean.inputTruncated, undefined);
 	assert.equal(clean.selectionNote, "all 1 stored lines provided");
 });
+
+test("queryLlm prompt metadata renders the full expected_ec_spec, not the legacy numeric fallback", async () => {
+	const contents = [];
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (_model, context) => {
+				contents.push(context.messages[0].content);
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	for (const { spec, expected } of [
+		{ spec: "[0,1]", expected: "(expected 0|1)" },
+		{ spec: "any", expected: "(expected any)" },
+		{ spec: "7", expected: "(expected 7)" },
+		{ spec: null, expected: "(expected 0)" },
+	]) {
+		await queryLlm(ctx, db, {
+			call: makeCall({ expected_ec: 0, expected_ec_spec: spec }),
+			question: "Summarize",
+			config: makeConfig(),
+		});
+		assert.ok(contents.at(-1).includes(`exit_code: 1 ${expected}`), `expected ${expected} in prompt metadata`);
+	}
+	assert.doesNotMatch(contents[0], /\(expected 0\)/);
+	assert.doesNotMatch(contents[1], /\(expected 0\)/);
+});

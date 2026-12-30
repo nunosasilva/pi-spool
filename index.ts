@@ -428,51 +428,81 @@ function bodyGroupsForMode(
 }
 
 interface PagingMeta {
-	next_offset: number;
-	remaining: number;
+	next_offset?: number;
+	remaining?: number;
 	next_start_line?: number;
 	next_end_line?: number;
 	clause: string;
 }
 
-/** Compute a concrete follow-up query pointer when a deterministic result was clipped or truncated. */
+/** Last per-stream line number actually present in rendered `[stream:line_no]` text. */
+function lastRenderedLineNo(text: string): number | undefined {
+	let last: number | undefined;
+	for (const match of text.matchAll(/^\[(?:stdout|stderr):(\d+)\]/gm)) {
+		last = Number(match[1]);
+	}
+	return last;
+}
+
+/** Compute a follow-up pointer ONLY when the rendered selection is sequential head-to-tail. */
 function computePaging(
 	params: {
 		offset?: number;
 		pattern?: string;
 		stream?: "stdout" | "stderr" | "both";
+		start_line?: number;
+		end_line?: number;
 	},
 	mode: string,
 	result: LineQueryResult,
 	rendered: BudgetRender,
 ): PagingMeta | undefined {
-	const clipped = rendered.omitted > 0 || result.truncated || rendered.lineClipped;
-	if (!clipped || rendered.shown.length === 0) return undefined;
-	const next_offset = (params.offset ?? 0) + rendered.shown.length;
-	const remaining = Math.max(0, result.matched_count - next_offset);
-	const singleStream = params.stream === "stdout" || params.stream === "stderr";
-	let next_start_line: number | undefined;
-	let next_end_line: number | undefined;
-	let clause: string;
+	// around/errors/summary select non-contiguously (and reject offset); keep their
+	// honest `; truncated` / omission disclosures without a sequential paging pointer.
+	if (mode === "around" || mode === "errors" || mode === "summary") return undefined;
+	// Text-only clipping omits no lines, so it must not produce a false paging pointer.
+	if (rendered.lineClipped || rendered.shown.length === 0) return undefined;
+	if (rendered.omitted === 0 && !result.truncated) return undefined;
+
+	const { scanCapped, budgetExceeded } = result as LineQueryResult & { scanCapped?: boolean };
+	const capped = Boolean(scanCapped || budgetExceeded);
 	if (mode === "tail") {
 		const firstShownLine = rendered.shown[0].line_no;
-		if (firstShownLine > 1) {
-			next_end_line = firstShownLine - 1;
-			clause = `; next: end_line=${next_end_line}`;
-		} else {
-			clause = `; next: offset=${next_offset} (${remaining} more matched)`;
-		}
-	} else if (!params.pattern && singleStream) {
-		next_start_line = (rendered.shown.at(-1)?.line_no ?? 0) + 1;
-		clause = `; next: start_line=${next_start_line}`;
-	} else {
-		clause = `; next: offset=${next_offset} (${remaining} more matched)`;
+		return firstShownLine > 1
+			? {
+					next_end_line: firstShownLine - 1,
+					clause: `; next: end_line=${firstShownLine - 1} (use mode lines)`,
+				}
+			: undefined;
 	}
+	if (capped) {
+		// matched_count is only a lower bound when the DB scan stopped early; no exact remaining.
+		return { clause: "; more lines may remain (scan capped/budget exceeded)" };
+	}
+
+	const singleStream = params.stream === "stdout" || params.stream === "stderr";
+	const contiguous = rendered.shown.every(
+		(line, i) => i === 0 || line.line_no === rendered.shown[i - 1].line_no + 1,
+	);
+	const lastShownLine = rendered.shown.at(-1)?.line_no;
+	const next_start_line = !params.pattern && singleStream && contiguous && lastShownLine !== undefined
+		? lastShownLine + 1
+		: undefined;
+	if (params.start_line !== undefined || params.end_line !== undefined) {
+		// offset is relative to the filtered slice, so prefer an absolute start_line pointer.
+		return next_start_line !== undefined
+			? { next_start_line, clause: `; next: start_line=${next_start_line}` }
+			: undefined;
+	}
+	const next_offset = (params.offset ?? 0) + rendered.shown.length;
+	const remaining = Math.max(0, result.matched_count - next_offset);
+	if (remaining <= 0) return undefined;
+	const clause = `; next: offset=${next_offset} (${remaining} more matched)` +
+		(next_start_line !== undefined ? `; start_line=${next_start_line}` : "");
 	return {
 		next_offset,
 		remaining,
 		...(next_start_line !== undefined ? { next_start_line } : {}),
-		...(next_end_line !== undefined ? { next_end_line } : {}),
 		clause,
 	};
 }
@@ -680,16 +710,16 @@ const queryOutputSchema = Type.Object({
 	total: Type.Integer({ description: "Total stored lines" }),
 	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
 	next_offset: Type.Optional(
-		Type.Integer({ description: "Suggested offset for the next spool-query call when results were clipped or truncated" }),
+		Type.Integer({ description: "Suggested offset for the next sequential (mode lines/head) spool-query call" }),
 	),
 	remaining: Type.Optional(
-		Type.Integer({ description: "Approximate number of matched lines after next_offset" }),
+		Type.Integer({ description: "Number of matched lines after next_offset in sequential modes" }),
 	),
 	next_start_line: Type.Optional(
-		Type.Integer({ description: "Suggested start_line for the next single-stream query (when no pattern was used)" }),
+		Type.Integer({ description: "Suggested start_line for the next single-stream sequential query (no pattern)" }),
 	),
 	next_end_line: Type.Optional(
-		Type.Integer({ description: "Suggested end_line for the next tail query (earlier lines before the first shown line)" }),
+		Type.Integer({ description: "Suggested end_line for the next `mode: lines` query (earlier lines before the first shown tail line)" }),
 	),
 	lineRanges: Type.Optional(
 		Type.Object(
@@ -1041,7 +1071,7 @@ export default function (pi: ExtensionAPI) {
 			"For multi-line scripts, use write to create a script file and pass script_path to spool-execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
 			"Always pass expected_ec to spool-execute (default 0): use 1 for simple grep/rg or shell test/[ checks where no match is normal, \"any\" when any exit code is acceptable, or an array like [0,1] for pipelines where several exit codes are valid (0 = match, 1 = no match, >1 = error) to avoid a spurious MISMATCH.",
 			"Include a short purpose with spool-execute so the call is easy to find later with spool-list.",
-			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped results to page through the rest.",
+			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page through the rest.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
@@ -1191,20 +1221,16 @@ export default function (pi: ExtensionAPI) {
 					if (outPreview) parts.push(`preview stdout (first ${preview}):\n${outPreview}`);
 					if (errPreview) parts.push(`preview stderr (first ${preview}):\n${errPreview}`);
 					if (errAdditionalLines.length > 0) {
-						parts.push(
-							`preview stderr (additional last ${errAdditionalLines.length}):\n${bounder.boundFormattedLines(errAdditionalLines)}`,
-						);
+						const errAdditional = bounder.boundFormattedLines(errAdditionalLines);
+						if (errAdditional) {
+							parts.push(`preview stderr (additional last ${errAdditionalLines.length}):\n${errAdditional}`);
+						}
 					}
 					if (outAdditionalLines.length > 0) {
-						parts.push(
-							`preview stdout (additional last ${outAdditionalLines.length}):\n${bounder.boundFormattedLines(outAdditionalLines)}`,
-						);
-					}
-					const lastShownLine = outPreviewLines.at(-1)?.line_no ?? errPreviewLines.at(-1)?.line_no;
-					if (lastShownLine !== undefined) {
-						parts.push(
-							`next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`,
-						);
+						const outAdditional = bounder.boundFormattedLines(outAdditionalLines);
+						if (outAdditional) {
+							parts.push(`preview stdout (additional last ${outAdditionalLines.length}):\n${outAdditional}`);
+						}
 					}
 					parts.push(stubHint(run.id));
 				}
@@ -1248,6 +1274,21 @@ export default function (pi: ExtensionAPI) {
 					...(run.binaryDetected ? { binaryDetected: true } : {}),
 					...(run.ansiStripped ? { ansiStripped: true } : {}),
 				};
+				// Derive the stub pointer from the actually rendered preview text (after the
+				// bounder), never from raw DB rows, so clipped-out lines are never skipped.
+				const hint = stubHint(run.id);
+				const hintIndex = parts.indexOf(hint);
+				if (hintIndex >= 0) {
+					const delivered = bounder.boundContextDetailed(parts.filter(Boolean).join("\n")).text;
+					const lastShownLine = lastRenderedLineNo(delivered);
+					if (lastShownLine !== undefined) {
+						parts.splice(
+							hintIndex,
+							0,
+							`next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`,
+						);
+					}
+				}
 				const finalText = dbErrorMessage !== undefined
 					? `${parts.filter(Boolean).join("\n")}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
 					: parts.filter(Boolean).join("\n");
@@ -1405,8 +1446,8 @@ export default function (pi: ExtensionAPI) {
 				);
 				const pagingFields = paging
 					? {
-							next_offset: paging.next_offset,
-							remaining: paging.remaining,
+							...(paging.next_offset !== undefined ? { next_offset: paging.next_offset } : {}),
+							...(paging.remaining !== undefined ? { remaining: paging.remaining } : {}),
 							...(paging.next_start_line !== undefined ? { next_start_line: paging.next_start_line } : {}),
 							...(paging.next_end_line !== undefined ? { next_end_line: paging.next_end_line } : {}),
 						}

@@ -854,12 +854,15 @@ test("spool-query mode summary states its selection policy and char-clipped disc
 	const header = text.split("\n")[1];
 	assert.match(
 		header,
-		/^showing \d+ of 31 matched lines \(31 total\); summary selection: stderr\/error-like lines prioritized plus stdout head\/tail, bounded by \d+ lines \/ 8192 chars; line text clipped to 8192 chars; truncated; next: offset=\d+ \(\d+ more matched\)$/,
+		/^showing \d+ of 31 matched lines \(31 total\); summary selection: stderr\/error-like lines prioritized plus stdout head\/tail, bounded by \d+ lines \/ 8192 chars; line text clipped to 8192 chars; truncated$/,
 	);
 	assert.equal((text.match(/line text clipped to \d+ chars/g) ?? []).length, 1, "clip disclosure must not repeat");
+	assert.equal(text.includes("; next:"), false, "non-contiguous summary mode must not emit a paging pointer");
 	assert.ok(text.includes("FATAL startup"), "error-like lines must be prioritized");
 	assert.equal(summary.details.truncated, true);
 	assert.equal(summary.details.displayClipped, false, "char clipping happened in selection, not display");
+	assert.equal(summary.details.next_offset, undefined);
+	assert.equal(summary.structuredContent.next_offset, undefined);
 
 	// Under a tighter cap the summary header also discloses display clipping without duplicating notes.
 	const mediumSeed = await callTool("spool-execute", {
@@ -1285,8 +1288,9 @@ test("display-clipped spool-query results stay bounded and include a matching ne
 	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 60 });
 	const singleText = textOf(singleStream);
 	assertBoundedResult(singleText);
-	assert.match(singleText, new RegExp(`; next: start_line=${numberedLines(singleText).length + 1}`));
-	assert.equal(singleStream.details.next_start_line, numberedLines(singleText).length + 1);
+	const singleShown = numberedLines(singleText).length;
+	assert.match(singleText, new RegExp(`; next: offset=${singleShown} \\(${60 - singleShown} more matched\\); start_line=${singleShown + 1}`));
+	assert.equal(singleStream.details.next_start_line, singleShown + 1);
 	assert.equal(singleStream.structuredContent.next_start_line, singleStream.details.next_start_line);
 });
 
@@ -1296,6 +1300,31 @@ test("compact stub advertises the next: pointer within the context cap", async (
 	assertBoundedResult(text);
 	assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} mode=errors, or start_line=6`));
 	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), true);
+});
+
+test("compact stub next: pointer follows the rendered preview, not raw DB lines", async () => {
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	await fire("session_shutdown");
+	try {
+		const stub = await callTool("spool-execute", {
+			command: 'node -e \'for (let i=1;i<=8;i++) console.log("row"+i+" "+"x".repeat(1200))\'',
+			purpose: "ux-stub-clipped-preview-pointer",
+		});
+		const text = textOf(stub);
+		assertBoundedResult(text);
+		assert.equal(stub.details.inline, false);
+		assert.match(text, /\[stdout:1\] row1/);
+		assert.equal(text.includes("[stdout:2]"), false, "second preview line was clipped by the bounder");
+		assert.match(
+			text,
+			new RegExp(`next: spool-query id ${stub.details.id} mode=errors, or start_line=2`),
+			"pointer must continue from the last rendered line (1), not raw preview line 5",
+		);
+		assert.match(text, /… \[result clipped\]/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
 });
 
 test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, and WAL durability", () => {
@@ -1319,4 +1348,9 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 	assert.match(contract, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
 	assert.match(readme, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
 	assert.match(readme, /exp any/);
+	for (const [label, doc] of [["CONTRACT.md", contract], ["README.md", readme]]) {
+		assert.match(doc, /more lines may remain \(scan capped\/budget exceeded\)/, `${label} should document capped-scan disclosure`);
+		assert.match(doc, /end_line=<[^>]+> \(use mode lines\)/, `${label} should document tail pointer mode`);
+		assert.match(doc, /non-contiguous/, `${label} should document restricted paging modes`);
+	}
 });

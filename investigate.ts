@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import type { Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ToolCallsConfig } from "./config.ts";
-import { createRegexBudget, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
+import { createRegexBudget, expectedEcFromSpec, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
+import { formatExpectedEc } from "./runner.ts";
 import type { CallRecord, EphemeralQueryRecord, LineRecord } from "./types.ts";
 
 /** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
@@ -406,7 +407,7 @@ export async function investigate(
 		`call_id: ${call.id}`,
 		`purpose: ${clipText(call.purpose ?? "", PURPOSE_CAP)}`,
 		`command: ${clipText(call.command ?? "", COMMAND_CAP)}`,
-		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
+		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec))})`,
 		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 	];
 	if (args.stream) metadata.push(`default_stream: ${args.stream} (read_lines may override)`);

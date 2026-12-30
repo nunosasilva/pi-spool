@@ -1403,6 +1403,27 @@ test("regex budget expiry returns loudly disclosed partial results in spool-quer
 	}
 });
 
+test("sequential paging omits exact remaining when the regex budget expires mid-scan", async () => {
+	const seeded = await callTool("spool-execute", { command: "seq 1 5", purpose: "paging-budget-cap" });
+	const id = seeded.details.id;
+	const realNow = Date.now;
+	let ticks = 0;
+	// Budget created at tick 1; one matcher check succeeds at tick 2; tick 3 expires the budget.
+	Date.now = () => realNow() + (++ticks > 2 ? 1000 : 0);
+	try {
+		const out = await callTool("spool-query", { id, mode: "lines", pattern: "^[0-9]$", limit: 5 });
+		assert.equal(out.details.budgetExceeded, true);
+		assert.match(textOf(out), /; more lines may remain \(scan capped\/budget exceeded\)/);
+		assert.equal(textOf(out).includes("; next: offset="), false);
+		for (const key of ["next_offset", "remaining", "next_start_line", "next_end_line"]) {
+			assert.equal(out.details[key], undefined, `details.${key} must be omitted under a scan cap`);
+			assert.equal(out.structuredContent[key], undefined, `structuredContent.${key} must be omitted under a scan cap`);
+		}
+	} finally {
+		Date.now = realNow;
+	}
+});
+
 test("regex modes test full 64 KiB lines without a 2048-char input cap", async () => {
 	const seeded = await callTool("spool-execute", {
 		command: 'node -e \'process.stdout.write("a".repeat(65000) + "TAILCANARY\\n")\'',
@@ -1872,6 +1893,11 @@ test("spool-query clipped results advertise next_offset, remaining, start_line, 
 		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
 		assert.equal(schema.required.includes(key), false, `${key} must be optional`);
 	}
+	assert.match(
+		schema.properties.next_end_line.description,
+		/mode: lines/,
+		"next_end_line must point to a mode: lines query (end_line is rejected with mode: tail)",
+	);
 
 	const limited = await callTool("spool-query", { id, limit: 3 });
 	const limitedText = textOf(limited);
@@ -1896,7 +1922,7 @@ test("spool-query clipped results advertise next_offset, remaining, start_line, 
 	assert.equal(pattern.details.next_start_line, undefined);
 
 	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 3 });
-	assert.match(textOf(singleStream), /; next: start_line=4/);
+	assert.match(textOf(singleStream), /; next: offset=3 \(7 more matched\); start_line=4/);
 	assert.equal(singleStream.details.next_offset, 3);
 	assert.equal(singleStream.details.remaining, 7);
 	assert.equal(singleStream.details.next_start_line, 4);
@@ -1905,10 +1931,21 @@ test("spool-query clipped results advertise next_offset, remaining, start_line, 
 	assert.match(textOf(nextPage), /\[stdout:4\] 4/);
 	assert.match(textOf(nextPage), /\[stdout:6\] 6/);
 
+	// start_line/end_line slices prefer next_start_line because offset is slice-relative.
+	const sliced = await callTool("spool-query", { id, stream: "stdout", start_line: 2, end_line: 10, limit: 3 });
+	assert.match(textOf(sliced), /; next: start_line=5/);
+	assert.equal(sliced.details.next_start_line, 5);
+	assert.equal(sliced.details.next_offset, undefined);
+	assert.equal(sliced.details.remaining, undefined);
+	assert.equal(sliced.structuredContent.next_offset, undefined);
+	assert.equal(sliced.structuredContent.remaining, undefined);
+
 	const tail = await callTool("spool-query", { id, mode: "tail", limit: 3 });
-	assert.match(textOf(tail), /; next: end_line=7/);
-	assert.equal(tail.details.next_offset, 3);
-	assert.equal(tail.details.remaining, 7);
+	assert.match(textOf(tail), /; next: end_line=7 \(use mode lines\)/);
+	assert.equal(tail.details.next_offset, undefined);
+	assert.equal(tail.details.remaining, undefined);
+	assert.equal(tail.structuredContent.next_offset, undefined);
+	assert.equal(tail.structuredContent.remaining, undefined);
 	assert.equal(tail.details.next_end_line, 7);
 	assert.equal(tail.structuredContent.next_end_line, 7);
 	const earlier = await callTool("spool-query", { id, start_line: 1, end_line: 7 });
@@ -1920,6 +1957,39 @@ test("spool-query clipped results advertise next_offset, remaining, start_line, 
 	assert.equal(textOf(complete).includes("; next:"), false);
 	assert.equal(complete.details.next_offset, undefined);
 	assert.equal(complete.structuredContent.remaining, undefined);
+});
+
+test("non-contiguous spool-query modes emit no paging pointer when clipped", async () => {
+	const seeded = await callTool("spool-execute", { command: "seq 1 40", purpose: "non-contiguous-paging" });
+	const id = seeded.details.id;
+	for (const args of [
+		{ id, mode: "around", pattern: "^[0-9]$", around: 2, limit: 5 },
+		{ id, mode: "errors", limit: 5 },
+		{ id, mode: "summary", limit: 5 },
+	]) {
+		const out = await callTool("spool-query", args);
+		const text = textOf(out);
+		assert.equal(text.includes("; next:"), false, `${args.mode} clipped result must not emit a next: pointer`);
+		assert.match(text, /; truncated/, `${args.mode} must keep its honest ; truncated disclosure`);
+		for (const key of ["next_offset", "remaining", "next_start_line", "next_end_line"]) {
+			assert.equal(out.details[key], undefined, `${args.mode} details.${key} must be absent`);
+			assert.equal(out.structuredContent[key], undefined, `${args.mode} structuredContent.${key} must be absent`);
+		}
+	}
+});
+
+test("text-only line clipping produces no paging pointer", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "node -e 'console.log(\"x\".repeat(9000))'",
+		purpose: "text-only-clip-paging",
+	});
+	const out = await callTool("spool-query", { id: seeded.details.id, limit: 1 });
+	const text = textOf(out);
+	assert.match(text, /; line text clipped to 8192 chars/);
+	assert.equal(text.includes("; next:"), false, "char-only clipping omitted no lines");
+	assert.equal(out.details.next_offset, undefined);
+	assert.equal(out.details.remaining, undefined);
+	assert.equal(out.structuredContent.next_offset, undefined);
 });
 
 test("spool-execute compact stub points to spool-query with the next start_line", async () => {

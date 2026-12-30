@@ -1085,3 +1085,28 @@ test("long stored lines stay identified in read_lines even with a tiny main boun
 		cleanupDir(dir);
 	}
 });
+
+test("investigate initial prompt renders the full expected_ec_spec, not the legacy numeric fallback", async () => {
+	const { db, dir } = setupDb(["line 1"], []);
+	try {
+		for (const spec of ["[0,1]", "any", "7", null]) {
+			db.db.prepare("UPDATE calls SET expected_ec = 0, expected_ec_spec = ? WHERE id = ?").run(spec, CALL_ID);
+			const call = db.getCall(CALL_ID);
+			const registry = makeRegistry([{ content: [textBlock("ok")] }]);
+			await investigate(
+				{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+				{ call, question: "Summarize" },
+			);
+			const expected = spec === "[0,1]" ? "(expected 0|1)"
+				: spec === "any" ? "(expected any)"
+					: spec === "7" ? "(expected 7)" : "(expected 0)";
+			assert.ok(
+				registry.calls[0].messagesSnapshot[0].content.includes(`exit_code: 1 ${expected}`),
+				`expected ${expected} in investigate metadata`,
+			);
+		}
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

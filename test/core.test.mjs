@@ -381,6 +381,43 @@ test("db: idempotent migration adds expected_ec_spec to an existing legacy DB", 
 	}
 });
 
+test("db: migration backfills NULL expected_ec_spec on nonzero rows when the column already exists", (t) => {
+	const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+	const dir = withTemp(t);
+	const dbPath = join(dir, "partial-migration.sqlite");
+	const zeroId = "20260101_000000_000_zero0000";
+	const legacyNonzeroId = "20260101_000000_001_legacy07";
+	const listId = "20260101_000000_002_list0101";
+	const explicitNonzeroId = "20260101_000000_003_list7126";
+	const anyId = "20260101_000000_004_any00000";
+
+	const seed = new ToolCallsDB(dbPath);
+	seed.createCall(callRec(zeroId, { started_at: "2026-01-01T00:00:00.000Z" }));
+	seed.createCall(callRec(legacyNonzeroId, { expected_ec: 7, started_at: "2026-01-01T00:00:01.000Z" }));
+	seed.createCall(callRec(listId, { expected_ec: [0, 1], started_at: "2026-01-01T00:00:02.000Z" }));
+	seed.createCall(callRec(explicitNonzeroId, { expected_ec: [7, 126], started_at: "2026-01-01T00:00:03.000Z" }));
+	seed.createCall(callRec(anyId, { expected_ec: "any", started_at: "2026-01-01T00:00:04.000Z" }));
+	seed.close();
+
+	// Simulate a crash between ALTER TABLE and the backfill UPDATE (or a concurrent process
+	// that already added the column): column present, legacy nonzero rows still NULL.
+	const raw = new DatabaseSync(dbPath);
+	raw.prepare("UPDATE calls SET expected_ec_spec = NULL WHERE id = ?").run(legacyNonzeroId);
+	raw.close();
+
+	for (let pass = 0; pass < 2; pass++) {
+		const migrated = new ToolCallsDB(dbPath);
+		assert.equal(migrated.getCall(zeroId).expected_ec_spec, null);
+		assert.equal(migrated.getCall(legacyNonzeroId).expected_ec, 7);
+		assert.equal(migrated.getCall(legacyNonzeroId).expected_ec_spec, "7");
+		assert.deepEqual(expectedEcFromSpec(migrated.getCall(legacyNonzeroId).expected_ec_spec), 7);
+		assert.equal(migrated.getCall(listId).expected_ec_spec, "[0,1]");
+		assert.equal(migrated.getCall(explicitNonzeroId).expected_ec_spec, "[7,126]");
+		assert.equal(migrated.getCall(anyId).expected_ec_spec, "any");
+		migrated.close();
+	}
+});
+
 test("db: exact match and unique vs ambiguous prefix resolution", (t) => {
 	const { database } = newDB(t);
 	const ids = [

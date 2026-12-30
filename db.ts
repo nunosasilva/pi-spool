@@ -284,10 +284,26 @@ export class ToolCallsDB {
 
 	/** Idempotently add expected_ec_spec to legacy calls tables and backfill non-zero numeric expectations. */
 	private migrateCalls(): void {
-		const columns = this.db.prepare("PRAGMA table_info(calls)").all() as Array<{ name: string }>;
-		if (columns.some((col) => col.name === "expected_ec_spec")) return;
-		this.db.exec("ALTER TABLE calls ADD COLUMN expected_ec_spec TEXT");
-		this.db.exec("UPDATE calls SET expected_ec_spec = CAST(expected_ec AS TEXT) WHERE expected_ec != 0");
+		// IMMEDIATE serializes schema check, ALTER TABLE, and backfill across concurrent processes.
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			const columns = this.db.prepare("PRAGMA table_info(calls)").all() as Array<{ name: string }>;
+			if (!columns.some((col) => col.name === "expected_ec_spec")) {
+				this.db.exec("ALTER TABLE calls ADD COLUMN expected_ec_spec TEXT");
+			}
+			// Always backfill rows left NULL by a crash between ALTER and UPDATE in an older version.
+			this.db.exec(
+				"UPDATE calls SET expected_ec_spec = CAST(expected_ec AS TEXT) WHERE expected_ec != 0 AND expected_ec_spec IS NULL",
+			);
+			this.db.exec("COMMIT");
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK");
+			} catch {
+				// Ignore rollback failures.
+			}
+			throw error;
+		}
 	}
 
 	createCall(rec: NewCallRecord): void {
