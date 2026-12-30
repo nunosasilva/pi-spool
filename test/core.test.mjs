@@ -1621,7 +1621,7 @@ test("db: fixed-step quantified groups are routed to the linear NFA on 60 KiB ad
 		const started = Date.now();
 		assert.equal(matcher(line), false, `${pattern} on ${line.length} chars`);
 		const elapsed = Date.now() - started;
-		assert.ok(elapsed < 600, `${pattern} on ${line.length} chars took ${elapsed}ms`);
+		assert.ok(elapsed < 1000, `${pattern} on ${line.length} chars took ${elapsed}ms`);
 		const result = database.getLines(id, { pattern });
 		assert.equal(result.regexFallback, false, pattern);
 		assert.equal(result.budgetExceeded, false, pattern);

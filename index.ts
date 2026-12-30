@@ -1473,28 +1473,28 @@ export default function (pi: ExtensionAPI) {
 			question: Type.String({ description: "Question for the ephemeral LLM to answer from stored lines" }),
 			stream: Type.Optional(
 				Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
-					description: "Constrain every read_lines call to one stream (default both)",
+					description: "Default stream for read_lines (default both); the ephemeral model may override it to broaden its search",
 				}),
 			),
 			pattern: Type.Optional(
 				Type.String({
 					description:
-						"Force this regex/substring prefilter on every read_lines call (max 500 chars; regex by default, or literal substring when regex is false)",
+						"Default regex/substring filter for read_lines (max 500 chars; regex by default, or literal substring when regex is false); the ephemeral model may change it to follow new clues",
 				}),
 			),
 			regex: Type.Optional(
 				Type.Boolean({
-					description: "Force regex or literal substring interpretation of the initial pattern on read_lines (false forces literal substring)",
+					description: "Default regex vs literal substring interpretation of the initial pattern (false forces literal substring)",
 				}),
 			),
 			max_turns: Type.Optional(
-				Type.Integer({ minimum: 1, maximum: 8, description: "Max ephemeral LLM turns (default 4, max 8)" }),
+				Type.Integer({ minimum: 1, maximum: 16, description: "Max ephemeral LLM turns (default 6, max 16)" }),
 			),
 			max_lines_per_turn: Type.Optional(
 				Type.Integer({
 					minimum: 1,
-					maximum: 200,
-					description: "Per-turn cumulative budget of lines provided by read_lines (default 100, max 200)",
+					maximum: 1000,
+					description: "Per-turn cumulative budget of lines provided by read_lines (default 300, max 1000)",
 				}),
 			),
 		}),

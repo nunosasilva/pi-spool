@@ -1723,13 +1723,14 @@ test("spool-investigate discloses line text clipping in main-context text", asyn
 	assert.match(textOf(result), /; line text clipped/);
 });
 
-test("spool-investigate rejects oversized patterns and describes read_lines constraints", () => {
+test("spool-investigate describes read_lines defaults and relaxed caps", () => {
 	const invProps = tools.get("spool-investigate").parameters.properties;
-	assert.match(invProps.stream.description, /Constrain every read_lines call/);
-	assert.match(invProps.pattern.description, /Force this regex\/substring prefilter on every read_lines call/);
+	assert.match(invProps.stream.description, /Default stream for read_lines.*may override/);
+	assert.match(invProps.pattern.description, /Default regex\/substring filter.*may change/);
 	assert.match(invProps.pattern.description, /max 500 chars/);
-	assert.match(invProps.regex.description, /Force regex or literal substring/);
-	assert.match(invProps.max_lines_per_turn.description, /Per-turn cumulative budget/);
+	assert.match(invProps.regex.description, /Default regex vs literal substring/);
+	assert.match(invProps.max_lines_per_turn.description, /default 300, max 1000/);
+	assert.match(invProps.max_turns.description, /default 6, max 16/);
 
 	const queryProps = tools.get("spool-query").outputSchema.properties;
 	const stdoutRange = queryProps.lineRanges.properties.streams.properties.stdout.properties;

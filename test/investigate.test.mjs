@@ -633,9 +633,8 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: registry.defaultModel,
+				model: { ...registry.defaultModel, contextWindow: 1000 },
 				modelRegistry: registry,
-				maxContextChars: 600,
 			},
 			{ call, question: "Char budget" },
 		);
@@ -649,7 +648,8 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 		assert.equal(results[2].isError, true);
 		assert.match(results[2].content[0].text, /read_lines budget exhausted for this turn/);
 		const totalChars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
-		assert.ok(totalChars <= 600, `cumulative tool result chars stay within budget (got ${totalChars})`);
+		const turnBudget = Math.max(320, Math.floor(Math.floor(1000 * 1.25) / 6));
+		assert.ok(totalChars <= turnBudget, `cumulative tool result chars stay within budget (got ${totalChars})`);
 		const deliveredLines = results
 			.filter((r) => !r.isError)
 			.flatMap((r) => r.content[0].text.split("\n").filter((l) => l.startsWith("[stdout:")).length)
@@ -665,7 +665,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 	}
 });
 
-test("initial stream, pattern, and regex args constrain every read_lines call and oversized patterns throw", async () => {
+test("initial stream, pattern, and regex are defaults that read_lines may override; oversized initial patterns throw", async () => {
 	const { db, dir, call } = setupDb(["failure stdout", "other stdout"], ["failure detail", "other stderr"]);
 	const filters = [];
 	const rawGetLines = db.getLines.bind(db);
@@ -692,14 +692,15 @@ test("initial stream, pattern, and regex args constrain every read_lines call an
 			{ call, question: "Find failure", stream: "stderr", pattern: "failure", regex: false },
 		);
 		assert.equal(filters.length, 1);
-		assert.equal(filters[0].stream, "stderr");
-		assert.equal(filters[0].pattern, "failure");
-		assert.equal(filters[0].regex, false);
+		// Model-supplied read_lines args override the initial defaults, enabling multi-hop search.
+		assert.equal(filters[0].stream, "both");
+		assert.equal(filters[0].pattern, "stdout");
+		assert.equal(filters[0].regex, true);
 		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
-		assert.ok(toolResult.content[0].text.includes("[stderr:1] failure detail"));
-		assert.ok(!toolResult.content[0].text.includes("[stdout:"));
-		assert.equal(result.structuredContent.lines_provided, 1);
-		assert.deepEqual(result.structuredContent.ranges_shown, ["stderr:1-1"]);
+		assert.ok(toolResult.content[0].text.includes("[stdout:1] failure stdout"));
+		assert.ok(!toolResult.content[0].text.includes("[stderr:"));
+		assert.equal(result.structuredContent.lines_provided, 2);
+		assert.deepEqual(result.structuredContent.ranges_shown, ["stdout:1-2"]);
 		assert.equal(result.text, "Only stderr failure.");
 
 		const badArgs = makeRegistry([{ content: [textBlock("unreachable")] }]);
@@ -817,9 +818,8 @@ test("cumulative char budget is divided across turns and disclosed in the read_l
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: registry.defaultModel,
+				model: { ...registry.defaultModel, contextWindow: Math.round(totalBudget / 1.25) },
 				modelRegistry: registry,
-				maxContextChars: totalBudget,
 			},
 			{ call, question: "Cumulative", maxTurns },
 		);

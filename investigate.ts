@@ -95,13 +95,15 @@ export interface InvestigateResult {
 const COMMAND_CAP = 1000;
 const PURPOSE_CAP = 300;
 const QUESTION_CAP = 1000;
-const DEFAULT_MAX_TURNS = 4;
-const MAX_TURNS_CAP = 8;
-const DEFAULT_MAX_LINES_PER_TURN = 100;
-const MAX_LINES_PER_TURN_CAP = 200;
-const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 4;
-const MAX_TOOL_CALLS_PER_TURN_CAP = 8;
-const TOOL_RESULT_CHARS = 8192;
+const DEFAULT_MAX_TURNS = 6;
+const MAX_TURNS_CAP = 16;
+const DEFAULT_MAX_LINES_PER_TURN = 300;
+const MAX_LINES_PER_TURN_CAP = 1000;
+const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 6;
+const MAX_TOOL_CALLS_PER_TURN_CAP = 12;
+// Cumulative all-turns ephemeral transcript budget: independent of the main-session
+// maxContextChars (which bounds only the returned stub), still derived from contextWindow.
+const TOOL_RESULT_CHARS = 32 * 1024;
 const TOOL_RESULT_MARGIN = 16;
 const HEADER_RESERVE = 220;
 const MIN_TOOL_BODY_CHARS = 64;
@@ -142,26 +144,13 @@ function clamp(value: number | undefined, fallback: number, cap: number): number
 	return Math.min(cap, Math.max(1, Math.floor(value)));
 }
 
-/** Derive the cumulative (all-turns) tool-result char budget from explicit config, the bounder, and contextWindow. */
+/**
+ * Derive the cumulative (all-turns) ephemeral tool-result char budget from contextWindow.
+ * This is intentionally independent of the main-session maxContextChars bounder, which only
+ * limits the stub returned to the main session; small-context models still get a tighter cap.
+ */
 function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): number {
 	let budget = TOOL_RESULT_CHARS;
-	if (
-		typeof deps.maxContextChars === "number" &&
-		Number.isFinite(deps.maxContextChars) &&
-		deps.maxContextChars > 0
-	) {
-		budget = Math.min(TOOL_RESULT_CHARS, Math.floor(deps.maxContextChars));
-	} else {
-		// Probe the bounder with many short lines to discover its effective total cap.
-		try {
-			const probe = deps.boundContext("x\n".repeat(12000));
-			if (typeof probe === "string" && probe.length > 0) {
-				budget = Math.min(TOOL_RESULT_CHARS, probe.length);
-			}
-		} catch {
-			// A custom bounder that cannot be probed keeps the default cap.
-		}
-	}
 	const contextWindow = model?.contextWindow ?? deps.model?.contextWindow;
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
 		budget = Math.min(budget, Math.floor(contextWindow * 0.5 * 2.5));
@@ -279,7 +268,7 @@ function buildToolDescription(
 	return (
 		"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
 		"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
-		"Initial stream/pattern/regex constraints are enforced on every call. " +
+		"Initial stream/pattern/regex are defaults; read_lines may broaden or override them. " +
 		`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${turnCharBudget} characters across all results; ask for smaller ranges when truncated.`
 	);
 }
@@ -387,9 +376,9 @@ export async function investigate(
 		`exit_code: ${call.actual_ec ?? "unknown"} (expected ${call.expected_ec})`,
 		`stored_lines: stdout ${call.stdout_lines}, stderr ${call.stderr_lines}`,
 	];
-	if (args.stream) metadata.push(`stream_filter: ${args.stream}`);
-	if (args.pattern) metadata.push(`pattern_filter: ${clipText(args.pattern, 200)}`);
-	if (args.regex !== undefined) metadata.push(`regex_filter: ${args.regex}`);
+	if (args.stream) metadata.push(`default_stream: ${args.stream} (read_lines may override)`);
+	if (args.pattern) metadata.push(`default_pattern: ${clipText(args.pattern, 200)} (read_lines may override)`);
+	if (args.regex !== undefined) metadata.push(`default_regex: ${args.regex} (read_lines may override)`);
 	if (call.truncated) metadata.push("output_capped: true");
 	metadata.push(`question: ${clipText(question, QUESTION_CAP)}`);
 	const initialContent = metadata.join("\n");
@@ -536,12 +525,11 @@ export async function investigate(
 				const params = parseToolArgs(tc?.arguments);
 				const startLine = params.start_line;
 				const endLine = params.end_line;
-				const stream =
-					args.stream === "stdout" || args.stream === "stderr"
-						? args.stream
-						: (params.stream ?? args.stream);
-				const pattern = args.pattern ? args.pattern : params.pattern;
-				const regex = args.pattern ? args.regex : (params.regex ?? args.regex);
+				// Initial stream/pattern/regex are defaults for the ephemeral model, not hard
+				// constraints: it may broaden or change them to follow multi-hop clues.
+				const stream = params.stream ?? args.stream;
+				const pattern = params.pattern ?? args.pattern;
+				const regex = params.regex ?? args.regex;
 				const requestedLimit = params.limit;
 				const invalid: string[] = [];
 				if (startLine !== undefined && !isPositiveInt(startLine)) invalid.push("start_line");
