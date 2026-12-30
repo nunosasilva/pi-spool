@@ -93,7 +93,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
       scanning at most 5000 lines per call (`DEFAULT_OUTPUT_MAX_LINES_PER_CALL`); returns `undefined` when
       there is no pattern, no match within the cap, or the shared regex budget expired (never throws on
       budget expiry). Honors `stream`, `start_line`, `end_line`, `pattern`, and `regex`; ignores `limit`,
-      `offset`, and `tail`. Uses `budget` when supplied (otherwise a fresh 300ms budget). Optional `out`
+      `offset`, and `tail`. Uses `budget ?? filter?.regex_budget` when supplied (otherwise a fresh 300ms budget). Optional `out`
       receives `regexFallback` (matcher degradation) and `budgetExceeded` (true when the regex budget
       aborted the scan), initialized to `false` at entry. Used for `spool-list` snippets so each returned call
       costs O(1) lines in the common case.
