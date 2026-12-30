@@ -39,6 +39,7 @@ const MAX_STRUCTURED_LINE_NOS = 200;
 const MAX_LIST_MATCH_SNIPPET_CHARS = 120;
 const MAX_SCRIPT_FILE_BYTES = 1024 * 1024;
 const MAX_SCRIPT_PURPOSE_CHARS = 120;
+const MAX_STDIN_BYTES = 5 * 1024 * 1024;
 const DEFAULT_TAIL_LINES = 2;
 const DEFAULT_TAIL_CHARS = 256;
 /** Outputs this small do not need the full query menu even when output_lines suppresses line text. */
@@ -268,6 +269,15 @@ function errorResult(text: string, details?: Record<string, unknown>) {
 
 function truncate(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** Clip stdin text at `maxBytes` without splitting a UTF-8 character. */
+function clipStdinUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return { text, truncated: false };
+	let end = maxBytes;
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+	return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
 /** Dedupe line numbers for structuredContent (no stream tag in a plain number array). */
@@ -818,6 +828,17 @@ const executeParameters = Type.Object({
 	timeout_ms: Type.Optional(
 		Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS, description: "Override timeout in milliseconds (max 600000)" }),
 	),
+	stdin_from: Type.Optional(
+		Type.String({
+			description: "Call ID/unique prefix (or 'last') whose stored output becomes stdin for this command; default stdout stream",
+		}),
+	),
+	stdin_stream: Type.Optional(
+		Type.Union(
+			[Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")],
+			{ description: "Stream to feed from stdin_from (default stdout)" },
+		),
+	),
 	output_lines: Type.Optional(
 		Type.Union(
 			[Type.Integer({ minimum: 0 }), Type.Literal("all")],
@@ -1353,6 +1374,59 @@ export default function (pi: ExtensionAPI) {
 					realScript = canonicalScript;
 				}
 				const commandText = hasScript ? `[script:${resolvedScript}]` : params.command!;
+				const stdinStream = params.stdin_stream ?? "stdout";
+				let stdinText: string | undefined;
+				let stdinFromId: string | undefined;
+				let stdinTruncated = false;
+				let stdinSourceTruncated = false;
+				const stdinNotes: string[] = [];
+				if (params.stdin_from !== undefined) {
+					let source;
+					if (params.stdin_from === "last") {
+						const latest = db.listCalls({ session_id: sessionIdOf(ctx), limit: 1 })[0];
+						if (!latest || latest.ended_at === null) {
+							return errorResult(
+								bounder.boundContext("stdin_from: 'last' has no completed call in the current session"),
+								{ stdinFrom: "last", reason: "no_completed_calls" },
+							);
+						}
+						source = latest;
+					} else {
+						try {
+							source = db.getCall(params.stdin_from);
+						} catch (err) {
+							const message = err instanceof Error ? err.message : String(err);
+							return errorResult(bounder.boundContext(`stdin_from failed: ${message}`), {
+								stdinFrom: params.stdin_from,
+								reason: message.includes("Ambiguous") ? "ambiguous" : "invalid_id",
+							});
+						}
+						if (!source) {
+							return errorResult(
+								bounder.boundContext(`stdin_from call not found: ${params.stdin_from}`),
+								{ stdinFrom: params.stdin_from, reason: "not_found" },
+							);
+						}
+					}
+					const sourceLines = db.getLines(source.id, { stream: stdinStream }).lines;
+					const reconstructed = sourceLines.length > 0
+						? `${sourceLines.map((line) => line.text).join("\n")}\n`
+						: "";
+					const clipped = clipStdinUtf8(reconstructed, MAX_STDIN_BYTES);
+					stdinText = clipped.text;
+					stdinFromId = source.id;
+					stdinTruncated = clipped.truncated;
+					stdinSourceTruncated = source.truncated === 1;
+					stdinNotes.push(
+						"Note: stdin reconstructed from sanitized stored lines (ANSI stripped; NUL and invalid UTF-8 escaped during capture).",
+					);
+					if (stdinTruncated) {
+						stdinNotes.push("Note: stdin input capped at 5 MiB; remaining lines omitted.");
+					}
+					if (stdinSourceTruncated) {
+						stdinNotes.push("Note: stdin source capture was capped; input may be incomplete.");
+					}
+				}
 				const settings = ctx.getSettings?.();
 				const run = await runCommand({
 					db,
@@ -1360,13 +1434,16 @@ export default function (pi: ExtensionAPI) {
 					command: commandText,
 					shellConfig: resolveShellConfig(settings?.shellPath, settings?.shellCommandPrefix),
 					...(realScript !== undefined ? { scriptPath: realScript } : {}),
+					...(stdinText !== undefined ? { stdinText } : {}),
 					cwd: realCwd ?? runCwd,
 					piSessionId: sessionIdOf(ctx),
 					expectedEc,
 					purpose: params.purpose ??
-						(hasScript
-							? truncate(`script: ${params.script_path}`, MAX_SCRIPT_PURPOSE_CHARS)
-							: truncate(commandText, 120)),
+						(stdinFromId !== undefined
+							? truncate(`stdin from ${stdinFromId}: ${commandText}`, 120)
+							: hasScript
+								? truncate(`script: ${params.script_path}`, MAX_SCRIPT_PURPOSE_CHARS)
+								: truncate(commandText, 120)),
 					timeoutMs: Math.min(params.timeout_ms ?? config.timeoutMs, MAX_TIMEOUT_MS),
 					maxBytesPerStream: config.maxBytesPerStream,
 					maxLinesPerStream: config.maxLinesPerStream,
@@ -1389,7 +1466,7 @@ export default function (pi: ExtensionAPI) {
 				const stderrSample = db.getLines(id, { stream: "stderr", limit: 50 }).lines
 					.map((line) => line.text)
 					.join("\n");
-				const notes = executeNotes(run, commandText, stderrSample);
+				const notes = [...executeNotes(run, commandText, stderrSample), ...stdinNotes];
 				let inlineOutput = false;
 				let outputLinesMeta: { outputLines: number; outputLinesLimited: boolean } | undefined;
 				let allNoteIndex = -1;
@@ -1547,6 +1624,14 @@ export default function (pi: ExtensionAPI) {
 						: {}),
 					...(run.binaryDetected ? { binaryDetected: true } : {}),
 					...(run.ansiStripped ? { ansiStripped: true } : {}),
+					...(stdinFromId !== undefined
+						? {
+								stdinFrom: stdinFromId,
+								stdinStream,
+								...(stdinTruncated ? { stdinTruncated: true } : {}),
+								...(stdinSourceTruncated ? { stdinSourceTruncated: true } : {}),
+							}
+						: {}),
 				};
 				return dbErrorMessage !== undefined
 					? errorResult(finalText, { ...details, dbError: dbErrorMessage })

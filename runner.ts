@@ -283,6 +283,10 @@ export function resolveShellConfig(shellPath?: string, commandPrefix?: string): 
 }
 
 export async function runCommand(opts: RunCommandOptions): Promise<RunCommandResultWithExtras> {
+	const shellConfig = opts.shellConfig ?? resolveShellConfig();
+	if (opts.stdinText !== undefined && shellConfig.commandTransport === "stdin") {
+		throw new Error("stdinText cannot be combined with stdin commandTransport");
+	}
 	const startedMs = Date.now();
 	opts.db.createCall({
 		id: opts.id,
@@ -499,7 +503,6 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			}
 		};
 
-		const shellConfig = opts.shellConfig ?? resolveShellConfig();
 		const resolvedCommand = shellConfig.commandPrefix
 			? `${shellConfig.commandPrefix}\n${opts.command}`
 			: opts.command;
@@ -534,7 +537,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				cwd: opts.cwd,
 				env: spawnEnv,
 				detached: true,
-				stdio: [transport === "stdin" ? "pipe" : "ignore", "pipe", "pipe"],
+				stdio: [transport === "stdin" || opts.stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
 			});
 		} catch (error) {
 			spawnError = error instanceof Error ? error : new Error(String(error));
@@ -546,6 +549,14 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			// Shells like `bash -s` read the command from stdin; ignore EPIPE if it exits early.
 			child.stdin?.on("error", () => {});
 			child.stdin?.end(resolvedCommand);
+		} else if (opts.stdinText !== undefined) {
+			// The child may close stdin early (e.g. `head -1`); EPIPE is not a command failure.
+			child.stdin?.on("error", () => {});
+			try {
+				child.stdin?.end(opts.stdinText, "utf8");
+			} catch {
+				// Ignore synchronous EPIPE/destroyed-stream errors from a fast-exiting child.
+			}
 		}
 
 		batchTimer = setInterval(flushBatch, BATCH_MS);

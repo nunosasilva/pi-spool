@@ -4,7 +4,7 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 
 | Tool | Purpose |
 |---|---|
-| `spool-execute` | Run a shell command in the working directory with `command` **or** `script_path` (script file confined inside `cwd` after symlinks, ≤1 MiB, ideal with `write` for multi-line scripts), honoring Pi's Bash settings (`shellPath`, `shellCommandPrefix`); usually pass only `command`: small outputs return directly, large ones return a short tail (last 2 lines / ≤256 chars, with a `next:` pointer to earlier lines and a call ID) while captured output stays in SQLite; `output_lines` (`0`, positive `N`, or `"all"`) overrides returned line text, and `expected_ec` defaults to `0` (`"any"` or `[0,1]` when multiple exit codes are acceptable) |
+| `spool-execute` | Run a shell command in the working directory with `command` **or** `script_path` (script file confined inside `cwd` after symlinks, ≤1 MiB, ideal with `write` for multi-line scripts), honoring Pi's Bash settings (`shellPath`, `shellCommandPrefix`); usually pass only `command`: small outputs return directly, large ones return a short tail (last 2 lines / ≤256 chars, with a `next:` pointer to earlier lines and a call ID) while captured output stays in SQLite; `output_lines` (`0`, positive `N`, or `"all"`) overrides returned line text, `stdin_from` (call ID/prefix or `"last"`) + `stdin_stream` (`stdout` | `stderr` | `both`) pipe stored output into a new command without rerunning it or loading the output into context, and `expected_ec` defaults to `0` (`"any"` or `[0,1]` when multiple exit codes are acceptable) |
 | `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`, `count`, `exists`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; `count` / `exists` give cheap deterministic answers (`count: <N> matching lines (of <total> stored)` or `exists: true|false (<N> matching lines)`) without loading matching lines into context; clipped sequential results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, `count` / `exists`, and the LLM `answer` text for codemode scripts |
 | `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, repeated identical `read_lines` calls are deduplicated (canonical effective filter, `duplicateReads` disclosed), `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch (`ec` rows show `exp any`, `exp 0|1`, etc.), **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
@@ -93,6 +93,22 @@ When stderr contains a shell parse error, `spool-execute` adds
 `expected_ec` defaults to `0` and also accepts `"any"` (accept any exit code) or a non-empty array of allowed
 codes such as `[0,1]` for grep/rg pipelines where `1` means no match; headers and `spool-list` rows display the
 specifier (`any`, `0|1`, `0`).
+
+`stdin_from` pipes stored output from an earlier `spool-execute` call straight into a new command's stdin,
+without rerunning the original command or loading its output into context:
+
+```
+spool-execute { command: "grep '\\.ts$' | cut -d/ -f1 | sort | uniq -c", stdin_from: "<id>" }
+```
+
+`stdin_from` takes a call ID, unique prefix, or `"last"` (latest completed call in the current session);
+`stdin_stream` selects `"stdout"` (default), `"stderr"`, or `"both"` (arrival order). Input is reconstructed
+from the **sanitized stored lines** — ANSI/OSC sequences were stripped and NUL/invalid UTF-8 bytes escaped
+during capture — so the piped text is not byte-identical to the original process output when such bytes
+occurred. Reconstruction is capped at 5 MiB (with a disclosure if clipped), and if the source call's own
+capture was capped (`truncated`), the result explicitly warns `Note: stdin source capture was capped; input
+may be incomplete.` `details.stdinFrom` and `details.stdinStream` record the resolved source and stream.
+`stdin_from` is incompatible with Pi's `stdin` `commandTransport` and returns a structured error in that case.
 
 By default `spool-execute` puts only a short tail into main context — at most the last 2 stored lines
 with line text capped at 256 chars total (`; tail text clipped to 256 chars` when clipped, with `… [clip]`

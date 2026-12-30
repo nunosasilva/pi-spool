@@ -181,6 +181,8 @@ export interface RunCommandOptions {
   maxBytesPerStream: number;
   maxLinesPerStream: number;
   scriptPath?: string;
+  /** Text written to child stdin (UTF-8); implies stdin pipe and conflicts with stdin commandTransport. */
+  stdinText?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   /** Shell + args (and optional commandPrefix) used to spawn; defaults to resolveShellConfig(). */
