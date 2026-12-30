@@ -311,9 +311,12 @@ test("spool-execute default tail stays short and bounded by line count, char cap
 	assert.equal(capped.details.truncated, true);
 	assert.equal(capped.details.inline, false);
 	assert.equal(capped.details.outputLines, 2);
-	assert.match(textOf(capped), /; truncated/);
-	assert.match(textOf(capped), /showing last 2 of 3 lines \(default tail\); full output in SQLite/);
-	assert.equal(textOf(capped).includes("full output included inline"), false);
+	const cappedText = textOf(capped);
+	assert.match(cappedText, /; truncated/);
+	assert.match(cappedText, /showing last 2 of 3 lines \(default tail\); captured output in SQLite \(capture was capped during recording\)/);
+	assert.match(cappedText, new RegExp(`Hint: captured output in SQLite as ${capped.details.id} \\(capture was capped during recording\\); call spool-query for filters/question\\.`));
+	assert.equal(cappedText.includes("full output in SQLite"), false);
+	assert.equal(cappedText.includes("full output included inline"), false);
 });
 
 test("spool-execute EC mismatch keeps default tail and adds empty-stderr and pipeline filter notes", async () => {

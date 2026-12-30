@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { config as configMod, db as dbMod, findJiti, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
 
 const { createJiti } = createRequire(import.meta.url)(findJiti());
@@ -2371,4 +2373,121 @@ test("runner: shellConfig commandPrefix is prepended in command mode but not scr
 	}));
 	assert.equal(script.actualEc, 0);
 	assert.deepEqual(database.getLines(script.id).lines.map((l) => l.text), ["unset"]);
+});
+
+test("runner: commandTransport env passes command via PI_BASH_COMMAND without appending args", async (t) => {
+	const { database, dir } = newDB(t);
+	const argLog = join(dir, "env-args.txt");
+	const wrapper = join(dir, "env-shell.sh");
+	writeFileSync(wrapper, [
+		"#!/bin/bash",
+		`printf '%s\\n' "$@" >> "${argLog}"`,
+		': "${PI_BASH_COMMAND?missing PI_BASH_COMMAND}"',
+		'eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"',
+		"",
+	].join("\n"));
+	chmodSync(wrapper, 0o755);
+	const shellConfig = {
+		shell: wrapper,
+		args: ["-c", "pi-env-runner"],
+		commandTransport: "env",
+		commandPrefix: "export PI_SPOOL_ENV_PREFIX=from-env",
+	};
+	const result = await runCommand(runOpts(database, dir, {
+		command: 'printf "%s\\n" "$PI_SPOOL_ENV_PREFIX" "${PI_BASH_COMMAND-unset}"',
+		shellConfig,
+		env: { ...process.env, ARG_LOG: argLog },
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.deepEqual(database.getLines(result.id).lines.map((l) => l.text), ["from-env", "unset"]);
+	assert.deepEqual(readFileSync(argLog, "utf8").trimEnd().split("\n"), ["-c", "pi-env-runner"]);
+});
+
+test("runner: commandTransport stdin writes command to shell stdin and ignores EPIPE", async (t) => {
+	const { database, dir } = newDB(t);
+	const argLog = join(dir, "stdin-args.txt");
+	const wrapper = join(dir, "stdin-shell.sh");
+	writeFileSync(wrapper, [
+		"#!/bin/bash",
+		`printf '%s\\n' "$@" >> "${argLog}"`,
+		'exec /bin/bash "$@"',
+		"",
+	].join("\n"));
+	chmodSync(wrapper, 0o755);
+	const shellConfig = {
+		shell: wrapper,
+		args: ["-s"],
+		commandTransport: "stdin",
+		commandPrefix: "export PI_SPOOL_STDIN_PREFIX=from-stdin",
+	};
+	const result = await runCommand(runOpts(database, dir, {
+		command: 'printf "%s\\n" "$PI_SPOOL_STDIN_PREFIX"',
+		shellConfig,
+		env: { ...process.env, ARG_LOG: argLog },
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.deepEqual(database.getLines(result.id).lines.map((l) => l.text), ["from-stdin"]);
+	assert.deepEqual(readFileSync(argLog, "utf8").trimEnd().split("\n"), ["-s"]);
+
+	// A shell that exits before reading stdin must not produce an unhandled EPIPE error.
+	const early = await runCommand(runOpts(database, dir, {
+		command: "x=".repeat(200_000),
+		shellConfig: { shell: "/bin/bash", args: ["-c", "printf 'early\\n'"], commandTransport: "stdin" },
+	}));
+	assert.equal(early.actualEc, 0);
+	assert.deepEqual(database.getLines(early.id).lines.map((l) => l.text), ["early"]);
+});
+
+test("runner: resolveShellConfig normalizes shellPath (~ and file://) and preserves commandTransport", async (t) => {
+	const dir = withTemp(t, "pi-spool-shellpath-");
+	const shellDir = join(dir, "bin");
+	mkdirSync(shellDir, { recursive: true });
+	const script = join(shellDir, "custom-bash.sh");
+	writeFileSync(script, '#!/bin/bash\nexec /bin/bash "$@"\n');
+	chmodSync(script, 0o755);
+
+	const previousHome = process.env.HOME;
+	process.env.HOME = dir;
+	try {
+		const tilde = resolveShellConfig("~/bin/custom-bash.sh", "export PI_SPOOL_TILDE=1");
+		assert.equal(tilde.shell, script);
+		assert.equal(tilde.commandPrefix, "export PI_SPOOL_TILDE=1");
+		const fileUrl = resolveShellConfig(pathToFileURL(script).href);
+		assert.equal(fileUrl.shell, script);
+
+		const { database } = newDB(t);
+		for (const shellConfig of [tilde, fileUrl]) {
+			const res = await runCommand(runOpts(database, dir, {
+				command: 'printf "%s\\n" "${PI_SPOOL_TILDE-unset}"',
+				shellConfig,
+			}));
+			assert.equal(res.actualEc, 0);
+			assert.deepEqual(database.getLines(res.id).lines.map((l) => l.text), [shellConfig.commandPrefix ? "1" : "unset"]);
+		}
+
+		// Pi's getShellConfig must receive the normalized path and its commandTransport must survive.
+		const seen = [];
+		const isolatedJiti = createJiti(import.meta.url, {
+			interopDefault: true,
+			moduleCache: false,
+			virtualModules: {
+				"@earendil-works/pi-coding-agent": {
+					getShellConfig: (shellPath) => {
+						seen.push(shellPath);
+						return { shell: shellPath, args: ["-c", "runner"], commandTransport: "env" };
+					},
+				},
+			},
+		});
+		const { resolveShellConfig: isolatedResolve } = await isolatedJiti.import("../runner.ts");
+		const tildeCfg = isolatedResolve("~/bin/custom-bash.sh");
+		assert.equal(tildeCfg.commandTransport, "env");
+		const urlCfg = isolatedResolve(pathToFileURL(script).href, "source setup.sh");
+		assert.equal(urlCfg.commandTransport, "env");
+		assert.equal(urlCfg.commandPrefix, "source setup.sh");
+		assert.deepEqual(seen, [script, script]);
+	} finally {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+	}
 });

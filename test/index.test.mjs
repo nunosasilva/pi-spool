@@ -2473,7 +2473,8 @@ test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes 
 		assert.ok(plainText.length <= 2048, "clipped all result stays within the context cap");
 		assert.match(plainText, /output clipped to context cap/);
 		assert.match(plainText, /… \[result clipped\]/);
-		assert.match(plainText, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+		assert.match(plainText, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.equal(plainText.includes("full output above"), false, "clipped all result must not claim full output above");
 		assert.equal(plainText.includes("next: spool-query"), false, "all-mode shrink adds no preview pointer");
 		assert.equal(plain.details.inline, false);
 		assert.equal(plain.details.outputLines, numberedLines(plainText).length);
@@ -2491,7 +2492,8 @@ test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes 
 			assert.ok(text.length <= 2048);
 			assert.match(text, /output clipped to context cap/);
 			assert.match(text, /… \[result clipped\]/);
-			assert.match(text, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+			assert.match(text, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+			assert.equal(text.includes("full output above"), false);
 			assert.match(text, /Note: final pipeline stage is grep/);
 			assert.match(text, /dbError: dbError: d/);
 			assert.equal(text.includes("next: spool-query"), false);
@@ -2639,6 +2641,53 @@ test('spool-execute output_lines: "all" never claims full output inline when cap
 		assert.equal(text.includes("full output in SQLite"), false);
 		assert.match(text, /captured output included inline; stored output was capped during capture; SQLite ID/);
 		assert.match(text, /Hint: captured output above \(SQLite copy was capped\)/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_LINES;
+		await fire("session_shutdown");
+	}
+});
+
+test('clipped output_lines: "all" hint contradicts clipping (PI_SPOOL_MAX_CONTEXT_CHARS=1200, seq 1 300)', async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "1200";
+	try {
+		const res = await callTool("spool-execute", { command: "seq 1 300", output_lines: "all" });
+		const text = textOf(res);
+		assert.equal(res.isError, undefined);
+		assert.equal(res.details.inline, false);
+		assert.equal(res.details.truncated, false, "capture was complete; only display clipping occurred");
+		assert.match(text, /output clipped to context cap/);
+		assert.match(text, /… \[result clipped\]/);
+		assert.match(text, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.equal(text.includes("full output above"), false, "clipped all result must never claim full output above");
+		const stored = await callTool("spool-query", { id: res.details.id, limit: 1, offset: 299 });
+		assert.deepEqual(numberedLines(textOf(stored)), ["[stdout:300] 300"]);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("capture-truncated default-tail, output_lines: N, and output_lines: 0 results never claim full output in SQLite", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_LINES = "12";
+	try {
+		const capturedNote = "captured output in SQLite \\(capture was capped during recording\\)";
+		const defaultTail = await callTool("spool-execute", { command: "seq 1 100" });
+		assert.equal(defaultTail.details.truncated, true);
+		assert.match(textOf(defaultTail), new RegExp(`showing last 2 of 12 lines \\(default tail\\); ${capturedNote}`));
+		assert.match(textOf(defaultTail), new RegExp(`Hint: captured output in SQLite as ${defaultTail.details.id} \\(capture was capped during recording\\); call spool-query`));
+		assert.equal(textOf(defaultTail).includes("full output in SQLite"), false);
+
+		const limited = await callTool("spool-execute", { command: "seq 1 100", output_lines: 3 });
+		assert.equal(limited.details.truncated, true);
+		assert.match(textOf(limited), new RegExp(`showing last 3 of 12 lines \\(output_lines=3\\); ${capturedNote}`));
+		assert.equal(textOf(limited).includes("full output in SQLite"), false);
+
+		const none = await callTool("spool-execute", { command: "seq 1 100", output_lines: 0 });
+		assert.equal(none.details.truncated, true);
+		assert.match(textOf(none), new RegExp(`showing last 0 of 12 lines \\(output_lines=0\\); ${capturedNote}`));
+		assert.equal(textOf(none).includes("full output in SQLite"), false);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_LINES;
 		await fire("session_shutdown");

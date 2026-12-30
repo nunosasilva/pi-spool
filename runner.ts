@@ -1,9 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
-import { constants as osConstants } from "node:os";
+import { join as joinPath, resolve as resolvePath } from "node:path";
+import { constants as osConstants, homedir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import type { ExpectedEc, LineInput, RunCommandOptions, RunCommandResult, StreamName } from "./types.ts";
 
 const BATCH_LINES = 100;
@@ -202,12 +203,17 @@ export function generateCallId(now = new Date()): string {
 	return `${stamp}_${hex}`;
 }
 
-/** Shell + args used to spawn a command, plus Pi's optional command prefix. */
+/** Shell + args used to spawn a command, plus Pi's optional command prefix and transport. */
 export interface ShellConfigLike {
 	shell: string;
 	args: string[];
 	commandPrefix?: string;
+	/** How the command reaches the shell; defaults to argv (command appended to args). */
+	commandTransport?: "env" | "stdin";
 }
+
+/** Environment variable Pi's Git Bash wrapper reads when `commandTransport === "env"`. */
+const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
 
 function loadPiGetShellConfig(): ((shellPath?: string) => ShellConfigLike) | undefined {
 	try {
@@ -241,14 +247,38 @@ function fallbackShellConfig(shellPath?: string): ShellConfigLike {
 	return { shell: "sh", args: ["-c"] };
 }
 
+/** Match Pi's `SettingsManager.getShellPath()` normalization (`~` and `file://` URLs). */
+function normalizeShellPath(shellPath: string): string {
+	let normalized = shellPath;
+	const home = homedir();
+	if (normalized === "~") normalized = home;
+	else if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
+		normalized = joinPath(home, normalized.slice(2));
+	}
+	if (/^file:\/\//.test(normalized)) {
+		try {
+			normalized = fileURLToPath(normalized);
+		} catch {
+			// Leave invalid file:// URLs untouched so getShellConfig reports "Custom shell path not found".
+		}
+	}
+	return normalized;
+}
+
 /**
  * Resolve Pi's shell configuration (Bash by default on Unix), optionally adding a command prefix.
  * Delegates to `getShellConfig(shellPath)` from `@earendil-works/pi-coding-agent` when available.
+ * Normalizes `shellPath` the same way `SettingsManager.getShellPath()` does (`~`, `file://`).
  */
 export function resolveShellConfig(shellPath?: string, commandPrefix?: string): ShellConfigLike {
+	const normalizedPath = shellPath ? normalizeShellPath(shellPath) : shellPath;
 	const getShellConfig = loadPiGetShellConfig();
-	const resolved = getShellConfig ? getShellConfig(shellPath) : fallbackShellConfig(shellPath);
-	const base: ShellConfigLike = { shell: resolved.shell, args: [...resolved.args] };
+	const resolved = getShellConfig ? getShellConfig(normalizedPath) : fallbackShellConfig(normalizedPath);
+	const base: ShellConfigLike = {
+		shell: resolved.shell,
+		args: [...resolved.args],
+		...(resolved.commandTransport ? { commandTransport: resolved.commandTransport } : {}),
+	};
 	return commandPrefix ? { ...base, commandPrefix } : base;
 }
 
@@ -473,9 +503,17 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		const resolvedCommand = shellConfig.commandPrefix
 			? `${shellConfig.commandPrefix}\n${opts.command}`
 			: opts.command;
+		// Pi's getShellConfig uses "env" for Windows Git Bash (command in PI_BASH_COMMAND, handled by
+		// its WINDOWS_ENV_COMMAND_RUNNER arg which unsets the var itself) and "stdin" for legacy WSL.
+		const transport = opts.scriptPath === undefined ? shellConfig.commandTransport ?? "argv" : "argv";
 		const spawnArgs = opts.scriptPath !== undefined
 			? [opts.scriptPath]
-			: [...shellConfig.args, resolvedCommand];
+			: transport === "argv"
+				? [...shellConfig.args, resolvedCommand]
+				: [...shellConfig.args];
+		const spawnEnv = transport === "env"
+			? { ...(opts.env ?? process.env), [SHELL_COMMAND_ENV_VAR]: resolvedCommand }
+			: opts.env ?? process.env;
 		if (opts.scriptPath !== undefined) {
 			// Validate up front so a missing/unreadable script produces the same EC -1 spawn-error line
 			// as an ENOENT on spawn, rather than relying on the shell's stderr wording.
@@ -494,15 +532,20 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		try {
 			child = spawn(shellConfig.shell, spawnArgs, {
 				cwd: opts.cwd,
-				env: opts.env ?? process.env,
+				env: spawnEnv,
 				detached: true,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: [transport === "stdin" ? "pipe" : "ignore", "pipe", "pipe"],
 			});
 		} catch (error) {
 			spawnError = error instanceof Error ? error : new Error(String(error));
 			emitLine("stderr", `[spawn error] ${spawnError.message}`, true);
 			finish(-1);
 			return;
+		}
+		if (transport === "stdin") {
+			// Shells like `bash -s` read the command from stdin; ignore EPIPE if it exits early.
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(resolvedCommand);
 		}
 
 		batchTimer = setInterval(flushBatch, BATCH_MS);

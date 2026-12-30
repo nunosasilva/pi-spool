@@ -283,11 +283,17 @@ const inlineNote = (id: string, truncated: boolean, clipped: boolean): string =>
 	: clipped
 		? `(output_lines=all; output clipped to context cap; full output in SQLite as ID ${id})`
 		: `(output_lines=all; full output included inline; also stored in SQLite as ID ${id})`;
-const inlineHint = (truncated: boolean): string => truncated
+const inlineHint = (truncated: boolean, clipped: boolean): string => truncated
 	? "Hint: captured output above (SQLite copy was capped); call spool-query for filters/question."
-	: "Hint: full output above (also in SQLite); call spool-query for filters/question.";
-const tailHint = (id: string): string =>
-	`Hint: full output in SQLite as ${id}; call spool-query for filters/question.`;
+	: clipped
+		? "Hint: output was clipped; call spool-query with this id for full stored output."
+		: "Hint: full output above (also in SQLite); call spool-query for filters/question.";
+/** SQLite wording that stays truthful when capture hit a byte/line cap during recording. */
+const sqliteCopyLabel = (truncated: boolean): string =>
+	truncated ? "captured output in SQLite (capture was capped during recording)" : "full output in SQLite";
+const tailHint = (id: string, truncated: boolean): string => truncated
+	? `Hint: captured output in SQLite as ${id} (capture was capped during recording); call spool-query for filters/question.`
+	: `Hint: full output in SQLite as ${id}; call spool-query for filters/question.`;
 const compactHint = (id: string): string =>
 	`Hint: stored as ${id}; spool-query for output.`;
 const stubHint = (id: string): string =>
@@ -1372,6 +1378,7 @@ export default function (pi: ExtensionAPI) {
 				let inlineOutput = false;
 				let outputLinesMeta: { outputLines: number; outputLinesLimited: boolean } | undefined;
 				let allNoteIndex = -1;
+				let allHintIndex = -1;
 				let allBodyClipped = false;
 				let pointer: string | undefined;
 				if (outputLines === "all") {
@@ -1379,14 +1386,14 @@ export default function (pi: ExtensionAPI) {
 					allBodyClipped = allBody.clipped;
 					allNoteIndex = parts.push(inlineNote(run.id, run.truncated, allBodyClipped)) - 1;
 					if (allBody.text) parts.push(allBody.text);
-					parts.push(inlineHint(run.truncated));
+					allHintIndex = parts.push("") - 1;
 				} else if (outputLines !== undefined) {
 					const tailN = Math.floor(outputLines);
 					const hint = needsFullMenu(Math.min(tailN, totalLines), totalLines, run.truncated)
 						? stubHint(run.id)
 						: compactHint(run.id);
 					const tailLines = tailN > 0 ? db.getLines(id, { tail: tailN }).lines : [];
-					const provisionalClause = `showing last ${tailLines.length} of ${totalLines} lines (output_lines=${tailN}); full output in SQLite`;
+					const provisionalClause = `showing last ${tailLines.length} of ${totalLines} lines (output_lines=${tailN}); ${sqliteCopyLabel(run.truncated)}`;
 					const provisionalPointer = totalLines > 0
 						? `next: spool-query id ${run.id} mode=errors, or start_line=1`
 						: "";
@@ -1408,7 +1415,7 @@ export default function (pi: ExtensionAPI) {
 						: { body: "", shown: [], lineClipped: false, omitted: 0, groups: [] };
 					const shown = rendered.shown.length;
 					const clause =
-						`showing last ${shown} of ${totalLines} lines (output_lines=${tailN}); full output in SQLite` +
+						`showing last ${shown} of ${totalLines} lines (output_lines=${tailN}); ${sqliteCopyLabel(run.truncated)}` +
 						(rendered.lineClipped ? "; line text clipped" : "") +
 						(rendered.omitted > 0 ? "; display clipped" : "");
 					parts.push(clause);
@@ -1422,13 +1429,13 @@ export default function (pi: ExtensionAPI) {
 					parts.push(hint);
 					outputLinesMeta = { outputLines: shown, outputLinesLimited: shown < totalLines };
 				} else {
-					// Default: a short tail keeps filler out of main context; full output stays in SQLite.
-					const hint = tailHint(run.id);
+					// Default: a short tail keeps filler out of main context; stored output stays in SQLite.
+					const hint = tailHint(run.id, run.truncated);
 					const tailLines = db.getLines(id, { tail: DEFAULT_TAIL_LINES }).lines;
 					const rendered = renderDefaultTail(tailLines, bounder, DEFAULT_TAIL_CHARS);
 					const shown = rendered.shown.length;
 					parts.push(
-						`showing last ${shown} of ${totalLines} lines (default tail); full output in SQLite` +
+						`showing last ${shown} of ${totalLines} lines (default tail); ${sqliteCopyLabel(run.truncated)}` +
 						(rendered.textClipped ? "; tail text clipped to 256 chars" : ""),
 					);
 					if (rendered.body) parts.push(rendered.body);
@@ -1449,14 +1456,27 @@ export default function (pi: ExtensionAPI) {
 				// trailing required disclosures survive without gluing onto a clipped line.
 				const boundedFinal = bounder.boundContextDetailed(finalText);
 				if (outputLines === "all") {
-					const clipped = allBodyClipped || boundedFinal.clipped;
+					const assemble = (): string => {
+						const assembled = parts.filter(Boolean).join("\n");
+						return dbErrorMessage !== undefined
+							? `${assembled}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
+							: assembled;
+					};
+					let clipped = allBodyClipped || boundedFinal.clipped;
 					inlineOutput = !clipped && !run.truncated;
 					parts[allNoteIndex] = inlineNote(run.id, run.truncated, clipped);
-					finalText = parts.filter(Boolean).join("\n");
-					if (dbErrorMessage !== undefined) {
-						finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
+					parts[allHintIndex] = inlineHint(run.truncated, clipped);
+					finalText = assemble();
+					let boundedAll = bounder.boundContextDetailed(finalText);
+					if (boundedAll.clipped && !clipped) {
+						// Adding the hint/notes pushed the assembled result past the cap.
+						clipped = true;
+						inlineOutput = false;
+						parts[allNoteIndex] = inlineNote(run.id, run.truncated, true);
+						parts[allHintIndex] = inlineHint(run.truncated, true);
+						finalText = assemble();
+						boundedAll = bounder.boundContextDetailed(finalText);
 					}
-					const boundedAll = bounder.boundContextDetailed(finalText);
 					const requiredDisclosures = requiredDisclosureLines(finalText);
 					const disclosuresSurvived = requiredDisclosures.every((line) => boundedAll.text.includes(line));
 					const boundedText = boundedFinal.clipped || boundedAll.clipped || !disclosuresSurvived

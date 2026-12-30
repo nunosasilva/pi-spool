@@ -58,7 +58,8 @@ results append `; next: offset=<next_offset> (<remaining> more matched)`, plus o
 When a regex or scan cap stopped the scan, the header appends `; more lines may remain (scan capped/budget exceeded)`
 without numeric paging fields. `mode: "tail"` emits only `; next: end_line=<firstShownLine - 1> (use mode lines)` for
 a follow-up `mode: lines` query (no `next_offset`/`remaining`). Default `spool-execute` results show
-`showing last <shown> of <total> lines (default tail); full output in SQLite` (plus
+`showing last <shown> of <total> lines (default tail); full output in SQLite` (or
+`captured output in SQLite (capture was capped during recording)` when capture hit a byte/line cap; plus
 `; tail text clipped to 256 chars` when the 256-char cap clips), render at most the last 2 stored lines
 within that cap, and emit an accurate `next:` pointer to EARLIER lines
 (`start_line=<max(1, earliestShown - tailN)> end_line=<earliestShown - 1> (earlier lines, mode lines)`
@@ -71,8 +72,9 @@ numbered body lines are dropped with `… [result clipped]` until the pointer an
 `Hint:`/`Note:`/`dbError:`/`stderr: (empty)` trailing disclosure survive; the pointer is then recomputed from the numbered lines
 actually shown (falling back to `mode=errors, or start_line=1` when no numbered line survives), so dropped lines
 are never skipped. Clipped `output_lines: "all"` results use the same disclosure-preserving body shrink
-(without a preview pointer) so the clip note, `Hint:`, and diagnostic notes survive.
-Hints are conditional to save context: default-tail results use a concise bounded hint (`Hint: full output in SQLite as <id>; call spool-query for filters/question.`), small `output_lines: N` / `0` stubs use a compact hint (`Hint: stored as <id>; spool-query for output.`) rather than spending ~280 chars on the query menu, and `output_lines: "all"` uses a short inline hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.`). The full `QUERY_MENU` is reserved for results where meaningful output was omitted/truncated (>20 stored lines omitted, or capture capped), plus truncated or degraded deterministic `spool-query` results; complete `spool-query` results use a short hint (`Hint: on id "<id>", spool-query supports filters and questions.`). Passing `around=<N>` to `spool-query` with `mode` omitted implies `mode: "around"` (just as `question` implies LLM mode).
+(without a preview pointer) so the clip note, `Hint:`, and diagnostic notes survive, and use the truthful hint
+`Hint: output was clipped; call spool-query with this id for full stored output.` instead of claiming full output above.
+Hints are conditional to save context: default-tail results use a concise bounded hint (`Hint: full output in SQLite as <id>; call spool-query for filters/question.`, or `Hint: captured output in SQLite as <id> (capture was capped during recording); call spool-query for filters/question.` when capture was capped), small `output_lines: N` / `0` stubs use a compact hint (`Hint: stored as <id>; spool-query for output.`) rather than spending ~280 chars on the query menu, and `output_lines: "all"` uses a short inline hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.` when complete, or the clipped/captured hints above). The full `QUERY_MENU` is reserved for results where meaningful output was omitted/truncated (>20 stored lines omitted, or capture capped), plus truncated or degraded deterministic `spool-query` results; complete `spool-query` results use a short hint (`Hint: on id "<id>", spool-query supports filters and questions.`). Passing `around=<N>` to `spool-query` with `mode` omitted implies `mode: "around"` (just as `question` implies LLM mode).
 When stderr contains a shell parse error, `spool-execute` adds
 `Note: shell syntax error; use script_path with write for multi-line or complex commands.`
 
@@ -83,24 +85,26 @@ specifier (`any`, `0|1`, `0`).
 By default `spool-execute` puts only a short tail into main context — at most the last 2 stored lines
 with line text capped at 256 chars total (`; tail text clipped to 256 chars` when clipped, with `… [clip]`
 on a clipped line) — alongside ID, EC vs expected, `formatRangeSummary`, duration, diagnostic notes, an
-accurate one-step backward `next:` pointer to earlier lines, and a concise bounded hint. Full stdout/stderr always remains
-in SQLite and is queryable with `spool-query`. This is an intentional trade-off: LLMs follow defaults, so
+accurate one-step backward `next:` pointer to earlier lines, and a concise bounded hint. Captured stdout/stderr remains
+in SQLite and is queryable with `spool-query` (complete unless capture was capped during recording, which is disclosed). This is an intentional trade-off: LLMs follow defaults, so
 only a small tail enters context and long sessions stay lean; **survey/read commands where every line
 matters now need `output_lines: "all"`** to get full inline output (bounded by `maxContextChars` with
 truthful clipping disclosure). `output_lines` lets you override the default without losing data:
 `0` for zero line text (ID, EC, range summary, duration, notes, `Hint`, and `next:` pointer only), a
 positive integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of
-<total> lines (output_lines=<N>); full output in SQLite`, with the same one-step backward `next:` pointer to
+<total> lines (output_lines=<N>); full output in SQLite` (or `captured output in SQLite (capture was capped during recording)` when capture was capped), with the same one-step backward `next:` pointer to
 the immediately preceding block),
 or `"all"` for full inline output. When capture itself was capped (`run.truncated`, e.g. `maxBytesPerStream` /
-`maxLinesPerStream`), `"all"` never claims "full output included inline": its header says
+`maxLinesPerStream`), `"all"` never claims "full output included inline", "full output above", or "full output in SQLite": its header says
 `(output_lines=all; captured output included inline; stored output was capped during capture; SQLite ID ...)`,
 its hint mentions the capped SQLite copy, and `details.inline` is `false`. `details.outputLines` and
 `details.outputLinesLimited` report the delivered line count and whether lines were omitted for all modes
 (default tail N=2); `details.inline` is true only for `"all"` when neither display-clipped nor capture-truncated.
 
 Commands honor Pi's Bash settings (`shellPath`, `shellCommandPrefix`) via `resolveShellConfig`, with Bash as
-the default Unix shell; the `spool-execute` description is intentionally short (~3 sentences), with SQLite,
+the default Unix shell; `shellPath` is normalized like Pi's `SettingsManager.getShellPath()` (`~` and `file://`),
+and Pi's `commandTransport` (`env` for Windows Git Bash via `PI_BASH_COMMAND`, `stdin` for legacy WSL) is
+honored in command mode; the `spool-execute` description is intentionally short (~3 sentences), with SQLite,
 `realpath`, and 1 MiB script details documented in the parameter descriptions and `CONTRACT.md`. Guideline
 rules keep `expected_ec` and `purpose` optional for ordinary commands.
 
