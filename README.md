@@ -20,7 +20,7 @@ context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes f
 filter (stream, pattern, regex, start_line, end_line, and `min(effectiveRequestedLimit, maxLinesPerTurn)`
 independent of the remaining line budget — normalizing default-equivalent args while keeping pattern case,
 so distinct raw limits that clamp identically cannot double-deliver lines or drift within a turn) maps to the
-first turn that executed a **genuinely complete** read (no clipping, omission, or truncation). A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
+first turn that executed a **complete read** (everything requested was delivered: no clipping, omission, scan/budget cap, or truncation beyond the requested limit). A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
 choose a different range/pattern or answer now.` instead of duplicating lines in the transcript, and
 reports `duplicateReads` in `details`/`structuredContent` plus `; N duplicate reads skipped` in the
 answer when positive; only fully delivered reads are deduplicated, so a char-clipped read remains retryable
