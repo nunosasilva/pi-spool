@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { ToolCallsConfig } from "./config.ts";
 import { createRegexBudget, expectedEcFromSpec, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
-import type { CallRecord, EphemeralQueryRecord, LineRecord } from "./types.ts";
+import type { CallRecord, EphemeralQueryRecord, LineQueryResult, LineRecord } from "./types.ts";
 
 /** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
 export const INVESTIGATE_SYSTEM_PROMPT =
@@ -108,7 +108,7 @@ const HEADER_RESERVE = 220;
 const MIN_TOOL_BODY_CHARS = 64;
 const MIN_CHAR_BUDGET = 320;
 const MAX_RANGES_SHOWN = 20;
-/** One shared wall-clock ceiling for all read_lines regex scans in an investigation. */
+/** Cumulative wall-clock ceiling on read_lines regex scan time only (model latency excluded). */
 const INVESTIGATE_REGEX_BUDGET_MS = 1000;
 const STREAMS = new Set(["stdout", "stderr", "both"]);
 const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
@@ -360,7 +360,7 @@ export async function investigate(
 		MAX_TOOL_CALLS_PER_TURN_CAP,
 	);
 	const headers = forcedHeader(deps.config);
-	const regexBudget = createRegexBudget(INVESTIGATE_REGEX_BUDGET_MS);
+	let remainingRegexMs = INVESTIGATE_REGEX_BUDGET_MS;
 	let model: InvestigateModel;
 	let modelLabel = "unknown";
 	let turnCharBudget = TOOL_RESULT_CHARS;
@@ -602,15 +602,23 @@ export async function investigate(
 					maxLinesPerTurn - turnLinesUsed,
 				);
 				const available = remainingChars - TOOL_RESULT_MARGIN;
-				const lineResult = deps.db.getLines(call.id, {
-					stream: stream as "stdout" | "stderr" | "both" | undefined,
-					pattern: pattern as string | undefined,
-					regex: regex as boolean | undefined,
-					start_line: startLine as number | undefined,
-					end_line: endLine as number | undefined,
-					limit,
-					regex_budget: regexBudget,
-				});
+				// Charge only actual db.getLines scan time, never model inference latency.
+				const scanBudget = createRegexBudget(Math.max(1, remainingRegexMs));
+				const started = Date.now();
+				let lineResult: LineQueryResult;
+				try {
+					lineResult = deps.db.getLines(call.id, {
+						stream: stream as "stdout" | "stderr" | "both" | undefined,
+						pattern: pattern as string | undefined,
+						regex: regex as boolean | undefined,
+						start_line: startLine as number | undefined,
+						end_line: endLine as number | undefined,
+						limit,
+						regex_budget: scanBudget,
+					});
+				} finally {
+					remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
+				}
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
 					budgetExceeded: lineResult.budgetExceeded,

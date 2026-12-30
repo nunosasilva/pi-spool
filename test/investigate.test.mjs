@@ -147,6 +147,7 @@ function makeRegistry(scripts, modelOverride) {
 			if (!script) throw new Error(`Unexpected streamSimple turn ${index + 1}`);
 			return {
 				async result() {
+					if (script.onResult) await script.onResult();
 					if (script.throwError) throw script.throwError;
 					return {
 						role: "assistant",
@@ -954,7 +955,7 @@ test("small main-session bounder does not truncate delivered read_lines lines", 
 	}
 });
 
-test("investigate shares one cumulative regex budget across every read_lines call", async () => {
+test("investigate uses fresh per-scan regex budgets under a cumulative ceiling and discloses expiry", async () => {
 	const { db, dir, call } = setupDb(["alpha", "beta", "gamma"], []);
 	const budgets = [];
 	const rawGetLines = db.getLines.bind(db);
@@ -968,35 +969,133 @@ test("investigate shares one cumulative regex budget across every read_lines cal
 			{ content: [toolBlock("r2", "read_lines", { start_line: 2, limit: 1 })] },
 			{ content: [textBlock("Shared budget done.")] },
 		]);
-		await investigate(
+		const result = await investigate(
 			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
 			{ call, question: "Shared budget" },
 		);
 		assert.equal(budgets.length, 2);
-		assert.equal(budgets[0], budgets[1], "one RegexBudget instance shared across the whole agent loop");
-		assert.equal(budgets[0].deadlineMs, budgets[1].deadlineMs);
-		assert.ok(budgets[0].calls >= 2, "call count accumulates on the shared budget");
+		assert.notEqual(budgets[0], budgets[1], "each db.getLines scan receives a fresh RegexBudget");
+		assert.ok(
+			budgets[1].deadlineMs <= budgets[0].deadlineMs + 20,
+			"cumulative scan deadline is not reset per turn",
+		);
+		assert.ok(budgets[0].calls >= 1, "regex tests are still bounded by the scan budget");
+		assert.equal(result.details.budgetExceeded, undefined);
 
-		// Expire the shared budget before a further read: degradation is disclosed, not silent.
+		// Expire the scan budget before a further read: degradation is disclosed, not silent.
 		const expiring = makeRegistry([
 			{ content: [toolBlock("r1", "read_lines", { pattern: ".*.*.*b", limit: 10 })] },
 			{ content: [textBlock("After expiry")] },
 		]);
-		const rawGetLines2 = db.getLines;
 		db.getLines = (id, filter) => {
-			const shared = filter?.regex_budget;
-			if (shared) shared.deadlineMs = Date.now() - 1;
-			return rawGetLines2(id, filter);
+			const scanBudget = filter?.regex_budget;
+			if (scanBudget) scanBudget.deadlineMs = Date.now() - 1;
+			return rawGetLines(id, filter);
 		};
-		const result = await investigate(
+		const expired = await investigate(
 			{ db, config: makeConfig(), boundContext, model: expiring.defaultModel, modelRegistry: expiring },
 			{ call, question: "Expired budget" },
 		);
-		assert.equal(result.details.budgetExceeded, true);
-		assert.equal(result.structuredContent.budgetExceeded, true);
+		assert.equal(expired.details.budgetExceeded, true);
+		assert.equal(expired.structuredContent.budgetExceeded, true);
 		const expiredToolResult = expiring.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
 		assert.match(expiredToolResult.content[0].text, /regex budget exceeded — partial results/);
 	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("model inference latency longer than the regex budget does not expire read_lines scans", async () => {
+	const { db, dir, call } = setupDb(["ERROR needle here", "other line"], []);
+	const budgets = [];
+	const realNow = Date.now;
+	const clock = { now: realNow() };
+	Date.now = () => clock.now;
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		if (filter?.regex_budget) budgets.push(filter.regex_budget);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				// 1100ms > the 1000ms cumulative regex scan ceiling; only model latency.
+				onResult: async () => {
+					clock.now += 1100;
+				},
+				content: [toolBlock("r1", "read_lines", { pattern: "needle", limit: 10 })],
+			},
+			{ content: [textBlock("Found [stdout:1] ERROR needle here")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Find needle" },
+		);
+		assert.equal(result.details.budgetExceeded, undefined);
+		assert.equal(result.structuredContent.budgetExceeded, undefined);
+		assert.equal(result.details.linesProvided, 1);
+		assert.equal(budgets.length, 1);
+		assert.equal(budgets[0].deadlineMs, clock.now + 1000, "scan starts with a full regex budget after model latency");
+		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		assert.equal(toolResult.isError, false);
+		assert.ok(!toolResult.content[0].text.includes("regex budget exceeded"));
+		assert.ok(toolResult.content[0].text.includes("[stdout:1] ERROR needle here"));
+		assert.equal(result.text, "Found [stdout:1] ERROR needle here");
+		for (const captured of registry.calls) {
+			assert.equal(captured.options.headers["x-session-ephemeral"], "1");
+		}
+	} finally {
+		Date.now = realNow;
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("cumulative regex scan ceiling is enforced across multiple patterned reads", async () => {
+	const { db, dir, call } = setupDb(["ERROR needle one", "ERROR needle two", "other"], []);
+	const budgets = [];
+	const realNow = Date.now;
+	const clock = { now: realNow() };
+	const start = clock.now;
+	Date.now = () => clock.now;
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		if (filter?.regex_budget) budgets.push(filter.regex_budget);
+		// Simulate 600ms of actual regex scanning per call (no model latency charged).
+		clock.now += 600;
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				// 5000ms of local model inference must not consume the scan budget.
+				onResult: async () => {
+					clock.now += 5000;
+				},
+				content: [toolBlock("r1", "read_lines", { pattern: "needle", limit: 10 })],
+			},
+			{ content: [toolBlock("r2", "read_lines", { pattern: "needle", limit: 10 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Find needles" },
+		);
+		assert.equal(budgets.length, 2);
+		assert.notEqual(budgets[0], budgets[1], "fresh scan budget per read_lines call");
+		assert.equal(budgets[0].deadlineMs, start + 5000 + 1000, "first scan gets the full 1000ms ceiling");
+		assert.equal(budgets[1].deadlineMs, budgets[0].deadlineMs, "second scan keeps the same cumulative ceiling");
+		const firstToolResult = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "r1");
+		assert.ok(firstToolResult.content[0].text.includes("[stdout:1] ERROR needle one"));
+		assert.ok(!firstToolResult.content[0].text.includes("regex budget exceeded"));
+		const secondToolResult = registry.calls[2].messagesSnapshot.find((m) => m.toolCallId === "r2");
+		assert.match(secondToolResult.content[0].text, /regex budget exceeded — partial results/);
+		assert.equal(result.details.budgetExceeded, true);
+		assert.equal(result.structuredContent.budgetExceeded, true);
+		assert.ok(result.details.linesProvided >= 1, "lines from scans within budget are still delivered");
+	} finally {
+		Date.now = realNow;
 		db.close();
 		cleanupDir(dir);
 	}

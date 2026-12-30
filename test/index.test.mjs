@@ -146,6 +146,39 @@ async function fire(event, eventData = {}, eventCtx = ctx) {
 	for (const handler of handlers.get(event) ?? []) await handler(eventData, eventCtx);
 }
 
+/** Run spool-execute with an injected runner dbError to force near-cap final assembly. */
+async function withDbErrorRunner(dbErrorText, fn) {
+	const runnerModule = await jiti.import("../runner.ts");
+	const jitiWithDbError = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
+				generateCallId: runnerModule.generateCallId,
+				runCommand: async (opts) => ({
+					...(await runnerModule.runCommand(opts)),
+					dbError: dbErrorText,
+				}),
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithDbError = (await jitiWithDbError.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithDbError(isolated.pi);
+	try {
+		return await fn((params, toolCtx = ctx) =>
+			isolated.tools.get("spool-execute").execute("call-db-error", params, undefined, () => {}, toolCtx),
+		);
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+}
+
 beforeEach(async () => {
 	await fire("session_shutdown");
 	delete process.env.PI_SPOOL_INLINE_LINES;
@@ -208,13 +241,15 @@ test("session_shutdown closes the loaded DB and clears state", async () => {
 	}
 });
 
-test("spool-execute returns a compact stub with ID and EC mismatch hint", async () => {
+test("spool-execute returns a short-tail result with ID and EC mismatch indicator", async () => {
 	const ok = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'" });
 	assert.equal(ok.isError, undefined);
 	assert.match(textOf(ok), /id: \d{8}_\d{6}_\d{3}_[0-9a-f]{8}/);
 	assert.match(textOf(ok), /ec: 0 \(expected 0\) OK/);
+	assert.match(textOf(ok), /showing last 2 of 2 lines \(default tail\); full output in SQLite/);
 	assert.match(textOf(ok), /\[stdout:1\] alpha/);
-	assert.match(textOf(ok), /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.match(textOf(ok), /\[stdout:2\] beta/);
+	assert.match(textOf(ok), new RegExp(`Hint: full output in SQLite as ${ok.details.id}; call spool-query for filters/question\\.`));
 	assert.equal(ok.details.matched, true);
 
 	const mismatch = await callTool("spool-execute", {
@@ -224,7 +259,7 @@ test("spool-execute returns a compact stub with ID and EC mismatch hint", async 
 	assert.equal(mismatch.details.matched, false);
 	assert.equal(mismatch.details.actualEc, 3);
 	assert.match(textOf(mismatch), /ec: 3 \(expected 0\) MISMATCH/);
-	assert.match(textOf(mismatch), /Preview|preview stderr|\[stderr:1\] boom failed/);
+	assert.match(textOf(mismatch), /\[stderr:1\] boom failed/);
 
 	const capped = await callTool("spool-execute", { command: "true", timeout_ms: 600001 });
 	assert.equal(capped.isError, true);
@@ -672,44 +707,28 @@ test("main-context output clips long lines and total characters", async () => {
 	assert.ok(body.length <= 10 * 1024, `query result too large: ${body.length}`);
 });
 
-test("spool-execute inline gate refuses clipped line bodies and clipped total stubs", async () => {
-	// Raw inline byte budget raised for this check, but the 8192-char per-line clip still fires.
-	process.env.PI_SPOOL_INLINE_BYTES = "200000";
-	try {
-		const longLine = await callTool("spool-execute", {
-			command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
-			purpose: "inline-line-clip",
-		});
-		assert.equal(longLine.details.inline, false);
-		const longText = textOf(longLine);
-		assert.match(longText, /preview stdout \(first 5\):/);
-		assert.match(longText, /… \[clip\]/);
-		assert.equal(longText.includes("full output included inline"), false);
-		assert.equal(longText.includes("no spool-query needed"), false);
-		assert.match(longText, /Hint: stored output is in SQLite as .*; call spool-query with this id/);
-	} finally {
-		delete process.env.PI_SPOOL_INLINE_BYTES;
-	}
+test("spool-execute output_lines: \"all\" discloses per-line and total bounder clipping", async () => {
+	const longLine = await callTool("spool-execute", {
+		command: "node -e 'process.stdout.write(\"x\".repeat(9000) + \"\\n\")'",
+		output_lines: "all",
+		purpose: "inline-line-clip",
+	});
+	assert.equal(longLine.details.inline, false);
+	const longText = textOf(longLine);
+	assert.match(longText, /output clipped to context cap/);
+	assert.match(longText, /… \[clip\]/);
+	assert.equal(longText.includes("full output included inline"), false);
 
-	// Raw thresholds allow 100 lines / ~31 KiB, but the assembled body exceeds maxContextChars.
-	process.env.PI_SPOOL_INLINE_LINES = "500";
-	process.env.PI_SPOOL_INLINE_BYTES = "200000";
-	try {
-		const totalClip = await callTool("spool-execute", {
-			command: "node -e 'for (let i = 0; i < 100; i++) console.log(\"row\" + i + \" \" + \"a\".repeat(300))'",
-			purpose: "inline-total-clip",
-		});
-		// The inline body would hit "… [result clipped]", so the compact stub is emitted instead.
-		assert.equal(totalClip.details.inline, false);
-		const clipText = textOf(totalClip);
-		assert.match(clipText, /preview stdout \(first 5\):/);
-		assert.equal(clipText.includes("full output included inline"), false);
-		assert.equal(clipText.includes("no spool-query needed"), false);
-		assert.match(clipText, /Hint: stored output is in SQLite as .*; call spool-query with this id/);
-	} finally {
-		delete process.env.PI_SPOOL_INLINE_LINES;
-		delete process.env.PI_SPOOL_INLINE_BYTES;
-	}
+	const totalClip = await callTool("spool-execute", {
+		command: "node -e 'for (let i = 0; i < 100; i++) console.log(\"row\" + i + \" \" + \"a\".repeat(300))'",
+		output_lines: "all",
+		purpose: "inline-total-clip",
+	});
+	assert.equal(totalClip.details.inline, false);
+	const clipText = textOf(totalClip);
+	assert.match(clipText, /output clipped to context cap/);
+	assert.match(clipText, /… \[result clipped\]/);
+	assert.equal(clipText.includes("full output included inline"), false);
 });
 
 test("spool-query mode errors header reflects explicit limit and stderr/stdout omissions", async () => {
@@ -1036,7 +1055,7 @@ test("spool-execute script_path runs a multi-line script file without shell quot
 	].join("\n") + "\n";
 	writeFileSync(scriptAbs, script);
 
-	const ok = await callTool("spool-execute", { script_path: scriptRel, purpose: "script-purpose" });
+	const ok = await callTool("spool-execute", { script_path: scriptRel, purpose: "script-purpose", output_lines: "all" });
 	assert.equal(ok.isError, undefined);
 	assert.equal(ok.details.matched, true);
 	const out = textOf(ok);
@@ -1992,19 +2011,15 @@ test("text-only line clipping produces no paging pointer", async () => {
 	assert.equal(out.structuredContent.next_offset, undefined);
 });
 
-test("spool-execute compact stub points to spool-query with the next start_line", async () => {
-	process.env.PI_SPOOL_INLINE_LINES = "3";
-	await fire("session_shutdown");
-	try {
-		const stub = await callTool("spool-execute", { command: "seq 1 20", purpose: "stub-next-pointer" });
-		assert.equal(stub.details.inline, false);
-		const text = textOf(stub);
-		assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} mode=errors, or start_line=6`));
-		assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors\|head\|tail\|around\|summary\|llm/);
-	} finally {
-		delete process.env.PI_SPOOL_INLINE_LINES;
-		await fire("session_shutdown");
-	}
+test("spool-execute default tail points to spool-query with start_line/end_line for earlier lines", async () => {
+	const stub = await callTool("spool-execute", { command: "seq 1 20", purpose: "stub-next-pointer" });
+	assert.equal(stub.details.inline, false);
+	assert.equal(stub.details.outputLines, 2);
+	assert.equal(stub.details.outputLinesLimited, true);
+	const text = textOf(stub);
+	assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} start_line=17 end_line=18 \\(earlier lines, mode lines\\)`));
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${stub.details.id}; call spool-query for filters/question\\.`));
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
 });
 
 test("flexible expected_ec accepts any and [0,1] across execute, query, and list", async () => {
@@ -2067,7 +2082,7 @@ test("flexible expected_ec accepts any and [0,1] across execute, query, and list
 });
 
 test("inline hint is short, shell syntax errors suggest script_path, and normal stderr does not", async () => {
-	const small = await callTool("spool-execute", { command: "printf 'ok\\n'", purpose: "short-hint-seed" });
+	const small = await callTool("spool-execute", { command: "printf 'ok\\n'", output_lines: "all", purpose: "short-hint-seed" });
 	const smallText = textOf(small);
 	assert.match(smallText, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
 	assert.equal(smallText.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
@@ -2089,22 +2104,16 @@ test("inline hint is short, shell syntax errors suggest script_path, and normal 
 	assert.equal(textOf(ordinaryFailure).includes("shell syntax error"), false);
 });
 
-test("spool-execute stub next pointer continues from head preview, not EC-mismatch tail", async () => {
-	await fire("session_shutdown");
-	process.env.PI_SPOOL_INLINE_LINES = "3";
-	try {
-		const res = await callTool("spool-execute", {
-			command: "seq 1 100; echo BOOM >&2; exit 2",
-			purpose: "stub-tail-pointer",
-		});
-		const text = textOf(res);
-		assert.match(text, /preview stdout \(additional last 5\):/);
-		assert.match(text, /next: spool-query id .* mode=errors, or start_line=6\b/);
-		assert.equal(text.includes("start_line=101"), false, "must not jump past unrendered middle lines");
-	} finally {
-		delete process.env.PI_SPOOL_INLINE_LINES;
-		await fire("session_shutdown");
-	}
+test("spool-execute default tail next pointer points to earlier lines, never past unrendered middle lines", async () => {
+	const res = await callTool("spool-execute", {
+		command: "seq 1 100; echo BOOM >&2; exit 2",
+		purpose: "stub-tail-pointer",
+	});
+	const text = textOf(res);
+	assert.deepEqual(numberedLines(text), ["[stdout:100] 100", "[stderr:1] BOOM"]);
+	assert.match(text, /next: spool-query id .* mode=errors, or spool-investigate for earlier lines/);
+	assert.equal(text.includes("preview stdout"), false);
+	assert.equal(text.includes("start_line=101"), false, "must not jump past unrendered middle lines");
 });
 
 test("paging pointer is emitted when lines are omitted AND a line is text-clipped", async () => {
@@ -2139,13 +2148,18 @@ test("spool-execute declares output_lines and documents the 0 | N | \"all\" prot
 	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("output_lines") && rule.includes("SQLite")));
 });
 
-test("spool-execute default leaves output_lines details unset", async () => {
+test("spool-execute default shows a short tail and reports outputLines details", async () => {
 	const res = await callTool("spool-execute", { command: "printf 'one\\ntwo\\n'", purpose: "default-output-lines" });
+	const text = textOf(res);
 	assert.equal(res.isError, undefined);
-	assert.equal(res.details.inline, true);
-	assert.equal(res.details.outputLines, undefined);
-	assert.equal(res.details.outputLinesLimited, undefined);
-	assert.match(textOf(res), /full output included inline/);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.outputLines, 2);
+	assert.equal(res.details.outputLinesLimited, false);
+	assert.match(text, /showing last 2 of 2 lines \(default tail\); full output in SQLite/);
+	assert.deepEqual(numberedLines(text), ["[stdout:1] one", "[stdout:2] two"]);
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+	assert.equal(text.includes("output_lines="), false);
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
 });
 
 test("spool-execute output_lines: 0 shows zero line text but keeps EC, range summary, notes, hint, and pointer", async () => {
@@ -2262,7 +2276,7 @@ test("spool-execute output_lines: N and \"all\" disclose bounder clipping within
 		const firstShown = Number(/^\[stdout:(\d+)\]/.exec(numberedLines(tailText)[0])[1]);
 		assert.match(
 			tailText,
-			new RegExp(`next: spool-query id ${tail.details.id} end_line=${firstShown - 1} limit=100 \\(earlier lines, mode lines\\)`),
+			new RegExp(`next: spool-query id ${tail.details.id} start_line=${Math.max(1, firstShown - 100)} end_line=${firstShown - 1} \\(earlier lines, mode lines\\)`),
 		);
 
 		const forced = await callTool("spool-execute", {
@@ -2272,7 +2286,7 @@ test("spool-execute output_lines: N and \"all\" disclose bounder clipping within
 		});
 		const forcedText = textOf(forced);
 		assert.ok(forcedText.length <= 2048, "forced inline result stays within the context cap");
-		assert.equal(forced.details.inline, true);
+		assert.equal(forced.details.inline, false, "clipped all-mode output is not full inline");
 		assert.equal(forced.details.outputLines, numberedLines(forcedText).length);
 		assert.ok(forced.details.outputLines < 100);
 		assert.equal(forced.details.outputLinesLimited, true);
@@ -2300,9 +2314,202 @@ test("spool-execute output_lines: N clips individual long lines with a truthful 
 		assert.deepEqual(numberedLines(text).map((line) => line.slice(0, 10)), ["[stdout:2]", "[stdout:3]"]);
 		assert.match(text, /showing last 2 of 3 lines \(output_lines=2\); full output in SQLite; line text clipped/);
 		assert.match(text, /… \[clip\]/);
-		assert.match(text, /next: spool-query id .* end_line=1 limit=2 \(earlier lines, mode lines\)/);
+		assert.match(text, /next: spool-query id .* start_line=1 end_line=1 \(earlier lines, mode lines\)/);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");
 	}
+});
+
+test("spool-execute default tail shows last 2 of 5 lines with an earlier-lines next pointer", async () => {
+	const res = await callTool("spool-execute", {
+		command: "printf 'l1\\nl2\\nl3\\nl4\\nl5\\n'",
+		purpose: "default-five-lines",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.outputLines, 2);
+	assert.equal(res.details.outputLinesLimited, true);
+	assert.deepEqual(numberedLines(text), ["[stdout:4] l4", "[stdout:5] l5"]);
+	assert.match(text, /showing last 2 of 5 lines \(default tail\); full output in SQLite/);
+	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} start_line=2 end_line=3 \\(earlier lines, mode lines\\)`));
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+	assert.equal(text.includes("preview stdout"), false);
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.match(text, /lines: 5 total \(arrival positions: stdout 5 \[1-5\], stderr 0 \[\]\); bytes:/);
+	assert.match(text, /duration: \d+ms/);
+
+	// The earlier 3 lines are still in SQLite and reachable via the pointer.
+	const earlier = await callTool("spool-query", { id: res.details.id, start_line: 2, end_line: 3, mode: "lines" });
+	assert.deepEqual(numberedLines(textOf(earlier)), ["[stdout:2] l2", "[stdout:3] l3"]);
+});
+
+test("following the default tail and output_lines=N pointer returns the immediately preceding lines", async () => {
+	for (const outputLines of [undefined, 2]) {
+		const res = await callTool("spool-execute", {
+			command: "seq 1 10",
+			...(outputLines !== undefined ? { output_lines: outputLines } : {}),
+			purpose: "pointer-immediately-preceding",
+		});
+		const text = textOf(res);
+		assert.deepEqual(numberedLines(text), ["[stdout:9] 9", "[stdout:10] 10"]);
+		const pointer = /next: spool-query id \S+ start_line=(\d+) end_line=(\d+) \(earlier lines, mode lines\)/.exec(text);
+		assert.ok(pointer, "single-stream stub must emit an explicit start_line/end_line pointer");
+		assert.equal(pointer[1], "7", "pointer must reach back before lines 7-8, not line 1");
+		assert.equal(pointer[2], "8");
+		const earlier = await callTool("spool-query", {
+			id: res.details.id,
+			start_line: Number(pointer[1]),
+			end_line: Number(pointer[2]),
+			mode: "lines",
+		});
+		assert.deepEqual(numberedLines(textOf(earlier)), ["[stdout:7] 7", "[stdout:8] 8"]);
+	}
+});
+
+test("near-cap stub shrink never skips preview lines and recomputes the pointer from surviving lines", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		// 30 lines x 350 chars near the 2048 cap: shrink drops whole earlier body lines
+		// and must recompute the continuation pointer from the lines actually shown.
+		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
+			const res = await execute({
+				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(344))\'; printf \'a\\n\' | grep nomatch',
+				purpose: "near-cap-shrink-350",
+			});
+			const text = textOf(res);
+			assert.ok(text.length <= 2048);
+			assert.match(text, /… \[result clipped\]/);
+			assert.match(text, /Hint: full output in SQLite as /);
+			assert.match(text, /Note: final pipeline stage is grep/);
+			assert.match(text, /dbError: dbError: d/);
+			const shown = numberedLines(text);
+			const pointer = text.split("\n").find((line) => line.startsWith("next: spool-query"));
+			assert.ok(pointer, "pointer must survive near-cap shrink");
+			if (shown.length === 0) {
+				assert.match(pointer, /mode=errors, or start_line=1/, "with no surviving line, point to line 1");
+			} else {
+				const earliest = Number(/^\[stdout:(\d+)\]/.exec(shown[0])[1]);
+				const match = /start_line=(\d+) end_line=(\d+) \(earlier lines, mode lines\)/.exec(pointer);
+				assert.ok(match, pointer);
+				assert.equal(Number(match[2]), earliest - 1, "pointer must end right before the first shown line (no dropped lines skipped)");
+				assert.ok(Number(match[1]) <= Number(match[2]));
+				const retrievable = await callTool("spool-query", {
+					id: res.details.id,
+					start_line: Number(match[1]),
+					end_line: Number(match[2]),
+					mode: "lines",
+					limit: 1,
+				});
+				assert.match(textOf(retrievable), new RegExp(`\\[stdout:${earliest - 1}\\]`), "dropped line is retrievable via pointer");
+			}
+		});
+
+		// With a surviving tail line, the pointer must cover the line that shrink dropped.
+		await withDbErrorRunner("dbError: " + "d".repeat(1220), async (execute) => {
+			const res = await execute({
+				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(94))\'; printf \'a\\n\' | grep nomatch',
+				purpose: "near-cap-shrink-surviving-line",
+			});
+			const text = textOf(res);
+			assert.ok(text.length <= 2048);
+			assert.deepEqual(numberedLines(text).map((line) => line.slice(0, 13)), ["[stdout:30] r"]);
+			assert.match(text, /… \[result clipped\]/);
+			assert.match(text, /start_line=28 end_line=29 \(earlier lines, mode lines\)/, "pointer must include dropped line 29");
+			assert.match(text, /Hint: full output in SQLite as /);
+			assert.match(text, /dbError: dbError: d/);
+		});
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("near-cap stub shrink preserves Hint, Note, and dbError when the pointer itself fits", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		// 30 lines x 300 chars: the pointer fits in boundedFinal but trailing disclosures
+		// would be cut; shrink must make room for every Hint:/Note:/dbError: line.
+		await withDbErrorRunner("dbError: " + "d".repeat(1200), async (execute) => {
+			const res = await execute({
+				command: 'node -e \'for(let i=1;i<=30;i++) console.log("row"+i+" "+"x".repeat(294))\'; printf \'a\\n\' | grep nomatch',
+				purpose: "near-cap-shrink-300-hint",
+			});
+			const text = textOf(res);
+			assert.ok(text.length <= 2048);
+			assert.match(text, /… \[result clipped\]/);
+			assert.match(text, /Hint: full output in SQLite as /, "Hint must survive unconditionally");
+			assert.match(text, /Note: final pipeline stage is grep/, "Note must survive unconditionally");
+			assert.match(text, /dbError: dbError: d/, "dbError must survive unconditionally");
+			assert.equal(res.details.outputLines, numberedLines(text).length);
+		});
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("spool-execute default tail caps line text at 256 chars with truthful disclosure", async () => {
+	const res = await callTool("spool-execute", {
+		command: 'node -e \'console.log("A".repeat(100)); console.log("B".repeat(600))\'',
+		purpose: "default-256-char-cap",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.outputLines, 1, "only the last line fits within the 256-char default cap");
+	assert.equal(res.details.outputLinesLimited, true);
+	assert.match(text, /showing last 1 of 2 lines \(default tail\); full output in SQLite; tail text clipped to 256 chars/);
+	const lines = numberedLines(text);
+	assert.equal(lines.length, 1);
+	assert.ok(lines[0].startsWith("[stdout:2] B"));
+	assert.ok(lines[0].endsWith("… [clip]"));
+	assert.ok(lines[0].length <= 256, `clipped tail line exceeds 256 chars: ${lines[0].length}`);
+	assert.equal(text.includes("[stdout:1] A"), false, "earlier line was dropped to respect the cap");
+	assert.equal(numberedLines(textOf(await callTool("spool-query", { id: res.details.id, mode: "lines" }))).length, 2);
+});
+
+test("spool-execute default tail keeps diagnostic notes, range summary, and duration on zero-line output", async () => {
+	const res = await callTool("spool-execute", {
+		command: "printf 'hello\\n' | grep nomatch",
+		purpose: "default-zero-lines",
+	});
+	const text = textOf(res);
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.inline, false);
+	assert.equal(res.details.outputLines, 0);
+	assert.equal(res.details.outputLinesLimited, false);
+	assert.match(text, /showing last 0 of 0 lines \(default tail\); full output in SQLite/);
+	assert.equal(text.includes("tail text clipped"), false);
+	assert.equal(text.includes("next: spool-query"), false);
+	assert.match(text, /lines: 0 total/);
+	assert.match(text, /duration: \d+ms/);
+	assert.match(text, /stderr: \(empty\)/);
+	assert.match(text, /Note: final pipeline stage is grep;/);
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+});
+
+test("spool-execute model-facing description, snippet, and guidelines teach context economy", () => {
+	const execute = tools.get("spool-execute");
+	assert.match(execute.description, /short tail \(last 2 lines, at most 256 chars\)/);
+	assert.match(execute.description, /stored in SQLite and queryable via spool-query/);
+	assert.match(execute.description, /output_lines: "all"[\s\S]*survey\/read commands/);
+	assert.match(execute.description, /output_lines: 0 when only the exit code matters/);
+	assert.match(execute.promptSnippet, /short tail/);
+	assert.match(execute.promptSnippet, /output_lines: 'all'\|N\|0/);
+	assert.ok(
+		execute.promptGuidelines.some((rule) =>
+			rule.includes("spool-execute") &&
+			rule.includes("short tail by default") &&
+			rule.includes("output_lines: 'all'") &&
+			rule.includes("output_lines: 0") &&
+			rule.includes("spool-query with the returned ID")),
+		"prompt guidelines must teach the short-tail default and when to opt into full output",
+	);
+	assert.match(execute.parameters.properties.output_lines.description, /last 2 lines/);
+	assert.match(execute.parameters.properties.output_lines.description, /256 chars/);
+	assert.match(execute.parameters.properties.output_lines.description, /survey\/read commands/);
 });
