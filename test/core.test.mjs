@@ -242,6 +242,7 @@ test("db: CRUD, seq ordering, per-stream line_no, and stats", (t) => {
 		matched_count: 0,
 		total_lines: 0,
 		truncated: false,
+		scanCapped: false,
 		regexFallback: false,
 		budgetExceeded: false,
 		inputTruncated: false,
@@ -1016,6 +1017,7 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 			matched_count: matched.length,
 			total_lines: all.length,
 			truncated: out.length < matched.length,
+			scanCapped: false,
 			regexFallback: false,
 			budgetExceeded: false,
 			inputTruncated: false,
@@ -1904,6 +1906,82 @@ test("db: requiredLiteral never produces false negatives for native-approved pat
 	assert.ok(checked > 50, `expected many native patterns with requiredLiteral, got ${checked}`);
 });
 
+test("db: getLines reports scanCapped under a low output_max_lines scan cap without budget expiry", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
+	const id = "20260110_100000_000_scancap1";
+	database.createCall(callRec(id));
+	database.appendLines(id, Array.from({ length: 10 }, (_, i) => ({
+		seq: i + 1,
+		stream: "stdout",
+		line_no: i + 1,
+		text: i === 8 ? "LATE-CANARY" : `filler-${i}`,
+	})));
+	const result = database.getLines(id, {
+		// Alternation disables the SQL requiredLiteral prefilter so all rows are scanned.
+		pattern: "LATE|CANARY",
+		output_max_lines: 5,
+		regex_budget: createRegexBudget(10000),
+	});
+	assert.equal(result.scanCapped, true);
+	assert.equal(result.budgetExceeded, false);
+	assert.equal(result.regexFallback, false);
+	assert.equal(result.matched_count, 0);
+	assert.equal(result.truncated, true);
+	assert.equal(result.lines.length, 0);
+
+	const complete = database.getLines(id, {
+		pattern: "LATE|CANARY",
+		regex_budget: createRegexBudget(10000),
+	});
+	assert.equal(complete.scanCapped, false);
+	assert.equal(complete.budgetExceeded, false);
+	assert.equal(complete.matched_count, 1);
+	assert.deepEqual(complete.lines.map((l) => l.line_no), [9]);
+});
+
+test("db: hex/unicode escapes are screened and prefiltered without false negatives", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget, makePatternMatcher } = dbMod;
+	const id = "20260110_100000_000_hex_esc";
+	database.createCall(callRec(id));
+	// node:sqlite truncates text at NUL, so use U+0001 for stored control-char escapes.
+	const stored = [
+		"prefix Abc suffix",
+		"prefix \x01" + "41 suffix",
+		"prefix \x01" + "41bc suffix",
+		"unrelated",
+	];
+	database.appendLines(id, stored.map((text, i) => ({
+		seq: i + 1,
+		stream: "stdout",
+		line_no: i + 1,
+		text,
+	})));
+
+	const patterns = ["\\u0041bc", "\\u000141", "\\u000141bc", "\\x41bc"];
+	assert.equal(isNativeSafeRegex("\\u000041"), true);
+	for (const pattern of patterns) {
+		assert.equal(isNativeSafeRegex(pattern), true, `should approve ${pattern}`);
+		assert.equal(makePatternMatcher({ pattern }).engine, "native", pattern);
+		// Conservatively disable SQL literal prefiltering on hex/unicode escapes.
+		assert.equal(requiredLiteral(pattern), undefined, pattern);
+		const re = new RegExp(pattern, "i");
+		const expected = stored.flatMap((text, i) => (re.test(text) ? [i + 1] : []));
+		assert.ok(expected.length > 0, `${pattern} has no expected matches`);
+		const result = database.getLines(id, { pattern, regex_budget: createRegexBudget(10000) });
+		assert.deepEqual(result.lines.map((l) => l.line_no), expected, pattern);
+		assert.equal(result.regexFallback, false, pattern);
+		assert.equal(result.budgetExceeded, false, pattern);
+		assert.equal(result.scanCapped, false, pattern);
+		// NativeScreen must advance past the full escape, matching real JS semantics.
+		const matcher = makePatternMatcher({ pattern });
+		for (const sample of ["Abc", "\0" + "41", "\x01" + "41", "\x01" + "41bc", "\x01" + "41x", "A", "x"]) {
+			assert.equal(matcher(sample), re.test(sample), `${pattern} on ${JSON.stringify(sample)}`);
+		}
+	}
+});
+
 // ---------------------------------------------------------------------------
 // runner.ts
 // ---------------------------------------------------------------------------
@@ -2081,6 +2159,74 @@ test("runner: SIGKILL escalation after 2s when SIGTERM is ignored", async (t) =>
 	assert.equal(result.killed, true);
 	assert.ok(result.actualEc >= 128, `expected signal-based EC, got ${result.actualEc}`);
 	assert.ok(result.durationMs < 10000, `kill escalation took too long: ${result.durationMs}ms`);
+});
+
+test("runner: timeout settles even when a grandchild escapes the process group", { timeout: 8000 }, async (t) => {
+	const { database, dir } = newDB(t);
+	const pidFile = join(dir, "escaped.pid");
+	t.after(() => {
+		try {
+			process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL");
+		} catch {
+			// Grandchild may already be gone.
+		}
+	});
+	const started = Date.now();
+	const result = await runCommand(runOpts(database, dir, {
+		command: `setsid sh -c 'echo $$ > "${pidFile}"; exec sleep 25'`,
+		timeoutMs: 500,
+	}));
+	assert.equal(result.timedOut, true);
+	assert.equal(result.killed, true);
+	// The direct shell may exit 0 as setsid forks, or be killed by the timeout signal.
+	assert.ok([0, 143, 137].includes(result.actualEc), `unexpected EC ${result.actualEc}`);
+	assert.ok(Date.now() - started < 5000, `runCommand hung on escaped grandchild: ${result.durationMs}ms`);
+	const call = database.getCall(result.id);
+	assert.equal(call.timed_out, 1);
+	assert.equal(call.killed, 1);
+	assert.notEqual(call.ended_at, null);
+});
+
+test("runner: piped stdout/stderr stream errors are handled instead of crashing Pi", async (t) => {
+	const { database, dir } = newDB(t);
+	// jiti's CJS require path reads node:child_process.spawn at call time, so wrapping it
+	// gives the test access to the real child's piped stdio streams.
+	const cp = createRequire(import.meta.url)("node:child_process");
+	const origSpawn = cp.spawn;
+	let captured;
+	cp.spawn = (...args) => {
+		captured = origSpawn(...args);
+		return captured;
+	};
+	const errors = [];
+	const origError = console.error;
+	console.error = (...args) => errors.push(args.join(" "));
+	try {
+		const jitiFn = createJiti(import.meta.url, { interopDefault: true, moduleCache: false });
+		const { runCommand: patchedRunCommand } = jitiFn("../runner.ts");
+		const promise = patchedRunCommand(runOpts(database, dir, {
+			command: "printf 'kept\\n'; sleep 0.15",
+		}));
+		assert.ok(captured?.stdout && captured?.stderr, "expected spawned child with piped stdio");
+		captured.stdout.emit("error", new Error("stdout pipe exploded"));
+		captured.stderr.emit("error", new Error("stderr pipe exploded"));
+		const result = await promise;
+		assert.equal(result.actualEc, 0);
+		assert.match(result.dbError ?? "", /stdout stream failed: stdout pipe exploded/);
+		assert.match(result.dbError ?? "", /stderr stream failed: stderr pipe exploded/);
+		assert.ok(errors.some((e) => e.includes("stdout pipe exploded")));
+		assert.ok(errors.some((e) => e.includes("stderr pipe exploded")));
+		const stderr = database.getLines(result.id, { stream: "stderr" }).lines.map((l) => l.text);
+		assert.ok(stderr.some((text) => text.includes("[stdout stream error] stdout pipe exploded")));
+		assert.ok(stderr.some((text) => text.includes("[stderr stream error] stderr pipe exploded")));
+		assert.deepEqual(
+			database.getLines(result.id, { stream: "stdout" }).lines.map((l) => l.text),
+			["kept"],
+		);
+	} finally {
+		cp.spawn = origSpawn;
+		console.error = origError;
+	}
 });
 
 test("runner: abort signal kills the process group", async (t) => {

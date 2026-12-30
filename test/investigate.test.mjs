@@ -1394,3 +1394,45 @@ test("read_lines signature collapses default-equivalent args, preserves pattern 
 		cleanupDir(dir);
 	}
 });
+
+test("deduplication uses the clamped effective limit so distinct raw limits cannot double-deliver lines", async () => {
+	const stdoutTexts = ["row 1", "row 2", "row 3", "row 4", "row 5", "row 6", "row 7", "row 8", "row 9", "row 10"];
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		// With maxLinesPerTurn=10, the first read delivers 5 lines; the second asks for
+		// limit=500 but clamps to 10 - 5 = 5, i.e. the exact same lines as the first read.
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("small", "read_lines", { start_line: 1, limit: 5 }),
+					toolBlock("huge", "read_lines", { start_line: 1, limit: 500 }),
+				],
+			},
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "What are the first rows?", maxLinesPerTurn: 10 },
+		);
+		assert.equal(filters.length, 1, "only the first (clamped-equivalent) read hits db.getLines");
+		assert.equal(filters[0].limit, 5);
+		const dup = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "huge");
+		assert.match(dup.content[0].text, /Already read these exact lines in turn 1/);
+		assert.equal(result.details.linesProvided, 5, "same lines are not delivered twice");
+		assert.equal(result.structuredContent.lines_provided, 5);
+		assert.deepEqual(result.details.rangesShown, ["stdout:1-5"]);
+		assert.equal(result.details.duplicateReads, 1);
+		assert.equal(result.structuredContent.duplicateReads, 1);
+		assert.equal(ephemeralQueries(db)[0].lines_provided, 5);
+		assert.match(result.text, /Done\.; 1 duplicate reads skipped/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

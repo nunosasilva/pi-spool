@@ -617,6 +617,7 @@ export class ToolCallsDB {
 				matched_count: 0,
 				total_lines: 0,
 				truncated: false,
+				scanCapped: false,
 				regexFallback: false,
 				budgetExceeded: false,
 				inputTruncated: false,
@@ -650,6 +651,7 @@ export class ToolCallsDB {
 			// SQL pushes down call/stream/line_no; JS handles the pattern over full lines.
 			// Without tail, stop after offset + limit matches plus one probe match for exact truncation.
 			const stopAfter = tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
+			const scanCap = normalizeCap(filter?.output_max_lines, MAX_GET_LINES_MATCH_SCAN);
 			matchedCount = 0;
 			const found: LineRecord[] = [];
 			// Only materialize id+text while scanning; hydrate full rows for matches.
@@ -658,11 +660,11 @@ export class ToolCallsDB {
 			);
 			const byId = this.db.prepare("SELECT * FROM lines WHERE id = ?");
 			let scanned = 0;
-			for (const row of stmt.iterate(...params, MAX_GET_LINES_MATCH_SCAN + 1) as Iterable<{
+			for (const row of stmt.iterate(...params, scanCap + 1) as Iterable<{
 				id: number;
 				text: string;
 			}>) {
-				if (scanned >= MAX_GET_LINES_MATCH_SCAN) {
+				if (scanned >= scanCap) {
 					scanCapped = true;
 					break;
 				}
@@ -712,6 +714,7 @@ export class ToolCallsDB {
 			matched_count: matchedCount,
 			total_lines: totalLines,
 			truncated: out.length < matchedCount || scanCapped,
+			scanCapped,
 			regexFallback,
 			budgetExceeded,
 			inputTruncated: false,

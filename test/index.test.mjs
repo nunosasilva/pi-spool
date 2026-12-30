@@ -2682,9 +2682,19 @@ test("matchedApproximate is disclosed in header, details, and structuredContent 
 	try {
 		const q = await callTool("spool-query", { id: seeded.details.id, pattern: "needle" });
 		assert.equal(q.isError, undefined);
+		assert.equal(q.details.budgetExceeded, undefined, "scan cap alone must not set budgetExceeded");
 		assert.match(textOf(q), /; matched count approximate/);
 		assert.equal(q.details.matchedApproximate, true);
 		assert.equal(q.structuredContent.matchedApproximate, true);
+
+		const many = await callTool("spool-execute", { command: "seq 1 5", purpose: "approx-paging" });
+		const limited = await callTool("spool-query", { id: many.details.id, limit: 1 });
+		assert.equal(limited.isError, undefined);
+		assert.equal(limited.details.budgetExceeded, undefined);
+		assert.match(textOf(limited), /; matched count approximate/);
+		assert.match(textOf(limited), /; more lines may remain \(scan capped\/budget exceeded\)/);
+		assert.equal(limited.details.matchedApproximate, true);
+		assert.equal(limited.structuredContent.matchedApproximate, true);
 	} finally {
 		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
 	}
@@ -2852,6 +2862,7 @@ test("count/exists disclose matchedApproximate under a scan cap and degradation 
 			const res = await callTool("spool-query", { id, mode, pattern: "needle" });
 			assert.equal(res.isError, undefined);
 			assert.match(textOf(res), /; matched count approximate/);
+			assert.equal(res.details.budgetExceeded, undefined);
 			assert.equal(res.details.matchedApproximate, true);
 			assert.equal(res.structuredContent.matchedApproximate, true);
 			assert.equal(res.structuredContent.count, 1);

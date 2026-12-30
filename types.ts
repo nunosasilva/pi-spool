@@ -105,6 +105,8 @@ export interface LineFilter {
   limit?: number;
   offset?: number;
   tail?: number;
+  /** Optional override for the maximum number of lines scanned for a pattern match (default 100000). */
+  output_max_lines?: number;
   /** Optional injected regex budget (tests / long-running scans); defaults to 300ms. */
   regex_budget?: import("./db.ts").RegexBudget;
 }
@@ -114,6 +116,8 @@ export interface LineQueryResult {
   matched_count: number;
   total_lines: number;
   truncated: boolean;
+  /** True when the line scan cap stopped the scan before exhausting candidates. */
+  scanCapped?: boolean;
   /** True when an invalid/unsupported regex fell back to literal substring matching. */
   regexFallback?: boolean;
   /** True when the regex wall-clock budget expired and the scan returned partial results. */

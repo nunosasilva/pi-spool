@@ -215,7 +215,9 @@ function isPositiveInt(value: unknown): boolean {
 /**
  * Canonical key for an effective read_lines filter. Default-equivalent forms collapse
  * (omitted/"" pattern, omitted/"both" stream, omitted/true regex, omitted/1 start_line,
- * omitted/default limit), while the pattern itself stays case-sensitive.
+ * omitted/default effective limit), while the pattern itself stays case-sensitive.
+ * The limit must be the clamped effective limit passed to db.getLines so distinct
+ * requested limits that clamp identically cannot execute and double-count the same lines.
  */
 function readLinesSignature(opts: {
 	stream?: string;
@@ -637,7 +639,7 @@ export async function investigate(
 					regex: regex as boolean | undefined,
 					startLine: startLine as number | undefined,
 					endLine: endLine as number | undefined,
-					limit: effectiveRequestedLimit,
+					limit,
 				});
 				const firstTurn = executedReads.get(signature);
 				if (firstTurn !== undefined) {

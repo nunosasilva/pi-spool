@@ -383,18 +383,23 @@ export async function queryLlm(
 		record("", detail);
 		throw new Error(`ephemeral LLM query failed: ${detail}`);
 	}
+	// Persist the audit row before telemetry so a throwing appendUsage can never lose it.
+	record(text, response?.errorMessage);
 	const usage = response?.usage;
 	const provider = response?.provider ?? model.provider;
 	const appendUsage = ctx.appendUsage ?? ctx.pi?.appendUsage;
 	if (usage && appendUsage) {
-		appendUsage({
-			kind: "ephemeral",
-			provider,
-			model: response?.model ?? model.id,
-			usage,
-			note: "pi-spool query",
-		});
+		try {
+			appendUsage({
+				kind: "ephemeral",
+				provider,
+				model: response?.model ?? model.id,
+				usage,
+				note: "pi-spool query",
+			});
+		} catch {
+			// Telemetry must never break an ephemeral answer.
+		}
 	}
-	record(text, response?.errorMessage);
 	return { text, linesProvided: selected.length, model: modelLabel, selectionNote, usage, ...flags };
 }

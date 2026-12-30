@@ -10,6 +10,10 @@ import type { ExpectedEc, LineInput, RunCommandOptions, RunCommandResult, Stream
 const BATCH_LINES = 100;
 const BATCH_MS = 100;
 const KILL_GRACE_MS = 2000;
+/** Hard fallback after SIGKILL if an escaped grandchild still holds stdout/stderr write ends. */
+const KILL_FALLBACK_MS = KILL_GRACE_MS + 250;
+/** Drain grace after the direct child exits before treating still-open pipes as escaped. */
+const EXIT_DRAIN_GRACE_MS = 1000;
 const MAX_STORED_LINE_BYTES = 64 * 1024;
 const MAX_PENDING_ESCAPE_CHARS = 4096;
 
@@ -333,6 +337,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		let child: ChildProcess | undefined;
 		let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+		let exitTimer: ReturnType<typeof setTimeout> | undefined;
 		let batchTimer: ReturnType<typeof setInterval> | undefined;
 
 		const recordDbError = (op: string, error: unknown, extra = ""): void => {
@@ -416,6 +422,14 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		};
 
 		const onEnd = (stream: StreamName): void => {
+			if (
+				exitTimer !== undefined &&
+				child?.stdout?.readableEnded &&
+				child?.stderr?.readableEnded
+			) {
+				clearTimeout(exitTimer);
+				exitTimer = undefined;
+			}
 			if (finished || capped[stream]) return;
 			const tail = partial[stream] + sanitizer[stream].finish(decoder[stream].end());
 			partial[stream] = "";
@@ -443,6 +457,16 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				killTimer = setTimeout(() => {
 					if (!finished) killGroup("SIGKILL");
 				}, KILL_GRACE_MS);
+			}
+			if (sig === "SIGKILL" && forceKillTimer === undefined) {
+				// A grandchild that called setsid() escapes -pid and can keep the pipe write ends
+				// open forever, so `close` never fires. Destroy our read ends and settle now.
+				forceKillTimer = setTimeout(() => {
+					if (finished) return;
+					child?.stdout?.destroy();
+					child?.stderr?.destroy();
+					finish(signalExitCode("SIGKILL"));
+				}, KILL_FALLBACK_MS);
 			}
 		};
 
@@ -477,6 +501,8 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 				flushBatch();
 				if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
 				if (killTimer !== undefined) clearTimeout(killTimer);
+				if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+				if (exitTimer !== undefined) clearTimeout(exitTimer);
 				if (batchTimer !== undefined) clearInterval(batchTimer);
 				if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
 				try {
@@ -559,16 +585,36 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			}
 		}
 
+		const onStreamError = (stream: StreamName, error: Error): void => {
+			// An 'error' on a piped stdio stream is otherwise unhandled and would crash Pi.
+			recordDbError(`${stream} stream`, error);
+			if (!finished) emitLine("stderr", `[${stream} stream error] ${error.message}`, true);
+		};
+
 		batchTimer = setInterval(flushBatch, BATCH_MS);
 		child.stdout?.on("data", (chunk: Buffer) => onChunk("stdout", chunk));
 		child.stderr?.on("data", (chunk: Buffer) => onChunk("stderr", chunk));
 		child.stdout?.on("end", () => onEnd("stdout"));
 		child.stderr?.on("end", () => onEnd("stderr"));
+		child.stdout?.on("error", (error) => onStreamError("stdout", error));
+		child.stderr?.on("error", (error) => onStreamError("stderr", error));
 
 		child.on("error", (error) => {
 			spawnError = error;
 			emitLine("stderr", `[spawn error] ${error.message}`, true);
 			finish(-1);
+		});
+		child.on("exit", (code, signal) => {
+			if (finished || exitTimer !== undefined) return;
+			const exitCode = code !== null ? code : signal ? signalExitCode(signal) : -1;
+			// `close` stays primary so pipes drain normally; this backstop settles the promise
+			// if a grandchild holds stdout/stderr open after the direct child has exited.
+			exitTimer = setTimeout(() => {
+				if (finished) return;
+				child?.stdout?.destroy();
+				child?.stderr?.destroy();
+				finish(exitCode);
+			}, EXIT_DRAIN_GRACE_MS);
 		});
 		child.on("close", (code, signal) => {
 			const exitCode = code !== null ? code : signal ? signalExitCode(signal) : -1;

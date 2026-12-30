@@ -823,8 +823,7 @@ function computePaging(
 	if (rendered.shown.length === 0) return undefined;
 	if (rendered.omitted === 0 && !result.truncated) return undefined;
 
-	const { scanCapped, budgetExceeded } = result as LineQueryResult & { scanCapped?: boolean };
-	const capped = Boolean(scanCapped || budgetExceeded);
+	const capped = Boolean(result.scanCapped || result.budgetExceeded);
 	if (mode === "tail") {
 		const firstShownLine = rendered.shown[0].line_no;
 		return firstShownLine > 1
@@ -889,7 +888,7 @@ function displaySelectionLine(opts: {
 }): string {
 	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta, summaryMeta } = opts;
 	const shown = rendered.shown;
-	const approx = Boolean((result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded);
+	const approx = Boolean(result.scanCapped || result.budgetExceeded);
 	const suffix = `${degradationNote(result)}${approx ? "; matched count approximate" : ""}`;
 	const clipChars = mode === "summary" && summaryMeta ? summaryMeta.charBudget : MAX_CONTEXT_LINE_CHARS;
 	const lineClipNote = rendered.lineClipped && !basePolicy.includes("line text clipped")
@@ -1894,9 +1893,7 @@ export default function (pi: ExtensionAPI) {
 						end_line: params.end_line,
 					});
 					const flags = degradationFlags(result);
-					const matchedApproximate = Boolean(
-						(result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded,
-					);
+					const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded);
 					const notes = `${degradationNote(flags)}${matchedApproximate ? "; matched count approximate" : ""}`;
 					const n = result.matched_count;
 					const summaryLine = countQueryMode === "count"
@@ -1985,7 +1982,7 @@ export default function (pi: ExtensionAPI) {
 					result.truncated ||
 						result.lines.length < result.matched_count ||
 						result.lines.length < result.total_lines ||
-						(result as LineQueryResult & { scanCapped?: boolean }).scanCapped ||
+						result.scanCapped ||
 						result.budgetExceeded,
 				);
 				let hint = needsMenu ? fullQueryHint(call.id) : shortQueryHint(call.id);
@@ -2051,9 +2048,7 @@ export default function (pi: ExtensionAPI) {
 						: result.lines.map((line) => line.line_no),
 				);
 				const resultFlags = degradationFlags(result);
-				const matchedApproximate = Boolean(
-					(result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded,
-				);
+				const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded);
 				const approximateFlag = matchedApproximate ? { matchedApproximate: true } : {};
 				return textResult(
 					bounder.boundContext([headerWith(finalPolicy), hint, rendered.body].filter(Boolean).join("\n")),

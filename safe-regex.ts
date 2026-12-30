@@ -950,9 +950,10 @@ class NativeScreen {
 		return { ...inner, isAssert: false, isGroup: true, heavyHere: false, variableQuant: false };
 	}
 
-	private readHexEscape(): { value: string; length: number } | undefined {
-		const rest = this.src.slice(this.pos + 2);
-		const hex = this.src[this.pos + 1] === "x"
+	/** `backslashPos` is the index of the leading `\`; unlike Parser, `this.pos` sits on the escape letter. */
+	private readHexEscape(backslashPos: number): { value: string; length: number } | undefined {
+		const rest = this.src.slice(backslashPos + 2);
+		const hex = this.src[backslashPos + 1] === "x"
 			? /^([0-9a-fA-F]{2})/.exec(rest)
 			: /^(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/.exec(rest);
 		if (!hex) {
@@ -1001,7 +1002,7 @@ class NativeScreen {
 			return charInfo(firstChar("\0"));
 		}
 		if (ch === "x" || ch === "u") {
-			const escaped = this.readHexEscape();
+			const escaped = this.readHexEscape(this.pos - 1);
 			if (!escaped) return baseInfo();
 			this.pos += escaped.length;
 			return charInfo(firstChar(escaped.value));
@@ -1084,7 +1085,7 @@ class NativeScreen {
 				return { char: CONTROL_ESCAPES[next], any: false };
 			}
 			if (next === "x" || next === "u") {
-				const escaped = this.readHexEscape();
+				const escaped = this.readHexEscape(this.pos);
 				if (!escaped) return { any: false };
 				this.pos += escaped.length;
 				return { char: escaped.value, any: false };
@@ -1147,6 +1148,10 @@ function isPrintableAscii(ch: string): boolean {
  */
 export function requiredLiteral(pattern: string): string | undefined {
 	if (!isNativeSafeRegex(pattern)) return undefined;
+	// Hex/unicode escapes can consume 2, 4, or braces-delimited hex digits; skipping only
+	// `\` + 1 char would treat the remaining hex digits as mandatory literal text and cause
+	// SQL prefilter false negatives (e.g. `\u0041bc` matching "Abc").
+	if (/\\[xu]/.test(pattern)) return undefined;
 	let best = "";
 	let run = "";
 	const flush = (): void => {

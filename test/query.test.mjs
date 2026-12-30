@@ -4,6 +4,7 @@ import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { cleanupDir, db as dbMod, tempDir } from "./harness.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -244,6 +245,55 @@ test("queryLlm sends x-session-ephemeral: 1, records usage/query, and does not m
 	assert.equal(JSON.stringify(history), historySnapshot);
 	assert.equal(captured.context.messages.length, 1);
 	assert.equal("messages" in ctx, false);
+});
+
+test("queryLlm returns the answer and records ephemeral_queries even when appendUsage throws", async () => {
+	const dir = tempDir("pi-spool-query-usage-");
+	const database = new dbMod.ToolCallsDB(join(dir, "calls.sqlite"));
+	const call = makeCall();
+	database.createCall(call);
+	database.appendLines(CALL_ID, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "looking for errors" },
+		{ seq: 2, stream: "stderr", line_no: 1, text: "AssertionError: boom" },
+	]);
+	const usage = { input: 12, output: 4, totalTokens: 16 };
+	const ctx = {
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => ({
+				content: [{ type: "text", text: "AssertionError: boom on [stderr:1]" }],
+				usage,
+				provider: "local",
+				model: "active-model",
+			}),
+		},
+		appendUsage: () => {
+			throw new Error("usage sink unavailable");
+		},
+	};
+	try {
+		const answer = await queryLlm(ctx, database, {
+			call,
+			question: "What failed?",
+			config: makeConfig(),
+		});
+		assert.equal(answer.text, "AssertionError: boom on [stderr:1]");
+		assert.equal(answer.linesProvided, 2);
+		assert.equal(answer.usage, usage);
+
+		const rows = database.db.prepare("SELECT * FROM ephemeral_queries").all();
+		assert.equal(rows.length, 1, "ephemeral_queries row must still be recorded");
+		assert.equal(rows[0].call_id, CALL_ID);
+		assert.equal(rows[0].mode, "llm");
+		assert.equal(rows[0].lines_provided, 2);
+		assert.equal(rows[0].response_chars, answer.text.length);
+		assert.equal(rows[0].error, null);
+		assert.match(rows[0].header_sent, /"x-session-ephemeral":"1"/);
+	} finally {
+		database.close();
+		cleanupDir(dir);
+	}
 });
 
 test("queryLlm resolves config.ephemeralModel via modelRegistry.find and still sends the ephemeral header", async () => {
