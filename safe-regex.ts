@@ -902,9 +902,10 @@ class NativeScreen {
 			if (!m) return undefined;
 			const min = Number(m[1]);
 			const max = m[2] === undefined ? min : m[2] === "" ? Infinity : Number(m[2]);
-			// Symmetric with the Parser's MAX_REPEAT cap: huge brace counts are routed to the
-			// NFA (which rejects them into literal fallback) instead of V8's native RegExp.
-			if (max < min || min > MAX_REPEAT || max > MAX_REPEAT) {
+			// Symmetric with the Parser's MAX_REPEAT cap (unbounded max = Infinity is allowed):
+			// huge finite brace counts are routed to the NFA (which rejects them into literal
+			// fallback) instead of V8's native RegExp.
+			if (max < min || min > MAX_REPEAT || (max !== Infinity && max > MAX_REPEAT)) {
 				this.unsafe = true;
 				return undefined;
 			}

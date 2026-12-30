@@ -3176,6 +3176,8 @@ test("safe-regex: NativeScreen bounds brace quantifiers symmetrically with the P
 	assert.equal(isNativeSafeRegex("a{1001}"), false, "excessive repeat is rejected by the screen too");
 	assert.throws(() => compileSafeRegex("a{1001}"), /quantifier exceeds 1000/);
 	assert.equal(isNativeSafeRegex("a{1000}"), true);
+	assert.equal(isNativeSafeRegex("a{2,}"), true, "unbounded brace repeat stays on the native fast path");
+	assert.equal(isNativeSafeRegex("a{1001,}"), false, "min bound above MAX_REPEAT is rejected");
 });
 
 test("runner: non-finite and negative stream caps are sanitized", async (t) => {
