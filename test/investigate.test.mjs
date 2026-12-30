@@ -953,3 +953,51 @@ test("small main-session bounder does not truncate delivered read_lines lines", 
 		cleanupDir(dir);
 	}
 });
+
+test("investigate shares one cumulative regex budget across every read_lines call", async () => {
+	const { db, dir, call } = setupDb(["alpha", "beta", "gamma"], []);
+	const budgets = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		if (filter?.regex_budget) budgets.push(filter.regex_budget);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { pattern: "a", limit: 1 })] },
+			{ content: [toolBlock("r2", "read_lines", { start_line: 2, limit: 1 })] },
+			{ content: [textBlock("Shared budget done.")] },
+		]);
+		await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Shared budget" },
+		);
+		assert.equal(budgets.length, 2);
+		assert.equal(budgets[0], budgets[1], "one RegexBudget instance shared across the whole agent loop");
+		assert.equal(budgets[0].deadlineMs, budgets[1].deadlineMs);
+		assert.ok(budgets[0].calls >= 2, "call count accumulates on the shared budget");
+
+		// Expire the shared budget before a further read: degradation is disclosed, not silent.
+		const expiring = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { pattern: ".*.*.*b", limit: 10 })] },
+			{ content: [textBlock("After expiry")] },
+		]);
+		const rawGetLines2 = db.getLines;
+		db.getLines = (id, filter) => {
+			const shared = filter?.regex_budget;
+			if (shared) shared.deadlineMs = Date.now() - 1;
+			return rawGetLines2(id, filter);
+		};
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: expiring.defaultModel, modelRegistry: expiring },
+			{ call, question: "Expired budget" },
+		);
+		assert.equal(result.details.budgetExceeded, true);
+		assert.equal(result.structuredContent.budgetExceeded, true);
+		const expiredToolResult = expiring.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		assert.match(expiredToolResult.content[0].text, /regex budget exceeded — partial results/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

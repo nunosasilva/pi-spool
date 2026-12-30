@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ToolCallsConfig } from "./config.ts";
-import { MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
+import { createRegexBudget, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
 import type { CallRecord, EphemeralQueryRecord, LineRecord } from "./types.ts";
 
 /** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
@@ -107,6 +107,8 @@ const HEADER_RESERVE = 220;
 const MIN_TOOL_BODY_CHARS = 64;
 const MIN_CHAR_BUDGET = 320;
 const MAX_RANGES_SHOWN = 20;
+/** One shared wall-clock ceiling for all read_lines regex scans in an investigation. */
+const INVESTIGATE_REGEX_BUDGET_MS = 1000;
 const STREAMS = new Set(["stdout", "stderr", "both"]);
 const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
 
@@ -357,6 +359,7 @@ export async function investigate(
 		MAX_TOOL_CALLS_PER_TURN_CAP,
 	);
 	const headers = forcedHeader(deps.config);
+	const regexBudget = createRegexBudget(INVESTIGATE_REGEX_BUDGET_MS);
 	let model: InvestigateModel;
 	let modelLabel = "unknown";
 	let turnCharBudget = TOOL_RESULT_CHARS;
@@ -597,6 +600,7 @@ export async function investigate(
 					start_line: startLine as number | undefined,
 					end_line: endLine as number | undefined,
 					limit,
+					regex_budget: regexBudget,
 				});
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
