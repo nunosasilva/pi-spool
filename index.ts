@@ -869,9 +869,17 @@ const queryParameters = Type.Object({
 	around: Type.Optional(
 		Type.Integer({ minimum: 0, description: "Context lines around each match; implies mode around when mode is omitted" }),
 	),
-	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max lines to return, capped by maxQueryLines" })),
+	limit: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description: "Max lines to return, capped by maxQueryLines (rejected by count/exists)",
+		}),
+	),
 	offset: Type.Optional(
-		Type.Integer({ minimum: 0, description: "Skip this many matched lines (ignored by summary; rejected by around/errors/llm)" }),
+		Type.Integer({
+			minimum: 0,
+			description: "Skip this many matched lines (ignored by summary; rejected by around/errors/llm/count/exists)",
+		}),
 	),
 	question: Type.Optional(
 		Type.String({ description: "Question for the ephemeral LLM; supplying it implies mode llm" }),

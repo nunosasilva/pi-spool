@@ -187,9 +187,11 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 		"pendingToolCalls",
 		"stoppedAtMaxTurns",
 		"rangesOmitted",
+		"duplicateReads",
 	]) {
 		assert.ok(props[key], `missing optional schema field ${key}`);
 	}
+	assert.equal(props.duplicateReads.type, "integer");
 	assert.equal(props.ranges_shown.type, "array");
 	assert.equal(props.ephemeral.type, "boolean");
 	assert.equal(props.linesOmittedByCharBudget.type, "integer");
@@ -1075,7 +1077,7 @@ test("cumulative regex scan ceiling is enforced across multiple patterned reads"
 				},
 				content: [toolBlock("r1", "read_lines", { pattern: "needle", limit: 10 })],
 			},
-			{ content: [toolBlock("r2", "read_lines", { pattern: "needle", limit: 10 })] },
+			{ content: [toolBlock("r2", "read_lines", { pattern: "needle", start_line: 2, limit: 10 })] },
 			{ content: [textBlock("Done.")] },
 		]);
 		const result = await investigate(
@@ -1249,6 +1251,144 @@ test("investigate initial prompt renders the full expected_ec_spec, not the lega
 				`expected ${expected} in investigate metadata`,
 			);
 		}
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("repeated read_lines calls across turns are skipped without re-querying the DB or double-counting lines", async () => {
+	const stdoutTexts = ["PASS one", "FAIL two", "FAIL three", "PASS four"];
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("dup1", "read_lines", { pattern: "FAIL", limit: 10 })] },
+			{ content: [toolBlock("dup2", "read_lines", { pattern: "FAIL", limit: 10 })] },
+			{ content: [textBlock("Found the FAIL lines.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "What failed?", pattern: "FAIL", regex: true },
+		);
+		assert.equal(filters.length, 1, "db.getLines invoked once for the repeated call");
+		assert.deepEqual(filters[0].pattern, "FAIL");
+		assert.equal(filters[0].regex, true);
+		assert.equal(filters[0].limit, 10);
+
+		const firstToolResult = registry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "dup1");
+		const secondToolResult = registry.calls[2].messagesSnapshot.find((m) => m.toolCallId === "dup2");
+		assert.equal(firstToolResult.isError, false);
+		assert.match(firstToolResult.content[0].text, /\[stdout:2\] FAIL two/);
+		assert.equal(secondToolResult.isError, false);
+		assert.match(
+			secondToolResult.content[0].text,
+			/Already read these exact lines in turn 1; choose a different range\/pattern or answer now\./,
+		);
+		assert.ok(!secondToolResult.content[0].text.includes("[stdout:2]"), "no lines delivered on the duplicate");
+
+		assert.equal(result.details.linesProvided, 2, "linesProvided is not doubled");
+		assert.equal(result.structuredContent.lines_provided, 2);
+		assert.deepEqual(result.details.rangesShown, ["stdout:2-3"]);
+		assert.deepEqual(result.structuredContent.ranges_shown, ["stdout:2-3"]);
+		assert.equal(result.details.linesOmittedByCharBudget, undefined);
+		assert.equal(result.details.duplicateReads, 1);
+		assert.equal(result.structuredContent.duplicateReads, 1);
+		assert.equal(ephemeralQueries(db)[0].lines_provided, 2);
+		assert.match(result.text, /Found the FAIL lines\.; 1 duplicate reads skipped/);
+		assert.match(
+			registry.calls[0].context.systemPrompt,
+			/Do not re-read the same range or pattern twice/,
+		);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("read_lines signature collapses default-equivalent args, preserves pattern case, and executes distinct args", async () => {
+	const stdoutTexts = ["FAIL alpha", "fail beta", "PASS gamma", "FAIL delta"];
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("n1", "read_lines", { pattern: "FAIL", limit: 10 })] },
+			{
+				content: [
+					toolBlock("n2", "read_lines", {
+						pattern: "FAIL",
+						stream: "both",
+						regex: true,
+						start_line: 1,
+						limit: 10,
+					}),
+				],
+			},
+			{ content: [toolBlock("n3", "read_lines", { pattern: "fail", limit: 10 })] },
+			{ content: [toolBlock("n4", "read_lines", { pattern: "FAIL", start_line: 3, limit: 10 })] },
+			{ content: [toolBlock("n5", "read_lines", { pattern: "FAIL", limit: 5 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Compare filters" },
+		);
+		assert.equal(filters.length, 4, "only the default-equivalent n2 call is skipped");
+		assert.deepEqual(
+			filters.map((f) => [f.pattern, f.start_line ?? null, f.limit]),
+			[
+				["FAIL", null, 10],
+				["fail", null, 10],
+				["FAIL", 3, 10],
+				["FAIL", null, 5],
+			],
+		);
+		const dup = registry.calls[2].messagesSnapshot.find((m) => m.toolCallId === "n2");
+		assert.match(dup.content[0].text, /Already read these exact lines in turn 1/);
+		assert.equal(result.details.duplicateReads, 1);
+		assert.equal(result.structuredContent.duplicateReads, 1);
+		assert.match(result.text, /Done\.; 1 duplicate reads skipped/);
+
+		// Empty pattern and omitted pattern are equivalent, and an irrelevant regex flag does not
+		// split the key; distinct limits still execute normally.
+		filters.length = 0;
+		const plain = makeRegistry([
+			{ content: [toolBlock("p1", "read_lines", { start_line: 1, limit: 2 })] },
+			{
+				content: [
+					toolBlock("p2", "read_lines", {
+						start_line: 1,
+						stream: "both",
+						pattern: "",
+						regex: false,
+						limit: 2,
+					}),
+				],
+			},
+			{ content: [toolBlock("p3", "read_lines", { limit: 3 })] },
+			{ content: [textBlock("Plain done.")] },
+		]);
+		const plainResult = await investigate(
+			{ db, config: makeConfig(), boundContext, model: plain.defaultModel, modelRegistry: plain },
+			{ call, question: "Plain ranges", maxLinesPerTurn: 10 },
+		);
+		assert.equal(filters.length, 2);
+		assert.deepEqual(filters.map((f) => f.limit), [2, 3]);
+		const plainDup = plain.calls[2].messagesSnapshot.find((m) => m.toolCallId === "p2");
+		assert.match(plainDup.content[0].text, /Already read these exact lines in turn 1/);
+		assert.equal(plainResult.details.duplicateReads, 1);
+		assert.equal(plainResult.details.linesProvided, 5, "2 + 3 delivered lines, duplicate not counted");
+		assert.equal(plainResult.text, "Plain done.; 1 duplicate reads skipped");
 	} finally {
 		db.close();
 		cleanupDir(dir);

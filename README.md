@@ -6,7 +6,7 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 |---|---|
 | `spool-execute` | Run a shell command in the working directory with `command` **or** `script_path` (script file confined inside `cwd` after symlinks, ≤1 MiB, ideal with `write` for multi-line scripts), honoring Pi's Bash settings (`shellPath`, `shellCommandPrefix`); usually pass only `command`: small outputs return directly, large ones return a short tail (last 2 lines / ≤256 chars, with a `next:` pointer to earlier lines and a call ID) while captured output stays in SQLite; `output_lines` (`0`, positive `N`, or `"all"`) overrides returned line text, and `expected_ec` defaults to `0` (`"any"` or `[0,1]` when multiple exit codes are acceptable) |
 | `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`, `count`, `exists`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; `count` / `exists` give cheap deterministic answers (`count: <N> matching lines (of <total> stored)` or `exists: true|false (<N> matching lines)`) without loading matching lines into context; clipped sequential results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, `count` / `exists`, and the LLM `answer` text for codemode scripts |
-| `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
+| `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, repeated identical `read_lines` calls are deduplicated (canonical effective filter, `duplicateReads` disclosed), `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch (`ec` rows show `exp any`, `exp 0|1`, etc.), **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
 | `spool-delete` | Guarded maintenance (requires `confirm: true`, age cutoffs, never deletes current session by default); also `/spool prune [days|days=N] [--yes]` (default 7 days, `days > 0`; previews affected calls first; `--yes` confirms) |
 
@@ -15,6 +15,14 @@ a small bounded window of output (defaults: 160 lines / 16000 chars, further cap
 active model's `contextWindow` when available), with `x-session-ephemeral: 1` in the HTTP headers
 so the local AI server can treat it as a cheap ephemeral session. It does not touch the main session
 context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
+
+`spool-investigate` deduplicates repeated `read_lines` calls: a canonical signature of the effective
+filter (stream, pattern, regex, start_line, end_line, effective requested limit — normalizing
+default-equivalent args while keeping pattern case) maps to the first turn that executed it. A repeat
+skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
+choose a different range/pattern or answer now.` instead of duplicating lines in the transcript, and
+reports `duplicateReads` in `details`/`structuredContent` plus `; N duplicate reads skipped` in the
+answer when positive.
 
 `spool-list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
 lines by default, rejecting patterns over 500 chars and marking `[scan capped]` when a budget stops the scan)

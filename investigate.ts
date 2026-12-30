@@ -13,6 +13,7 @@ export const INVESTIGATE_SYSTEM_PROMPT =
 	"Use only the call metadata and numbered lines returned by the read_lines tool. " +
 	"Use read_lines to inspect numbered lines by range (start_line, end_line, limit), stream, or pattern (regex or literal), paging through large output across turns. " +
 	"Each turn has a bounded tool-call, line, and character budget, so prefer a few targeted reads over broad fan-out. " +
+	"Do not re-read the same range or pattern twice; reuse what was already returned or answer now. " +
 	"Cite relevant [stream:line_no] lines, be concise, and stop as soon as you are confident. " +
 	"Never speculate about lines you have not seen.";
 
@@ -52,6 +53,9 @@ export const investigateOutputSchema = Type.Object({
 	),
 	rangesOmitted: Type.Optional(
 		Type.Integer({ description: "Number of line ranges omitted because rangesShown is capped at 20" }),
+	),
+	duplicateReads: Type.Optional(
+		Type.Integer({ description: "Number of repeated read_lines calls skipped because the exact same lines were already read" }),
 	),
 });
 
@@ -206,6 +210,31 @@ function parseToolArgs(raw: unknown): Record<string, unknown> {
 
 function isPositiveInt(value: unknown): boolean {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+/**
+ * Canonical key for an effective read_lines filter. Default-equivalent forms collapse
+ * (omitted/"" pattern, omitted/"both" stream, omitted/true regex, omitted/1 start_line,
+ * omitted/default limit), while the pattern itself stays case-sensitive.
+ */
+function readLinesSignature(opts: {
+	stream?: string;
+	pattern?: string;
+	regex?: boolean;
+	startLine?: number;
+	endLine?: number;
+	limit: number;
+}): string {
+	const pattern = typeof opts.pattern === "string" && opts.pattern !== "" ? opts.pattern : "";
+	return JSON.stringify([
+		opts.stream ?? "both",
+		pattern,
+		// An empty pattern disables matching, so regex has no effect; otherwise undefined means true.
+		pattern === "" ? true : opts.regex !== false,
+		opts.startLine ?? 1,
+		opts.endLine ?? null,
+		opts.limit,
+	]);
 }
 
 /** Compact range labels for the exact lines actually provided, e.g. stdout:1-100. */
@@ -431,6 +460,9 @@ export async function investigate(
 	let pendingToolCalls = 0;
 	let tokenLimitHit = false;
 	let charsUsedAllTurns = 0;
+	/** Canonical read_lines signature -> first turn that executed it. */
+	const executedReads = new Map<string, number>();
+	let duplicateReads = 0;
 
 	const record = (text: string, error?: string): void => {
 		const row: EphemeralQueryRecord = {
@@ -597,10 +629,30 @@ export async function investigate(
 					continue;
 				}
 
-				const limit = Math.min(
-					requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number),
-					maxLinesPerTurn - turnLinesUsed,
-				);
+				const effectiveRequestedLimit = requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number);
+				const limit = Math.min(effectiveRequestedLimit, maxLinesPerTurn - turnLinesUsed);
+				const signature = readLinesSignature({
+					stream: stream as string | undefined,
+					pattern: pattern as string | undefined,
+					regex: regex as boolean | undefined,
+					startLine: startLine as number | undefined,
+					endLine: endLine as number | undefined,
+					limit: effectiveRequestedLimit,
+				});
+				const firstTurn = executedReads.get(signature);
+				if (firstTurn !== undefined) {
+					duplicateReads++;
+					pushToolResult(
+						toolCallId,
+						toolName,
+						clipEphemeral(
+							`Already read these exact lines in turn ${firstTurn}; choose a different range/pattern or answer now.`,
+							512,
+						),
+						false,
+					);
+					continue;
+				}
 				const available = remainingChars - TOOL_RESULT_MARGIN;
 				// Only actual regex scans consume the cumulative budget: literal/no-pattern reads
 				// have no regex deadline (they remain bounded by the 100k-line scan cap), and
@@ -623,6 +675,7 @@ export async function investigate(
 				} finally {
 					if (scanBudget) remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
 				}
+				executedReads.set(signature, turn);
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
 					budgetExceeded: lineResult.budgetExceeded,
@@ -707,6 +760,7 @@ export async function investigate(
 	}
 	if (tokenLimitHit) disclosure.push("stopped at token limit");
 	if (rangesOmitted > 0) disclosure.push(`+${rangesOmitted} more ranges`);
+	if (duplicateReads > 0) disclosure.push(`${duplicateReads} duplicate reads skipped`);
 	const suffix = disclosure.length > 0 ? `; ${disclosure.join("; ")}` : "";
 	const base = finalAnswer.trimEnd() || "(no final answer)";
 	const text = boundAnswerWithDisclosure(deps.boundContext, base, suffix);
@@ -719,6 +773,7 @@ export async function investigate(
 		...(pendingToolCalls > 0 ? { pendingToolCalls } : {}),
 		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),
 		...(rangesOmitted > 0 ? { rangesOmitted } : {}),
+		...(duplicateReads > 0 ? { duplicateReads } : {}),
 	};
 	const details = {
 		id: call.id,
