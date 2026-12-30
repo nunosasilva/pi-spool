@@ -902,3 +902,54 @@ test("rangesOmitted is reported and +N more ranges survives boundContext clippin
 		cleanupDir(dir);
 	}
 });
+
+test("ephemeral read_lines results are not re-clipped by the main-session bounder", async () => {
+	const longLines = Array.from({ length: 200 }, (_, i) => `row ${i + 1} ${"x".repeat(80)}`);
+	const { db, dir, call } = setupDb(longLines, []);
+	try {
+		// max_turns: 2 yields ~16 KiB/turn > the main bounder's 10 KiB default.
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { limit: 1000 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const mainBound = (text) => boundContext(text, 10 * 1024);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext: mainBound, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Large page", maxTurns: 2 },
+		);
+		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		const delivered = toolResult.content[0].text.split("\n").filter((l) => /^\[stdout:\d+\] /.test(l));
+		assert.equal(result.structuredContent.lines_provided, delivered.length, "accounting matches delivered lines");
+		assert.equal(result.details.linesOmittedByCharBudget, longLines.length - delivered.length);
+		assert.ok(!toolResult.content[0].text.includes("… [result clipped]"), "main bounder did not clip tool result");
+		assert.ok(toolResult.content[0].text.length > 10 * 1024, "ephemeral budget exceeds main cap");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("small main-session bounder does not truncate delivered read_lines lines", async () => {
+	const shortLines = Array.from({ length: 100 }, (_, i) => `line ${i + 1} short`);
+	const { db, dir, call } = setupDb(shortLines, []);
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { limit: 100 })] },
+			{ content: [textBlock("Done.")] },
+		]);
+		const smallBound = (text) => boundContext(text, 2048);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext: smallBound, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "All short lines" },
+		);
+		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		const delivered = toolResult.content[0].text.split("\n").filter((l) => /^\[stdout:\d+\] /.test(l));
+		assert.equal(delivered.length, 100);
+		assert.equal(result.structuredContent.lines_provided, 100);
+		assert.equal(result.details.linesOmittedByCharBudget, undefined);
+		assert.ok(!toolResult.content[0].text.includes("… [result clipped]"));
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});

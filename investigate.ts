@@ -71,8 +71,6 @@ export interface InvestigateDeps {
 	};
 	appendUsage?: (record: any) => void;
 	signal?: AbortSignal;
-	/** Optional override for the derived cumulative (all-turns) tool-result character budget. */
-	maxContextChars?: number;
 }
 
 export interface InvestigateArgs {
@@ -223,9 +221,39 @@ export function formatRanges(lines: LineRecord[]): string[] {
 	return ranges;
 }
 
+const EPHEMERAL_LINE_CHARS = 8 * 1024;
+const EPHEMERAL_CLIP_SUFFIX = "… [clip]";
+const EPHEMERAL_RESULT_CLIP_NOTE = "… [result clipped]";
+const NUMBERED_LINE_RE = /^\[(stdout|stderr):\d+\] /;
+
+/** Clip one line to EPHEMERAL_LINE_CHARS using the ephemeral budget, not the main bounder. */
+function clipEphemeralLine(raw: string): { text: string; clipped: boolean } {
+	if (raw.length <= EPHEMERAL_LINE_CHARS) return { text: raw, clipped: false };
+	return {
+		text: `${raw.slice(0, EPHEMERAL_LINE_CHARS - EPHEMERAL_CLIP_SUFFIX.length)}${EPHEMERAL_CLIP_SUFFIX}`,
+		clipped: true,
+	};
+}
+
+/** Bound ephemeral tool-result text against an explicit char budget, never the main-session bounder. */
+function clipEphemeral(text: string, maxChars: number): string {
+	if (maxChars <= 0) return EPHEMERAL_RESULT_CLIP_NOTE;
+	const kept: string[] = [];
+	let chars = 0;
+	for (const rawLine of text.split("\n")) {
+		const line = clipEphemeralLine(rawLine).text;
+		const candidate = kept.length ? `${kept.join("\n")}\n${line}` : line;
+		if (candidate.length + EPHEMERAL_RESULT_CLIP_NOTE.length + 1 > maxChars) {
+			return kept.length ? `${kept.join("\n")}\n${EPHEMERAL_RESULT_CLIP_NOTE}` : EPHEMERAL_RESULT_CLIP_NOTE;
+		}
+		kept.push(line);
+		chars = candidate.length;
+	}
+	return kept.join("\n");
+}
+
 function renderToolLines(
 	lines: LineRecord[],
-	boundContext: (text: string) => string,
 	budget: number,
 ): { text: string; shown: LineRecord[]; lineTextClipped: boolean; linesOmittedByCharBudget: number } {
 	const rendered: string[] = [];
@@ -234,7 +262,9 @@ function renderToolLines(
 	let lineTextClipped = false;
 	for (const line of lines) {
 		const rawFormatted = `[${line.stream}:${line.line_no}] ${line.text}`;
-		const formatted = boundContext(rawFormatted);
+		const bounded = clipEphemeralLine(rawFormatted);
+		const formatted = bounded.text;
+		if (bounded.clipped) lineTextClipped = true;
 		if (formatted.length < rawFormatted.length) lineTextClipped = true;
 		const cost = formatted.length + (rendered.length > 0 ? 1 : 0);
 		if (rendered.length > 0 && chars + cost > budget) break;
@@ -508,7 +538,7 @@ export async function investigate(
 					pushToolResult(
 						toolCallId,
 						toolName,
-						deps.boundContext(remainingChars >= detail.length ? detail : BUDGET_EXHAUSTED_TEXT),
+						clipEphemeral(remainingChars >= detail.length ? detail : BUDGET_EXHAUSTED_TEXT, 512),
 						true,
 					);
 					continue;
@@ -517,7 +547,7 @@ export async function investigate(
 					pushToolResult(
 						toolCallId,
 						toolName,
-						deps.boundContext(`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`),
+						clipEphemeral(`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`, 512),
 						true,
 					);
 					continue;
@@ -549,7 +579,7 @@ export async function investigate(
 					pushToolResult(
 						toolCallId,
 						toolName,
-						deps.boundContext(`Invalid read_lines arguments: ${invalid.join(", ")}`),
+						clipEphemeral(`Invalid read_lines arguments: ${invalid.join(", ")}`, 512),
 						true,
 					);
 					continue;
@@ -586,25 +616,40 @@ export async function investigate(
 
 				let rendered = renderToolLines(
 					lineResult.lines,
-					deps.boundContext,
 					Math.max(0, available - HEADER_RESERVE),
 				);
 				let header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
 				for (let pass = 0; pass < 3 && header.length + 1 + rendered.text.length > available; pass++) {
 					rendered = renderToolLines(
 						lineResult.lines,
-						deps.boundContext,
 						Math.max(0, available - header.length - 1),
 					);
 					header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
 				}
-				const resultText = deps.boundContext([header, rendered.text].join("\n"));
-				pushToolResult(toolCallId, toolName, resultText, false);
-				turnLinesUsed += rendered.shown.length;
-				linesProvided += rendered.shown.length;
-				linesOmittedByCharBudget += rendered.linesOmittedByCharBudget;
-				if (rendered.lineTextClipped) lineTextClipped = true;
-				const ranges = formatRanges(rendered.shown);
+				const resultText = clipEphemeral([header, rendered.text].join("\n"), available);
+				// Count only lines actually present in the delivered toolResult (final clip may drop more).
+				const deliveredLineCount = resultText.split("\n").filter((l) => NUMBERED_LINE_RE.test(l)).length;
+				const deliveredShown = rendered.shown.slice(0, deliveredLineCount);
+				const deliveredOmitted = Math.max(
+					rendered.linesOmittedByCharBudget,
+					lineResult.lines.length - deliveredShown.length,
+				);
+				const deliveredClipped = rendered.lineTextClipped || resultText.includes(EPHEMERAL_CLIP_SUFFIX);
+				if (deliveredClipped) lineTextClipped = true;
+				let finalResult = resultText;
+				if (
+					deliveredShown.length !== rendered.shown.length ||
+					deliveredOmitted !== rendered.linesOmittedByCharBudget
+				) {
+					const correctedHeader = buildHeader(deliveredShown.length, deliveredClipped, deliveredOmitted);
+					const deliveredBody = resultText.split("\n").filter((l) => NUMBERED_LINE_RE.test(l)).join("\n");
+					finalResult = clipEphemeral([correctedHeader, deliveredBody].filter(Boolean).join("\n"), available);
+				}
+				pushToolResult(toolCallId, toolName, finalResult, false);
+				turnLinesUsed += deliveredShown.length;
+				linesProvided += deliveredShown.length;
+				linesOmittedByCharBudget += deliveredOmitted;
+				const ranges = formatRanges(deliveredShown);
 				totalRanges += ranges.length;
 				for (const range of ranges) {
 					if (rangesShown.length < MAX_RANGES_SHOWN) rangesShown.push(range);
