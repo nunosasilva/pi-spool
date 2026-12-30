@@ -3216,3 +3216,68 @@ test("session_shutdown defers closing the DB until an in-flight spool-execute dr
 	// Once drained, the deferred close has released the handle.
 	for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, isolatedCtx);
 });
+
+test("session_shutdown defers DB close until spool-query LLM and spool-investigate drain", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'drain line\\n'", output_lines: 0 });
+	const id = run.details.id;
+	let release;
+	const gate = new Promise((resolve) => { release = resolve; });
+	const queryCtx = makeCtx(env.pi, {
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => {
+				await gate;
+				return {
+					content: [{ type: "text", text: "query answer" }],
+					usage: { input: 1, output: 1 },
+					provider: "local",
+					model: "active-model",
+					stopReason: "stop",
+				};
+			},
+			streamSimple: () => ({
+				async result() {
+					await gate;
+					return {
+						role: "assistant",
+						api: "openai-completions",
+						provider: "local",
+						model: "active-model",
+						content: [{ type: "text", text: "investigate answer" }],
+						usage: { input: 1, output: 1 },
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+				},
+			}),
+		},
+	});
+	const pendingQuery = tools.get("spool-query").execute(
+		"call-shutdown-query", { id, question: "What?" }, undefined, () => {}, queryCtx.ctx,
+	);
+	const pendingInvestigate = tools.get("spool-investigate").execute(
+		"call-shutdown-inv", { id, question: "What?" }, undefined, () => {}, queryCtx.ctx,
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, queryCtx.ctx);
+	const during = await tools.get("spool-list").execute(
+		"call-shutdown-during", {}, undefined, () => {}, queryCtx.ctx,
+	);
+	assert.equal(during.isError, true);
+	assert.match(textOf(during), /pi-spool is shutting down/);
+	assert.doesNotMatch(textOf(during), /SPOOL STORAGE ERROR/);
+	release();
+	const [queryResult, invResult] = await Promise.all([pendingQuery, pendingInvestigate]);
+	assert.equal(queryResult.isError, undefined);
+	assert.match(textOf(queryResult), /query answer/);
+	assert.equal(invResult.isError, undefined);
+	assert.match(textOf(invResult), /investigate answer/);
+	const doctorCtx = makeCtx(env.pi);
+	await commands.get("spool").handler("doctor", doctorCtx.ctx);
+	assert.equal(
+		doctorCtx.notifications.some((n) =>
+			n.message.includes("database is not open") || n.message.includes("pi-spool is shutting down")),
+		false,
+		"shutdown lifecycle must not pollute the doctor ring",
+	);
+});

@@ -570,10 +570,10 @@ test("doctor: /spool doctor works when DB initialization fails", async () => {
 });
 
 test("spool-execute rejects non-positive and non-finite timeout_ms", async () => {
-	for (const timeout_ms of [-5, 0, NaN, Infinity]) {
+	for (const timeout_ms of [-5, 0, 1.5, NaN, Infinity]) {
 		const res = await execute({ command: "true", timeout_ms });
 		assert.equal(res.isError, true);
-		assert.match(textOf(res), /timeout_ms must be a finite number >= 1/);
+		assert.match(textOf(res), /timeout_ms must be an integer >= 1/);
 	}
 });
 
@@ -606,6 +606,8 @@ test("doctor: a non-storage per-call snippet error keeps collected rows and disc
 		);
 		assert.equal(result.isError, undefined);
 		assert.equal(result.details.snippetErrors, 1);
+		assert.equal(result.structuredContent.snippetErrors, 1);
+		assert.ok("snippetErrors" in tools.get("spool-list").outputSchema.properties);
 		const text = textOf(result);
 		assert.match(text, /1 snippet lookup\(s\) failed$/m);
 		assert.match(text, /snippet-partial/, "good rows are retained");

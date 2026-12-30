@@ -220,7 +220,7 @@ process group and destroys still-open stdio before settling, and a post-SIGKILL 
 SIGKILL) destroys stdio if an escaped grandchild holds the write ends open (on Windows, `taskkill /t /f`
 replaces `process.kill(-pid)`). Audit rows for ephemeral LLM calls record header names and the mandatory
 `x-session-ephemeral: 1` marker but redact all other header values so configured auth headers never land in
-plaintext in SQLite.
+plaintext in newly written SQLite rows (older pre-existing rows are not scrubbed).
 
 Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
 in an existing Pi session. Use `/spool stats`, `/spool doctor`, `/spool prune [days|days=N] [--yes]` (default 7 days,

@@ -502,6 +502,8 @@ function ensureState(cwd?: string): {
 function safeEnsureState(toolName: string, cwd?: string):
 	| { state: ReturnType<typeof ensureState>; error?: undefined }
 	| { state?: undefined; error: string } {
+	// Shutdown lifecycle rejection is not a storage failure: never add it to the doctor ring.
+	if (shutdownPending) return { error: "pi-spool is shutting down" };
 	try {
 		return { state: ensureState(cwd) };
 	} catch (err) {
@@ -1299,6 +1301,7 @@ const listOutputSchema = Type.Object({
 	scannedCalls: Type.Integer({ description: "Number of calls scanned" }),
 	scanCapped: Type.Optional(Type.Boolean({ description: "True when the output line scan hit its budget" })),
 	scannedLines: Type.Optional(Type.Integer({ description: "Number of stored lines scanned for output_pattern" })),
+	snippetErrors: Type.Optional(Type.Integer({ description: "Number of non-storage per-call snippet lookup failures" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
 	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
@@ -1563,7 +1566,11 @@ function deterministicQuery(
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.registerTool({
+	// Every async tool execution uses the DB handle; hold shutdown until all drain.
+	const registerSpoolTool = (def: any): void => {
+		pi.registerTool({ ...def, execute: withInFlightRun(def.execute) });
+	};
+	registerSpoolTool({
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
@@ -1578,13 +1585,13 @@ export default function (pi: ExtensionAPI) {
 			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path. Pass output_lines: N for the last N stored lines in arrival order.",
 		],
 		parameters: executeParameters,
-		execute: withInFlightRun(async (_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) => {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-execute", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			if (params.timeout_ms !== undefined) {
-				if (typeof params.timeout_ms !== "number" || !Number.isFinite(params.timeout_ms) || params.timeout_ms < 1) {
-					return errorResult(bounder.boundContext("timeout_ms must be a finite number >= 1"));
+				if (typeof params.timeout_ms !== "number" || !Number.isInteger(params.timeout_ms) || params.timeout_ms < 1) {
+					return errorResult(bounder.boundContext("timeout_ms must be an integer >= 1"));
 				}
 				if (params.timeout_ms > MAX_TIMEOUT_MS) {
 					return errorResult(bounder.boundContext(`timeout_ms must be <= ${MAX_TIMEOUT_MS}`));
@@ -1944,10 +1951,10 @@ export default function (pi: ExtensionAPI) {
 				}
 				return errorResult(bounder.boundContext(`spool-execute failed: ${message}`));
 			}
-		}),
+		},
 	});
 
-	pi.registerTool({
+	registerSpoolTool({
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
@@ -2216,7 +2223,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerSpoolTool({
 		name: "spool-list",
 		label: "spool-list (stored calls)",
 		description:
@@ -2367,7 +2374,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerSpoolTool({
 		name: "spool-delete",
 		label: "spool-delete (stored calls)",
 		description:
@@ -2410,7 +2417,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	registerSpoolTool({
 		name: "spool-investigate",
 		label: "spool-investigate (ephemeral agent)",
 		description:
