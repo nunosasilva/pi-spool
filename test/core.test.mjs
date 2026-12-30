@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import { config as configMod, db as dbMod, findJiti, runner as runnerMod, tempDi
 
 const { createJiti } = createRequire(import.meta.url)(findJiti());
 const safeRegexMod = await createJiti(import.meta.url, { interopDefault: true }).import("../safe-regex.ts");
-const { compileSafeRegex, isNativeSafeRegex, requiredLiteral } = safeRegexMod;
+const { compileSafeRegex, isNativeSafeRegex, requiredLiteral, requiredLiterals } = safeRegexMod;
 
 const { loadConfig } = configMod;
 const { ToolCallsDB, formatRangeSummary, encodeExpectedEcSpec, expectedEcFromSpec } = dbMod;
@@ -1366,8 +1366,10 @@ test("db: findFirstMatch streams with a bounded per-call scan and returns the fi
 	assert.equal(database.findFirstMatch(early, { pattern: "^filler-1$", stream: "stderr" }), undefined);
 	assert.equal(database.findFirstMatch(early, { pattern: "^filler-1$", start_line: 2 }), undefined);
 	assert.equal(database.findFirstMatch(early, { pattern: "^filler-2$", start_line: 2, end_line: 3 })?.line_no, 2);
-	// The 5000-line per-call cap stops before a match beyond it.
-	assert.equal(database.findFirstMatch(late, { pattern: "LATE-MATCH" }), undefined);
+	// A pattern with no mandatory SQL literal still honors the 5000-line per-call cap.
+	assert.equal(database.findFirstMatch(late, { pattern: "[A-Z]+-[M]A[T]C[H]" }), undefined);
+	// A mandatory-literal SQL prefilter skips filler rows before the cap, finding a late match cheaply.
+	assert.equal(database.findFirstMatch(late, { pattern: "LATE-MATCH" })?.line_no, 5500);
 	assert.equal(database.findFirstMatch(early), undefined);
 	assert.equal(database.findFirstMatch("missing-call", { pattern: "FIRST-MATCH" }), undefined);
 });
@@ -2003,8 +2005,8 @@ test("db: getLines reports scanCapped under a low output_max_lines scan cap with
 		text: i === 8 ? "LATE-CANARY" : `filler-${i}`,
 	})));
 	const result = database.getLines(id, {
-		// Alternation disables the SQL requiredLiteral prefilter so all rows are scanned.
-		pattern: "LATE|CANARY",
+		// No mandatory SQL literal (only classes/quantifiers) so all rows are scanned.
+		pattern: "[A-Z]{4}-[A-Z]{6}",
 		output_max_lines: 5,
 		regex_budget: createRegexBudget(10000),
 	});
@@ -2932,4 +2934,214 @@ test("db: appendLines validates LineInput fields with actionable errors", (t) =>
 	assert.equal(database.getLines(id).total_lines, 0);
 	database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "ok" }]);
 	assert.equal(database.getLines(id).total_lines, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Nit regressions: config trimming, handle cleanup, recency, prefilters, ranges
+// ---------------------------------------------------------------------------
+
+test("config: string env and file values are trimmed", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(agentDir, "pi-spool.json"), JSON.stringify({ ephemeralModel: "  global/model  " }));
+	writeFileSync(join(cwd, ".pi", "pi-spool.json"), JSON.stringify({ dbPath: `  ${join(dir, "project.sqlite")}  ` }));
+	const fromFiles = loadConfig({ agentDir, cwd, env: {} });
+	assert.equal(fromFiles.dbPath, join(dir, "project.sqlite"));
+	assert.equal(fromFiles.ephemeralModel, "global/model");
+	const fromEnv = loadConfig({ agentDir, cwd, env: {
+		PI_SPOOL_DB_PATH: `  ${join(dir, "env.sqlite")}  `,
+		PI_SPOOL_MODEL: " \t env/model \n ",
+	} });
+	assert.equal(fromEnv.dbPath, join(dir, "env.sqlite"));
+	assert.equal(fromEnv.ephemeralModel, "env/model");
+	const blank = loadConfig({ agentDir, cwd, env: { PI_SPOOL_MODEL: "   " } });
+	assert.equal(blank.ephemeralModel, "global/model", "whitespace-only override is ignored");
+});
+
+test("db: constructor closes the SQLite handle when migration fails", (t) => {
+	const dir = withTemp(t);
+	const dbPath = join(dir, "calls.sqlite");
+	const before = readdirSync("/proc/self/fd").length;
+	const original = ToolCallsDB.prototype.migrateCalls;
+	ToolCallsDB.prototype.migrateCalls = function () {
+		throw new Error("migration boom");
+	};
+	try {
+		assert.throws(() => new ToolCallsDB(dbPath), /migration boom/);
+	} finally {
+		ToolCallsDB.prototype.migrateCalls = original;
+	}
+	assert.equal(readdirSync("/proc/self/fd").length, before, "no SQLite fd leaked on failed setup");
+	// Reopening the same file works (no stale WAL lock from the failed constructor).
+	const database = new ToolCallsDB(dbPath);
+	t.after(() => database.close());
+	assert.equal(database.stats().calls, 0);
+});
+
+test("db: latestCompletedCall orders by completion recency with rowid tie-break", (t) => {
+	const { database } = newDB(t);
+	const sid = "recency-session";
+	const olderId = "20260101_000000_000_zzzz9999";
+	const newerId = "20260101_000000_000_aaaa0001";
+	database.createCall(callRec(olderId, { pi_session_id: sid, started_at: "2026-01-01T00:00:00.000Z" }));
+	database.finishCall(olderId, { ended_at: "2026-01-01T00:00:05.000Z", actual_ec: 0 });
+	database.createCall(callRec(newerId, { pi_session_id: sid, started_at: "2026-01-01T00:00:01.000Z" }));
+	database.finishCall(newerId, { ended_at: "2026-01-01T00:00:04.000Z", actual_ec: 0 });
+	// `newerId` started later but `olderId` finished later; completion recency wins over id DESC.
+	assert.equal(database.latestCompletedCall(sid)?.id, olderId);
+	// Same ended_at: insertion order (rowid) breaks the tie, not the random id suffix.
+	const tiedId = "20260101_000000_000_bbbb0002";
+	database.createCall(callRec(tiedId, { pi_session_id: sid, started_at: "2026-01-01T00:00:02.000Z" }));
+	database.finishCall(tiedId, { ended_at: "2026-01-01T00:00:05.000Z", actual_ec: 0 });
+	assert.equal(database.latestCompletedCall(sid)?.id, tiedId);
+});
+
+test("safe-regex: \\u{...} and invalid hex escapes follow non-unicode JS semantics", (t) => {
+	const safePatterns = ["\\u{41}", "\\u{1F600}", "[\\u{41}]", "\\u{2,4}", "\\xZZ", "\\u12"];
+	const nfaPatterns = ["(a+)+\\u{41}b", "(a+)+\\u{1F600}b"];
+	const samples = [
+		"u{41}", "u{1F600}", "A", "u".repeat(41), "u".repeat(2), "uuu", "u", "u12", "xZZ",
+		"{", "4", "1", "aaab", "aau{41}b", "aau{1F600}b",
+	];
+	for (const pattern of [...safePatterns, ...nfaPatterns]) {
+		const re = new RegExp(pattern, "i");
+		const nfa = compileSafeRegex(pattern);
+		for (const sample of samples) {
+			assert.equal(
+				nfa.test(sample),
+				re.test(sample),
+				`NFA parity for /${pattern}/i on ${JSON.stringify(sample)}`,
+			);
+		}
+	}
+	// Never run native RegExp on adversarial lines for NFA-only patterns.
+	const long = "a".repeat(60) + "u{41}b";
+	for (const pattern of nfaPatterns) assert.equal(compileSafeRegex(pattern).test(long), false, pattern);
+	// `\u{1F600}` is conservatively routed to the NFA, which still matches native semantics.
+	assert.equal(isNativeSafeRegex("\\u{1F600}"), false);
+	for (const pattern of safePatterns.filter((p) => p !== "\\u{1F600}")) {
+		assert.equal(isNativeSafeRegex(pattern), true, pattern);
+	}
+	for (const pattern of nfaPatterns) assert.equal(isNativeSafeRegex(pattern), false, pattern);
+});
+
+test("safe-regex: requiredLiterals prefilters top-level alternations soundly", (t) => {
+	assert.deepEqual(requiredLiterals("ERROR|WARN|FAIL"), ["error", "warn", "fail"]);
+	assert.deepEqual(requiredLiterals("NEEDLE|NOPE"), ["needle", "nope"]);
+	assert.deepEqual(requiredLiterals("LATE|CANARY"), ["late", "canary"], "NFA-safe disjunction is prefiltered");
+	assert.equal(requiredLiterals("ERROR|\\d+"), undefined, "literal-free branch disables disjunction");
+	assert.deepEqual(requiredLiterals("(a+)+ERROR"), ["error"], "NFA patterns can be prefiltered soundly");
+	assert.equal(requiredLiteral("ERROR|WARN"), undefined, "single-literal export still rejects alternations");
+	const patterns = ["ERROR|WARN", "foo\\d+|bar\\w+", "abc|def|ghi", "prefix-(alpha|beta)"];
+	const samples = ["ERROR", "warn", "foo123", "BAR_x", "abc", "def", "ghi", "prefix-alpha", "prefix-beta", "unrelated"];
+	for (const pattern of patterns) {
+		const literals = requiredLiterals(pattern);
+		assert.ok(literals && literals.length > 0, `expected prefilter for ${pattern}`);
+		const re = new RegExp(pattern, "i");
+		for (const sample of samples) {
+			if (re.test(sample)) {
+				assert.ok(
+					literals.some((lit) => sample.toLowerCase().includes(lit)),
+					`false negative for /${pattern}/i on ${sample}`,
+				);
+			}
+		}
+	}
+});
+
+test("db: pattern+tail and findFirstMatch use the multi-literal SQL prefilter", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
+	const id = "20260101_000000_000_prefilter_alt";
+	database.createCall(callRec(id));
+	const total = 20000;
+	database.appendLines(id, Array.from({ length: total }, (_, i) => ({
+		seq: i + 1,
+		stream: "stdout",
+		line_no: i + 1,
+		text: i % 2 === 0 ? `NEEDLE line ${i}` : `NOPE line ${i}`,
+	})));
+	const filter = { pattern: "NEEDLE|NOPE", tail: 5, regex_budget: createRegexBudget(10000) };
+	const realPrepare = database.db.prepare.bind(database.db);
+	let prefiltered = 0;
+	database.db.prepare = (sql, ...args) => {
+		const stmt = realPrepare(sql, ...args);
+		if (/instr\(lower\(text\), \?\) > 0 OR instr\(lower\(text\), \?\) > 0/.test(String(sql))) {
+			const realIterate = stmt.iterate.bind(stmt);
+			stmt.iterate = (...itArgs) => {
+				prefiltered++;
+				return realIterate(...itArgs);
+			};
+		}
+		return stmt;
+	};
+	try {
+		const tail = database.getLines(id, filter);
+		assert.equal(tail.matched_count, total, "exact count preserved");
+		assert.equal(tail.scanCapped, false);
+		assert.deepEqual(tail.lines.map((l) => l.line_no), [19996, 19997, 19998, 19999, 20000]);
+		assert.ok(prefiltered > 0, "alternation prefilter pushed into SQL");
+		// findFirstMatch shares the prefilter and finds matches beyond the 5000-line cap.
+		assert.equal(database.findFirstMatch(id, { pattern: "NEEDLE line 19998" })?.line_no, 19999);
+	} finally {
+		database.db.prepare = realPrepare;
+	}
+});
+
+test("db: getStreamRanges uses an incremental cache and detects external appends", (t) => {
+	const dir = withTemp(t);
+	const dbPath = join(dir, "calls.sqlite");
+	const database = new ToolCallsDB(dbPath);
+	t.after(() => database.close());
+	const id = "20260101_000000_000_rangecache";
+	database.createCall(callRec(id));
+	for (let batch = 0; batch < 20; batch++) {
+		const lines = [];
+		for (let i = 0; i < 1000; i++) {
+			const seq = batch * 1000 + i + 1;
+			lines.push({ seq, stream: seq % 500 === 0 ? "stderr" : "stdout", line_no: seq, text: `line ${seq}` });
+		}
+		database.appendLines(id, lines);
+	}
+	const realPrepare = database.db.prepare.bind(database.db);
+	let fullScans = 0;
+	database.db.prepare = (sql, ...args) => {
+		if (/^SELECT (seq, )?stream FROM lines WHERE call_id = \? ORDER BY seq ASC, id ASC$/i.test(String(sql).trim())) {
+			fullScans++;
+		}
+		return realPrepare(sql, ...args);
+	};
+	try {
+		const summary = database.getStreamRanges(id);
+		assert.equal(summary.totalLines, 20000);
+		assert.equal(summary.streams.stdout.count, 19960);
+		assert.equal(summary.streams.stderr.count, 40);
+		assert.equal(fullScans, 0, "incremental append cache avoids the full JS scan entirely");
+		const fresh = new ToolCallsDB(dbPath);
+		try {
+			assert.deepEqual(summary, fresh.getStreamRanges(id), "cached summary matches an uncached DB");
+		} finally {
+			fresh.close();
+		}
+		assert.deepEqual(database.getStreamRanges(id), summary);
+		const capped = database.getStreamRanges(id, 3);
+		assert.equal(capped.streams.stdout.ranges.length, 3);
+		assert.equal(capped.streams.stderr.omittedRanges, 37);
+		assert.equal(fullScans, 0, "repeat and custom-cap reads avoid full JS scan");
+		// Cross-process append invalidates the cache via cheap COUNT/MAX(seq) validation.
+		const other = new ToolCallsDB(dbPath);
+		other.appendLines(id, [{ seq: 20001, stream: "stderr", line_no: 41, text: "external" }]);
+		other.close();
+		const afterExternal = database.getStreamRanges(id);
+		assert.equal(fullScans, 1, "external append forces one rebuild");
+		assert.equal(afterExternal.totalLines, 20001);
+		assert.equal(afterExternal.streams.stderr.count, 41);
+		assert.deepEqual(database.getStreamRanges(id), afterExternal);
+		assert.equal(fullScans, 1);
+	} finally {
+		database.db.prepare = realPrepare;
+	}
 });

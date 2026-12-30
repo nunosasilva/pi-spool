@@ -449,9 +449,10 @@ test("queryLlm clips oversized command, purpose, and question in prompt metadata
 		config: makeConfig(),
 	});
 	assert.ok(content.length < 3000, "prompt metadata must stay bounded");
-	assert.match(content, /command: C{999}… \[clipped\]/);
-	assert.match(content, /purpose: P{299}… \[clipped\]/);
-	assert.match(content, /question: Q{999}… \[clipped\]/);
+	// Metadata values never overshoot their caps (the 11-char clip suffix is included).
+	assert.ok(content.includes(`command: ${"C".repeat(989)}… [clipped]`));
+	assert.ok(content.includes(`purpose: ${"P".repeat(289)}… [clipped]`));
+	assert.ok(content.includes(`question: ${"Q".repeat(989)}… [clipped]`));
 	assert.equal(content.includes("C".repeat(1000)), false);
 	assert.equal(content.includes("Q".repeat(1000)), false);
 });

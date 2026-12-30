@@ -59,7 +59,9 @@ function parseBoolean(value: unknown): boolean | undefined {
 }
 
 function parseString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed !== "" ? trimmed : undefined;
 }
 
 function parseHeader(value: unknown): Record<string, string> | undefined {

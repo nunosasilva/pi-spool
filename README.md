@@ -61,7 +61,12 @@ over full lines without a regex deadline (still bounded by the line-scan caps) a
 as budget-exceeded. Line scans are also bounded by a 100000-line match-scan cap (`LineFilter.output_max_lines`
 overrides it); `db.getLines` declares `LineQueryResult.scanCapped` (in `types.ts`) and sets it when
 that cap stopped the scan before exhausting candidates, in which case `matched_count` is a lower bound
-and `spool-query` discloses `; matched count approximate` (`matchedApproximate: true`). Any degradation
+and `spool-query` discloses `; matched count approximate` (`matchedApproximate: true`). `getLines` and
+`findFirstMatch` share a sound SQL literal prefilter (`requiredLiterals`) — including alternations such
+as `ERROR|WARN|FAIL` and `NEEDLE|NOPE` — so only candidate rows reach the JS matcher; patterns without
+any mandatory literal (e.g. `\d+`) still scan up to the cap to preserve exact match counts. Stream arrival
+ranges (`formatRangeSummary`) are maintained incrementally during capture and validated cheaply before
+reuse, keeping the `spool-execute` and `spool-query` hot paths free of full line-table JS scans. Any degradation
 is disclosed loudly in the tool header/text (`; invalid regex treated as literal substring`,
 `; regex budget exceeded — partial results`, `; more lines may remain (scan capped/budget exceeded)`,
 `; input truncated`) and in `details` / `structuredContent`. The `inputTruncated` flag (and its

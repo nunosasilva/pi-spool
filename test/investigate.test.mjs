@@ -2091,6 +2091,38 @@ test("a duplicated assistant toolCall object gets positional ids matching its to
 	}
 });
 
+test("investigate prompt metadata clips never overshoot their caps", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Done.")] }]);
+		await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{
+				call: { ...call, command: "C".repeat(5000), purpose: "P".repeat(2000) },
+				question: "Q".repeat(4000),
+				pattern: "A".repeat(400),
+			},
+		);
+		const meta = registry.calls[0].context.messages[0].content.split("\n");
+		for (const line of meta) {
+			const idx = line.indexOf(": ");
+			if (idx === -1) continue;
+			const key = line.slice(0, idx);
+			const value = line.slice(idx + 2).replace(/ \(read_lines may override\)$/, "");
+			const cap = key === "purpose" ? 300 : key === "command" || key === "question" ? 1000
+				: key === "default_pattern" ? 200 : undefined;
+			if (cap !== undefined) {
+				assert.ok(value.length <= cap, `${key} metadata (${value.length}) exceeds cap ${cap}`);
+			}
+		}
+		assert.ok(meta.some((l) => l.startsWith("command: ") && l.includes("… [clipped]")));
+		assert.ok(meta.some((l) => l.startsWith("question: ") && l.includes("… [clipped]")));
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
 test("a db.getLines returning no result pushes an isError toolResult instead of skipping it", async () => {
 	const { db, dir, call } = setupDb(["line 1"], []);
 	db.getLines = () => undefined;

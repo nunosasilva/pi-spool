@@ -149,8 +149,13 @@ function degradationNote(flags: DegradationFlags): string {
 	return notes.length ? `; ${notes.join("; ")}` : "";
 }
 
+const CLIP_TEXT_SUFFIX = "… [clipped]";
+
 function clipText(text: string, max: number): string {
-	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
+	if (max <= 0) return "";
+	if (text.length <= max) return text;
+	if (max <= CLIP_TEXT_SUFFIX.length) return CLIP_TEXT_SUFFIX.slice(0, max);
+	return `${text.slice(0, max - CLIP_TEXT_SUFFIX.length)}${CLIP_TEXT_SUFFIX}`;
 }
 
 /** Clamp to [1, cap] so direct API callers passing 0 or negatives still get one turn/line/tool call. */

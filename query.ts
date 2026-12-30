@@ -97,8 +97,13 @@ export function effectiveLlmBudget(
 	};
 }
 
+const CLIP_TEXT_SUFFIX = "… [clipped]";
+
 function clipText(text: string, max: number): string {
-	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
+	if (max <= 0) return "";
+	if (text.length <= max) return text;
+	if (max <= CLIP_TEXT_SUFFIX.length) return CLIP_TEXT_SUFFIX.slice(0, max);
+	return `${text.slice(0, max - CLIP_TEXT_SUFFIX.length)}${CLIP_TEXT_SUFFIX}`;
 }
 
 export interface QueryLlmResult {

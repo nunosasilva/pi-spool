@@ -6,6 +6,7 @@ import {
 	isNativeSafeRegex,
 	REGEX_BUDGET_ERROR,
 	requiredLiteral,
+	requiredLiterals,
 	type SafeRegex,
 } from "./safe-regex.ts";
 import type {
@@ -91,7 +92,7 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 export const MAX_PATTERN_CHARS = 500;
 export const REGEX_SCAN_BUDGET_MS = 300;
 export const LIST_REGEX_SCAN_BUDGET_MS = 500;
-export { REGEX_BUDGET_ERROR, isNativeSafeRegex, requiredLiteral };
+export { REGEX_BUDGET_ERROR, isNativeSafeRegex, requiredLiteral, requiredLiterals };
 
 /** Case-insensitive line matcher plus engine/degradation metadata. */
 export interface PatternMatcher {
@@ -156,6 +157,85 @@ export interface StreamRangeSummary {
 type StreamRangeInfo = StreamRangeSummary["streams"]["stdout"];
 const RANGE_NAMES = ["stdout", "stderr"] as const;
 const MAX_RANGE_SUMMARY_CHARS = 240;
+const DEFAULT_MAX_RANGES = 10;
+const MAX_RANGE_CACHE = 64;
+
+interface RangeCacheState {
+	lineCount: number;
+	maxSeq: number;
+	totalLines: number;
+	streams: Record<(typeof RANGE_NAMES)[number], {
+		count: number;
+		shown: Array<[number, number]>;
+		rangeCount: number;
+		lastEnd?: number;
+		firstLine?: number;
+		lastLine?: number;
+	}>;
+}
+
+function emptyRangeCacheState(): RangeCacheState {
+	return {
+		lineCount: 0,
+		maxSeq: 0,
+		totalLines: 0,
+		streams: {
+			stdout: { count: 0, shown: [], rangeCount: 0 },
+			stderr: { count: 0, shown: [], rangeCount: 0 },
+		},
+	};
+}
+
+/** Advance incremental range state by one global arrival position. */
+function appendRangePosition(cache: RangeCacheState, stream: string, pos: number): void {
+	cache.totalLines++;
+	const state = cache.streams[stream as (typeof RANGE_NAMES)[number]];
+	if (!state) return;
+	state.count++;
+	if (state.firstLine === undefined) state.firstLine = pos;
+	state.lastLine = pos;
+	if (state.lastEnd !== undefined && state.lastEnd + 1 === pos) {
+		if (state.shown.length > 0 && state.rangeCount <= DEFAULT_MAX_RANGES) {
+			state.shown[state.shown.length - 1][1] = pos;
+		}
+	} else {
+		state.rangeCount++;
+		if (state.shown.length < DEFAULT_MAX_RANGES) state.shown.push([pos, pos]);
+	}
+	state.lastEnd = pos;
+}
+
+/** Incrementally apply an append batch whose seq values are strictly consecutive; false invalidates the cache. */
+function advanceRangeCache(cache: RangeCacheState, lines: LineInput[]): boolean {
+	let prevSeq = cache.maxSeq;
+	for (let i = 0; i < lines.length; i++) {
+		if (lines[i].seq !== prevSeq + 1) return false;
+		prevSeq = lines[i].seq;
+	}
+	for (let i = 0; i < lines.length; i++) {
+		appendRangePosition(cache, lines[i].stream, cache.totalLines + 1);
+	}
+	cache.lineCount += lines.length;
+	cache.maxSeq = prevSeq;
+	return true;
+}
+
+function rangeSummaryFromCache(cache: RangeCacheState, maxRanges: number): StreamRangeSummary {
+	const shownCap = Math.min(maxRanges, DEFAULT_MAX_RANGES);
+	const streams = {} as StreamRangeSummary["streams"];
+	for (const name of RANGE_NAMES) {
+		const state = cache.streams[name];
+		const shown = state.shown.slice(0, shownCap).map(([s, e]) => [s, e] as [number, number]);
+		streams[name] = {
+			count: state.count,
+			ranges: shown,
+			omittedRanges: state.rangeCount - shown.length,
+			...(state.firstLine !== undefined ? { firstLine: state.firstLine } : {}),
+			...(state.lastLine !== undefined ? { lastLine: state.lastLine } : {}),
+		};
+	}
+	return { totalLines: cache.totalLines, positionBasis: "global_arrival_position", streams };
+}
 
 /** Compact one-line rendering of a StreamRangeSummary, disclosing any capped ranges. */
 export function formatRangeSummary(summary: StreamRangeSummary): string {
@@ -272,14 +352,27 @@ export function makePatternMatcher(
 export class ToolCallsDB {
 	private readonly db: DatabaseSync;
 	readonly dbPath: string;
+	/** Incremental per-call range summaries; validated by (line count, max seq) before reuse. */
+	private readonly rangeCache = new Map<string, RangeCacheState>();
+	private readonly createdCallIds = new Set<string>();
 
 	constructor(dbPath: string) {
 		this.dbPath = dbPath;
 		mkdirSync(dirname(dbPath), { recursive: true });
 		this.db = new DatabaseSync(dbPath);
-		this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-		this.db.exec(SCHEMA);
-		this.migrateCalls();
+		try {
+			this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+			this.db.exec(SCHEMA);
+			this.migrateCalls();
+		} catch (error) {
+			// Never leave an open SQLite handle (and its WAL lock) behind on failed setup.
+			try {
+				this.db.close();
+			} catch {
+				// Preserve the original setup error.
+			}
+			throw error;
+		}
 	}
 
 	/** Idempotently add expected_ec_spec to legacy calls tables and backfill non-zero numeric expectations. */
@@ -322,6 +415,21 @@ export class ToolCallsDB {
 				rec.purpose,
 				rec.started_at,
 			);
+		this.rangeCache.delete(rec.id);
+		this.createdCallIds.add(rec.id);
+		if (this.createdCallIds.size > MAX_RANGE_CACHE) {
+			const oldest = this.createdCallIds.values().next().value;
+			if (oldest !== undefined) this.createdCallIds.delete(oldest);
+		}
+	}
+
+	private putRangeCache(id: string, state: RangeCacheState): void {
+		this.rangeCache.delete(id);
+		if (this.rangeCache.size >= MAX_RANGE_CACHE) {
+			const oldest = this.rangeCache.keys().next().value;
+			if (oldest !== undefined) this.rangeCache.delete(oldest);
+		}
+		this.rangeCache.set(id, state);
 	}
 
 	finishCall(id: string, patch: CallPatch): void {
@@ -375,6 +483,13 @@ export class ToolCallsDB {
 			}
 			throw error;
 		}
+		// Update the incremental range cache for calls created in this handle (the hot path).
+		let state = this.rangeCache.get(id);
+		if (!state && this.createdCallIds.has(id)) {
+			state = emptyRangeCacheState();
+			this.putRangeCache(id, state);
+		}
+		if (state && !advanceRangeCache(state, lines)) this.rangeCache.delete(id);
 	}
 
 	getCall(idOrPrefix: string): CallRecord | undefined {
@@ -434,9 +549,11 @@ export class ToolCallsDB {
 
 	/** Latest completed call (ended_at IS NOT NULL) in a session, ignoring in-flight/stale rows. */
 	latestCompletedCall(sessionId: string): CallRecord | undefined {
+		// ended_at orders by actual completion recency; rowid breaks same-ms ties in insertion
+		// order (unlike id DESC, whose random hex suffix does not correlate with recency).
 		return this.db
 			.prepare(
-				"SELECT * FROM calls WHERE pi_session_id = ? AND ended_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1",
+				"SELECT * FROM calls WHERE pi_session_id = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC LIMIT 1",
 			)
 			.get(sessionId) as CallRecord | undefined;
 	}
@@ -455,7 +572,7 @@ export class ToolCallsDB {
 			: undefined;
 		const { where, params } = this.callFilterSql(opts);
 		const limit = opts.limit !== undefined && opts.limit >= 0 ? Math.floor(opts.limit) : undefined;
-		const order = "ORDER BY started_at DESC, id DESC";
+		const order = "ORDER BY started_at DESC, rowid DESC";
 		const regexFallback = matcher?.regexFallback === true;
 		if (!matcher) {
 			const limitSql = limit !== undefined ? " LIMIT ?" : "";
@@ -548,13 +665,13 @@ export class ToolCallsDB {
 	private lineWhere(
 		callId: string,
 		filter?: LineFilter,
-		prefilter?: string,
+		prefilter?: string[],
 	): { sql: string; params: unknown[] } {
 		const conditions = ["call_id = ?"];
 		const params: unknown[] = [callId];
-		if (prefilter) {
-			conditions.push("instr(lower(text), ?) > 0");
-			params.push(prefilter);
+		if (prefilter && prefilter.length > 0) {
+			conditions.push(`(${prefilter.map(() => "instr(lower(text), ?) > 0").join(" OR ")})`);
+			params.push(...prefilter);
 		}
 		const stream = filter?.stream;
 		if (stream !== undefined && stream !== "both") {
@@ -593,7 +710,8 @@ export class ToolCallsDB {
 		const matcher = makePatternMatcher(filter, budget ?? filter?.regex_budget);
 		if (!matcher) return undefined;
 		if (out) out.regexFallback = matcher.regexFallback;
-		const { sql: where, params } = this.lineWhere(call.id, filter);
+		const prefilter = matcher.engine === "literal" ? undefined : requiredLiterals(filter?.pattern ?? "");
+		const { sql: where, params } = this.lineWhere(call.id, filter, prefilter);
 		const stmt = this.db.prepare(
 			`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
 		);
@@ -625,7 +743,7 @@ export class ToolCallsDB {
 		}
 		const matcher = makePatternMatcher(filter, filter?.regex_budget);
 		const regexFallback = matcher?.regexFallback === true;
-		const prefilter = matcher?.engine === "native" ? requiredLiteral(filter?.pattern ?? "") : undefined;
+		const prefilter = matcher && matcher.engine !== "literal" ? requiredLiterals(filter?.pattern ?? "") : undefined;
 		const { sql: where, params } = this.lineWhere(call.id, filter, prefilter);
 		const totalLines = (
 			this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?").get(call.id) as { n: number }
@@ -763,17 +881,40 @@ export class ToolCallsDB {
 	 * arrival positions, whereas `query` result labels `[stream:line_no]` use per-stream numbers.
 	 */
 	getStreamRanges(callIdOrPrefix: string, maxRanges = 10): StreamRangeSummary {
-		const summary: StreamRangeSummary = {
+		const cap = Number.isFinite(maxRanges) ? Math.max(0, Math.floor(maxRanges)) : DEFAULT_MAX_RANGES;
+		const emptySummary = (): StreamRangeSummary => ({
 			totalLines: 0,
 			positionBasis: "global_arrival_position",
 			streams: {
 				stdout: { count: 0, ranges: [], omittedRanges: 0 },
 				stderr: { count: 0, ranges: [], omittedRanges: 0 },
 			},
-		};
+		});
 		const call = this.getCall(callIdOrPrefix);
-		if (!call) return summary;
-		const cap = Number.isFinite(maxRanges) ? Math.max(0, Math.floor(maxRanges)) : 10;
+		if (!call) return emptySummary();
+		if (cap <= DEFAULT_MAX_RANGES) {
+			// Cheap index-backed validation detects appends from another process; otherwise
+			// reap the incrementally maintained cache instead of scanning every stored line.
+			const counts = this.db
+				.prepare("SELECT COUNT(*) AS n, MAX(seq) AS maxSeq FROM lines WHERE call_id = ?")
+				.get(call.id) as { n: number; maxSeq: number | null };
+			const cached = this.rangeCache.get(call.id);
+			if (cached && cached.lineCount === counts.n && cached.maxSeq === (counts.maxSeq ?? 0)) {
+				return rangeSummaryFromCache(cached, cap);
+			}
+			const state = emptyRangeCacheState();
+			const stmt = this.db.prepare(
+				"SELECT seq, stream FROM lines WHERE call_id = ? ORDER BY seq ASC, id ASC",
+			);
+			for (const row of stmt.iterate(call.id) as Iterable<{ seq: number; stream: string }>) {
+				appendRangePosition(state, row.stream, state.totalLines + 1);
+				if (row.seq > state.maxSeq) state.maxSeq = row.seq;
+			}
+			state.lineCount = state.totalLines;
+			this.putRangeCache(call.id, state);
+			return rangeSummaryFromCache(state, cap);
+		}
+		const summary = emptySummary();
 		const acc: Record<(typeof RANGE_NAMES)[number], {
 			info: StreamRangeInfo;
 			shown: Array<[number, number]>;
@@ -955,6 +1096,8 @@ export class ToolCallsDB {
 			const result = this.countDeletedSelection(selection.where, selection.params);
 			this.db.prepare(`DELETE FROM calls WHERE ${selection.where}`).run(...selection.params);
 			this.db.exec("COMMIT");
+			this.rangeCache.clear();
+			this.createdCallIds.clear();
 			return result;
 		} catch (error) {
 			try {

@@ -276,14 +276,15 @@ class Parser {
 		return { kind: "char", pred: literalPred(ch) };
 	}
 
+	/** Non-unicode JS semantics: `\xHH`/`\uHHHH` are hex escapes; otherwise `x`/`u` is an identity escape. */
 	private readHexEscape(): { value: string; length: number } {
+		const letter = this.src[this.pos + 1];
 		const rest = this.src.slice(this.pos + 2);
-		const hex = this.src[this.pos + 1] === "x"
+		const hex = letter === "x"
 			? /^([0-9a-fA-F]{2})/.exec(rest)
-			: /^(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/.exec(rest);
-		if (!hex) throw new SyntaxError("invalid hex escape");
-		const value = String.fromCharCode(parseInt(hex[1] ?? hex[2], 16));
-		return { value, length: 2 + hex[0].length };
+			: /^([0-9a-fA-F]{4})/.exec(rest);
+		if (!hex) return { value: letter, length: 2 };
+		return { value: String.fromCharCode(parseInt(hex[1], 16)), length: 2 + hex[0].length };
 	}
 
 	private parseCharClass(): Node {
@@ -951,16 +952,14 @@ class NativeScreen {
 	}
 
 	/** `backslashPos` is the index of the leading `\`; unlike Parser, `this.pos` sits on the escape letter. */
-	private readHexEscape(backslashPos: number): { value: string; length: number } | undefined {
+	private readHexEscape(backslashPos: number): { value: string; length: number } {
+		const letter = this.src[backslashPos + 1];
 		const rest = this.src.slice(backslashPos + 2);
-		const hex = this.src[backslashPos + 1] === "x"
+		const hex = letter === "x"
 			? /^([0-9a-fA-F]{2})/.exec(rest)
-			: /^(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/.exec(rest);
-		if (!hex) {
-			this.unsafe = true;
-			return undefined;
-		}
-		return { value: String.fromCharCode(parseInt(hex[1] ?? hex[2], 16)), length: 2 + hex[0].length };
+			: /^([0-9a-fA-F]{4})/.exec(rest);
+		if (!hex) return { value: letter, length: 2 };
+		return { value: String.fromCharCode(parseInt(hex[1], 16)), length: 2 + hex[0].length };
 	}
 
 	private parseEscape(): NativeInfo {
@@ -1142,18 +1141,48 @@ function isPrintableAscii(ch: string): boolean {
 	return cp >= 0x20 && cp <= 0x7e;
 }
 
+/** Split a pattern on top-level `|`, respecting escapes, classes, and groups. */
+function splitTopLevelAlternatives(pattern: string): string[] {
+	const branches: string[] = [];
+	let start = 0;
+	let depth = 0;
+	for (let i = 0; i < pattern.length; i++) {
+		const ch = pattern[i];
+		if (ch === "\\") {
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			i++;
+			while (i < pattern.length && pattern[i] !== "]") {
+				if (pattern[i] === "\\") i++;
+				i++;
+			}
+			continue;
+		}
+		if (ch === "(") {
+			depth++;
+			continue;
+		}
+		if (ch === ")") {
+			if (depth > 0) depth--;
+			continue;
+		}
+		if (ch === "|" && depth === 0) {
+			branches.push(pattern.slice(start, i));
+			start = i + 1;
+		}
+	}
+	branches.push(pattern.slice(start));
+	return branches;
+}
+
 /**
- * Extract a mandatory ASCII literal substring for SQL prefiltering. Only the
- * top-level literal runs outside groups/classes and before any quantifier are
- * considered, so a match of `pattern` always contains this substring (ignoring
- * ASCII case) — never a false negative.
+ * Extract a mandatory ASCII literal substring from one alternative. Only top-level
+ * literal runs outside groups/classes and before any quantifier are considered, so
+ * a match of the alternative always contains this substring (ignoring ASCII case).
  */
-export function requiredLiteral(pattern: string): string | undefined {
-	if (!isNativeSafeRegex(pattern)) return undefined;
-	// Hex/unicode escapes can consume 2, 4, or braces-delimited hex digits; skipping only
-	// `\` + 1 char would treat the remaining hex digits as mandatory literal text and cause
-	// SQL prefilter false negatives (e.g. `\u0041bc` matching "Abc").
-	if (/\\[xu]/.test(pattern)) return undefined;
+function mandatoryLiteral(pattern: string): string | undefined {
 	let best = "";
 	let run = "";
 	const flush = (): void => {
@@ -1200,10 +1229,7 @@ export function requiredLiteral(pattern: string): string | undefined {
 			continue;
 		}
 		if (depth > 0) continue;
-		if (ch === "|") {
-			// Alternatives may match disjoint literals; no single substring is mandatory.
-			return undefined;
-		}
+		if (ch === "|") return undefined;
 		if (ch === "{") {
 			const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
 			if (m) {
@@ -1228,4 +1254,38 @@ export function requiredLiteral(pattern: string): string | undefined {
 	}
 	flush();
 	return best.length >= 3 ? best : undefined;
+}
+
+/**
+ * Extract a sound disjunction of mandatory ASCII literal substrings for SQL prefiltering:
+ * every match of `pattern` contains at least one of them (ignoring ASCII case), so the
+ * prefilter can never produce a false negative. Top-level alternations are supported when
+ * EVERY branch yields a mandatory literal of at least 3 chars (e.g. `ERROR|WARN|FAIL`).
+ */
+export function requiredLiterals(pattern: string): string[] | undefined {
+	// Soundness needs only a valid JS regex, not native-screen approval: mandatory top-level
+	// literal runs hold for NFA-evaluated patterns too (e.g. overlapping alternation `NEEDLE|NOPE`).
+	try {
+		new RegExp(pattern, "i");
+	} catch {
+		return undefined;
+	}
+	// Hex/unicode escapes can consume 2 or 4 hex digits (or be identity escapes); skipping
+	// only `\` + 1 char would treat following hex/braces as mandatory literal text and cause
+	// SQL prefilter false negatives (e.g. `\u0041bc` matching "Abc").
+	if (/\\[xu]/.test(pattern)) return undefined;
+	const branches = splitTopLevelAlternatives(pattern);
+	const literals: string[] = [];
+	for (const branch of branches) {
+		const lit = mandatoryLiteral(branch);
+		if (lit === undefined) return undefined;
+		literals.push(lit);
+	}
+	return literals.length > 0 ? [...new Set(literals)] : undefined;
+}
+
+/** Backward-compatible single mandatory ASCII literal; alternations still disable it. */
+export function requiredLiteral(pattern: string): string | undefined {
+	if (splitTopLevelAlternatives(pattern).length > 1) return undefined;
+	return requiredLiterals(pattern)?.[0];
 }
