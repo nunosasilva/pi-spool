@@ -78,6 +78,7 @@ export interface InvestigateDeps {
 		find?(provider: string, id: string): any;
 	};
 	appendUsage?: (record: any) => void;
+	onStorageError?: (message: string) => void;
 	signal?: AbortSignal;
 }
 
@@ -115,11 +116,16 @@ const HEADER_RESERVE = 220;
 const MIN_TOOL_BODY_CHARS = 64;
 const MIN_CHAR_BUDGET = 320;
 const MAX_RANGES_SHOWN = 20;
+/** Per-toolResult readable floor reserved before rendering read bodies in a turn. */
+const MIN_TOOL_RESULT_CHARS = 16;
 /** Cumulative wall-clock ceiling on read_lines regex scan time only (model latency excluded). */
 const INVESTIGATE_REGEX_BUDGET_MS = 1000;
 const STREAMS = new Set(["stdout", "stderr", "both"]);
 const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
 const BUDGET_EXHAUSTED_SHORT = "read_lines budget exhausted";
+const BUDGET_EXHAUSTED_PLACEHOLDER = "budget exhausted";
+const STORAGE_ERROR_RE =
+	/SQLITE_|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed/i;
 
 interface DegradationFlags {
 	regexFallback?: boolean;
@@ -593,8 +599,19 @@ export async function investigate(
 			let turnLinesUsed = 0;
 			let turnCharsUsed = 0;
 			let turnToolCallsUsed = 0;
-			const pushToolResult = (toolCallId: string, toolName: string, content: string, isError: boolean): void => {
-				const remaining = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
+			/**
+			 * Never omit a toolResult for an emitted assistant toolCall: providers reject the
+			 * next request when ids are unmatched. reserveChars holds back the readable minimum
+			 * (content + separator) for each later toolResult in this turn.
+			 */
+			const pushToolResult = (
+				toolCallId: string,
+				toolName: string,
+				content: string,
+				isError: boolean,
+				reserveChars: number,
+			): void => {
+				const remaining = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1 - reserveChars);
 				let bounded = content.length <= remaining ? content : "";
 				if (!bounded) {
 					// Prefer a readable whole-word prefix; never push an empty or half-word stub.
@@ -603,11 +620,16 @@ export async function investigate(
 					const wholeWord =
 						clean.length >= 4 && clipped.startsWith(clean) && /\s/.test(content[clean.length] ?? "");
 					const fallbacks = isError
-						? [BUDGET_EXHAUSTED_SHORT, "budget exhausted", "exhausted", "error"]
+						? [BUDGET_EXHAUSTED_SHORT, BUDGET_EXHAUSTED_PLACEHOLDER, "exhausted", "error"]
 						: ["read_lines returned no lines", "no lines", "empty"];
-					bounded = wholeWord ? clean : (fallbacks.find((s) => s.length <= remaining) ?? "");
+					// A short whole-word prefix like "read_lines" is not a readable error body.
+					const readableWord = !isError || /budget|exhausted|error/i.test(clean);
+					bounded = wholeWord && readableWord ? clean : (fallbacks.find((s) => s.length <= remaining) ?? "");
 				}
-				if (!bounded) return;
+				if (!bounded) {
+					// Slightly exceeding the char cap is preferable to an unmatched toolCall id.
+					bounded = BUDGET_EXHAUSTED_PLACEHOLDER;
+				}
 				messages.push({
 					role: "toolResult",
 					toolCallId,
@@ -626,6 +648,11 @@ export async function investigate(
 				const toolCallId = resolvedIds[i];
 				const toolName = typeof tc?.name === "string" ? tc.name : "";
 				const remainingChars = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
+				// Reserve a small readable minimum for every later toolResult BEFORE rendering
+				// this result, so normal budget-exhausted errors always fit and no toolCall
+				// is left without a toolResult.
+				const reserveChars = MIN_TOOL_RESULT_CHARS * (toolCalls.length - i - 1);
+				const remainingForResult = Math.max(0, remainingChars - reserveChars);
 				if (
 					turnToolCallsUsed > maxToolCallsPerTurn ||
 					turnLinesUsed >= maxLinesPerTurn ||
@@ -635,12 +662,12 @@ export async function investigate(
 						`${BUDGET_EXHAUSTED_TEXT} (max ${maxToolCallsPerTurn} tool calls, ` +
 						`${maxLinesPerTurn} lines, ${currentTurnCharBudget} chars remaining this turn)`;
 					const body =
-						remainingChars >= detail.length ? detail
-							: remainingChars >= BUDGET_EXHAUSTED_TEXT.length ? BUDGET_EXHAUSTED_TEXT
-								: remainingChars >= BUDGET_EXHAUSTED_SHORT.length ? BUDGET_EXHAUSTED_SHORT
-									: remainingChars >= "budget exhausted".length ? "budget exhausted"
+						remainingForResult >= detail.length ? detail
+							: remainingForResult >= BUDGET_EXHAUSTED_TEXT.length ? BUDGET_EXHAUSTED_TEXT
+								: remainingForResult >= BUDGET_EXHAUSTED_SHORT.length ? BUDGET_EXHAUSTED_SHORT
+									: remainingForResult >= BUDGET_EXHAUSTED_PLACEHOLDER.length ? BUDGET_EXHAUSTED_PLACEHOLDER
 										: BUDGET_EXHAUSTED_TEXT;
-					pushToolResult(toolCallId, toolName, body, true);
+					pushToolResult(toolCallId, toolName, body, true, reserveChars);
 					continue;
 				}
 				if (toolName !== "read_lines") {
@@ -649,6 +676,7 @@ export async function investigate(
 						toolName,
 						clipEphemeral(`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`, 512),
 						true,
+						reserveChars,
 					);
 					continue;
 				}
@@ -659,6 +687,7 @@ export async function investigate(
 						toolName,
 						clipEphemeral("Invalid read_lines JSON arguments; expected a JSON object", 512),
 						true,
+						reserveChars,
 					);
 					continue;
 				}
@@ -690,6 +719,7 @@ export async function investigate(
 						toolName,
 						clipEphemeral(`Invalid read_lines arguments: ${invalid.join(", ")}`, 512),
 						true,
+						reserveChars,
 					);
 					continue;
 				}
@@ -715,9 +745,11 @@ export async function investigate(
 							512,
 						),
 						false,
+						reserveChars,
 					);
 					continue;
 				}
+				// Later toolResults keep their reserved minimum via pushToolResult's remainingForResult.
 				const available = remainingChars - TOOL_RESULT_MARGIN;
 				// Only actual regex scans consume the cumulative budget: literal/no-pattern reads
 				// have no regex deadline (they remain bounded by the 100k-line scan cap), and
@@ -739,11 +771,23 @@ export async function investigate(
 					});
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
+					const code =
+						err && typeof err === "object" && "code" in err
+							? String((err as { code?: unknown }).code ?? "")
+							: "";
+					if (STORAGE_ERROR_RE.test(message) || code) {
+						try {
+							deps.onStorageError?.(message);
+						} catch {
+							// Diagnostics must never mask the original error or break the loop.
+						}
+					}
 					pushToolResult(
 						toolCallId,
 						toolName,
 						clipEphemeral(`read_lines failed: ${message}`, 512),
 						true,
+						reserveChars,
 					);
 					continue;
 				} finally {
@@ -800,7 +844,7 @@ export async function investigate(
 					const deliveredBody = resultText.split("\n").filter((l) => NUMBERED_LINE_RE.test(l)).join("\n");
 					finalResult = clipEphemeral([correctedHeader, deliveredBody].filter(Boolean).join("\n"), available);
 				}
-				pushToolResult(toolCallId, toolName, finalResult, false);
+				pushToolResult(toolCallId, toolName, finalResult, false, reserveChars);
 				// Only a fully delivered read is deduplicated: a char-clipped read must remain
 				// retryable so the model can page through omitted lines.
 				if (!deliveredClipped && deliveredOmitted === 0) executedReads.set(signature, turn);

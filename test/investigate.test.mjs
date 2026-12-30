@@ -1748,7 +1748,84 @@ test("a db.getLines error mid-loop becomes an isError toolResult without losing 
 	}
 });
 
-test("budget-exhausted tool results always carry a readable body or are omitted", async () => {
+test("per-call storage errors are reported via onStorageError without aborting the loop", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2", "line 3"], []);
+	const storageErrors = [];
+	let getLinesCalls = 0;
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		getLinesCalls++;
+		if (getLinesCalls === 2) {
+			throw Object.assign(new Error("SQLITE_IOERR: disk error"), { code: "SQLITE_IOERR" });
+		}
+		if (getLinesCalls === 3) throw new Error("not a storage failure");
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("ok1", "read_lines", { start_line: 1, limit: 1 }),
+					toolBlock("fail1", "read_lines", { start_line: 2, limit: 1 }),
+					toolBlock("fail2", "read_lines", { start_line: 3, limit: 1 }),
+				],
+			},
+			{ content: [textBlock("Recovered.")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+				onStorageError: (message) => storageErrors.push(message),
+			},
+			{ call, question: "Read rows" },
+		);
+		assert.equal(getLinesCalls, 3, "a per-call error does not abort the loop");
+		assert.deepEqual(storageErrors, ["SQLITE_IOERR: disk error"], "only the storage error is reported");
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 3);
+		assert.equal(results[0].isError, false);
+		assert.match(results[0].content[0].text, /\[stdout:1\] line 1/);
+		assert.equal(results[1].isError, true);
+		assert.match(results[1].content[0].text, /SQLITE_IOERR: disk error/);
+		assert.equal(results[2].isError, true);
+		assert.match(results[2].content[0].text, /not a storage failure/);
+		assert.equal(result.structuredContent.lines_provided, 1);
+		assert.equal(result.text, "Recovered.");
+
+		// A throwing diagnostics sink must never mask the read_lines error.
+		getLinesCalls = 1;
+		const throwingRegistry = makeRegistry([
+			{ content: [toolBlock("e1", "read_lines", { start_line: 2, limit: 1 })] },
+			{ content: [textBlock("Still answered.")] },
+		]);
+		const throwing = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: throwingRegistry.defaultModel,
+				modelRegistry: throwingRegistry,
+				onStorageError: () => {
+					throw new Error("doctor sink broken");
+				},
+			},
+			{ call, question: "Read rows" },
+		);
+		assert.equal(throwing.text, "Still answered.");
+		const errorResult = throwingRegistry.calls[1].messagesSnapshot.find((m) => m.toolCallId === "e1");
+		assert.equal(errorResult.isError, true);
+		assert.match(errorResult.content[0].text, /SQLITE_IOERR: disk error/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("budget-exhausted tool results match every toolCall with a readable body", async () => {
 	const { db, dir, call } = setupDb(Array.from({ length: 50 }, (_, i) => `row ${i + 1} ${"x".repeat(60)}`), []);
 	try {
 		const registry = makeRegistry([
@@ -1769,13 +1846,23 @@ test("budget-exhausted tool results always carry a readable body or are omitted"
 			},
 			{ call, question: "Tight budget" },
 		);
+		const assistant = registry.calls[1].messagesSnapshot.find((m) => m.role === "assistant");
+		const toolCalls = assistant.content.filter((p) => p.type === "toolCall");
 		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
-		assert.ok(results.length > 0);
+		assert.equal(toolCalls.length, 8);
+		assert.equal(results.length, toolCalls.length, "every emitted toolCall gets a toolResult");
+		assert.deepEqual(
+			results.map((r) => r.toolCallId),
+			toolCalls.map((c) => c.id),
+			"toolResult ids match assistant toolCall ids in order",
+		);
 		assert.ok(results.some((r) => r.isError), "later calls exceed the turn char budget");
+		assert.ok(results.some((r) => !r.isError), "the reserved turn budget still allows an initial read");
 		for (const r of results) {
 			const body = r.content[0].text;
 			assert.ok(body.trim().length > 0, "never push an empty toolResult");
 			assert.ok(!/^read_lines budget e$/.test(body), `no half-word truncation: ${JSON.stringify(body)}`);
+			assert.ok(/^[a-z]/i.test(body), `readable body start: ${JSON.stringify(body)}`);
 			if (r.isError) assert.ok(/budget|exhausted|error/i.test(body), `readable error body: ${JSON.stringify(body)}`);
 		}
 	} finally {

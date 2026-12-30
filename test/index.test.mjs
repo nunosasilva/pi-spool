@@ -402,6 +402,65 @@ test("spool-query LLM mode sends x-session-ephemeral: 1 and appends usage", asyn
 	assert.equal(local.completeCalls[1].options.headers["x-session-ephemeral"], "1");
 });
 
+test("spool-query LLM mode propagates tokenLimitHit and discloses stopped at token limit", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'ERROR one\\n'" });
+	const id = run.details.id;
+	const schema = tools.get("spool-query").outputSchema;
+	assert.ok(schema.properties.tokenLimitHit, "outputSchema should declare tokenLimitHit");
+	assert.equal(schema.required.includes("tokenLimitHit"), false);
+	assert.equal(schema.properties.tokenLimitHit.type, "boolean");
+
+	const lengthCtx = makeCtx(env.pi, {
+		modelRegistry: {
+			find: () => undefined,
+			complete: async (model) => ({
+				content: [{ type: "text", text: "partial answer" }],
+				usage: { input: 10, output: 5 },
+				provider: model.provider,
+				model: model.id,
+				stopReason: "length",
+			}),
+		},
+	});
+	const limited = await callTool("spool-query", { id, question: "What failed?" }, lengthCtx.ctx);
+	assert.equal(limited.isError, undefined);
+	assert.equal(limited.details.tokenLimitHit, true);
+	assert.equal(limited.structuredContent.tokenLimitHit, true);
+	assert.match(textOf(limited), /; stopped at token limit/);
+
+	// The index layer must disclose tokenLimitHit even when queryLlm text/selectionNote omit the note.
+	const queryCache = jiti.cache[jiti.resolve("../query.ts")];
+	const originalQueryLlm = queryCache.exports.queryLlm;
+	const indexCachePath = jiti.resolve("../index.ts");
+	const indexCache = jiti.cache[indexCachePath];
+	queryCache.exports.queryLlm = async () => ({
+		text: "partial answer",
+		linesProvided: 1,
+		model: "local/active-model",
+		selectionNote: "all 1 stored lines provided",
+		tokenLimitHit: true,
+	});
+	delete jiti.cache[indexCachePath];
+	try {
+		const freshExtension = (await jiti.import("../index.ts")).default;
+		const freshEnv = makePi();
+		freshExtension(freshEnv.pi);
+		const bare = await freshEnv.tools.get("spool-query").execute(
+			"call-bare",
+			{ id, question: "What failed?" },
+			undefined,
+			() => {},
+			makeCtx(freshEnv.pi).ctx,
+		);
+		assert.equal(bare.details.tokenLimitHit, true);
+		assert.equal(bare.structuredContent.tokenLimitHit, true);
+		assert.match(textOf(bare), /; stopped at token limit/);
+	} finally {
+		queryCache.exports.queryLlm = originalQueryLlm;
+		jiti.cache[indexCachePath] = indexCache;
+	}
+});
+
 test("spool-list filters by purpose, current session, and EC mismatch", async () => {
 	const first = await callTool("spool-execute", { command: "printf 'ok\\n'", purpose: "seed-alpha" });
 	const second = await callTool("spool-execute", {
@@ -1925,6 +1984,38 @@ test("spool-investigate validates pattern length before calling investigate", as
 	);
 	assert.equal(atCap.isError, undefined);
 	assert.equal(streamCalls.length, 1);
+});
+
+test("spool-investigate routes per-call storage errors to the doctor ring", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'alpha\\n'" });
+	const id = run.details.id;
+	const originalGetLines = dbModule.ToolCallsDB.prototype.getLines;
+	let threw = false;
+	dbModule.ToolCallsDB.prototype.getLines = function (...args) {
+		if (!threw) {
+			threw = true;
+			throw Object.assign(new Error("SQLITE_IOERR: simulated investigate read failure"), { code: "SQLITE_IOERR" });
+		}
+		return originalGetLines.apply(this, args);
+	};
+	try {
+		const { ctx: investigateCtx } = makeInvestigateCtx([
+			{ content: [{ type: "toolCall", id: "tc1", name: "read_lines", arguments: {} }], stopReason: "toolUse" },
+			{ content: [{ type: "text", text: "recovered answer" }], stopReason: "stop" },
+		]);
+		const res = await callTool("spool-investigate", { id, question: "Summarize" }, investigateCtx);
+		assert.equal(res.isError, undefined);
+		assert.match(textOf(res), /recovered answer/);
+		assert.equal(res.details.linesProvided, 0);
+		const doctorCtx = makeCtx(env.pi);
+		await commands.get("spool").handler("doctor", doctorCtx.ctx);
+		assert.ok(
+			doctorCtx.notifications.some((n) => n.message.includes("SQLITE_IOERR: simulated investigate read failure")),
+			"investigate storage error should be recorded in the /spool doctor ring",
+		);
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
+	}
 });
 
 test("spool-delete rejects blank id instead of letting it bypass age selectors", async () => {

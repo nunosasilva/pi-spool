@@ -1155,6 +1155,9 @@ const queryOutputSchema = Type.Object({
 	),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
 	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
+	tokenLimitHit: Type.Optional(
+		Type.Boolean({ description: "True when the ephemeral LLM stopped at its token limit (llm mode)" }),
+	),
 	count: Type.Optional(Type.Integer({ description: "Number of matching lines (count/exists modes)" })),
 	exists: Type.Optional(Type.Boolean({ description: "Whether any line matches (count/exists modes)" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
@@ -1967,12 +1970,17 @@ export default function (pi: ExtensionAPI) {
 						signal: signal ?? ctx.signal,
 					});
 					const llmFlags = degradationFlags(answer);
-					const llmDegradation = degradationNote(llmFlags);
+					const tokenLimitDisclosure =
+						answer.tokenLimitHit && !`${answer.selectionNote}\n${answer.text}`.includes("; stopped at token limit")
+							? "; stopped at token limit"
+							: "";
+					const llmNotes = `${degradationNote(llmFlags)}${tokenLimitDisclosure}`;
+					const tokenLimitFlag = answer.tokenLimitHit ? { tokenLimitHit: true } : {};
 					const lineRanges = db.getStreamRanges(resolved.id);
 					return textResult(
 						bounder.boundContext(
 							[
-								`id: ${resolved.id}  ec: ${resolved.actual_ec ?? "?"} (expected ${formatExpectedEc(expectedEcFromSpec(resolved.expected_ec_spec))})  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)${llmDegradation}`,
+								`id: ${resolved.id}  ec: ${resolved.actual_ec ?? "?"} (expected ${formatExpectedEc(expectedEcFromSpec(resolved.expected_ec_spec))})  model: ${answer.model}  lines_provided: ${answer.linesProvided} (ephemeral; main context unchanged)${llmNotes}`,
 								answer.selectionNote,
 								answer.text || "(empty answer)",
 							].join("\n"),
@@ -1985,6 +1993,7 @@ export default function (pi: ExtensionAPI) {
 							lineRanges,
 							ephemeral: true,
 							...llmFlags,
+							...tokenLimitFlag,
 						},
 						{
 							id: resolved.id,
@@ -1998,6 +2007,7 @@ export default function (pi: ExtensionAPI) {
 							ephemeral: true,
 							answer: answer.text,
 							...llmFlags,
+							...tokenLimitFlag,
 						},
 					);
 				}
@@ -2362,6 +2372,7 @@ export default function (pi: ExtensionAPI) {
 						modelRegistry: ctx.modelRegistry,
 						appendUsage: (record) => pi.appendUsage(record),
 						signal: signal ?? ctx.signal,
+						onStorageError: (message) => recordStorageError(message),
 					},
 					{
 						call,
@@ -2378,6 +2389,7 @@ export default function (pi: ExtensionAPI) {
 				const degradation = degradationNote(invDetails as unknown as DegradationFlags);
 				if (degradation) notes.push(degradation.slice(2));
 				if (invDetails.tokenLimitHit) notes.push("stopped at token limit");
+				if (invDetails.aborted) notes.push("aborted");
 				if (typeof invDetails.pendingToolCalls === "number" && invDetails.pendingToolCalls > 0) {
 					notes.push(`stopped at max turns (${invDetails.turns}) with ${invDetails.pendingToolCalls} pending tool calls`);
 				}

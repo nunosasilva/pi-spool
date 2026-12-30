@@ -23,7 +23,23 @@ distinct raw limits that clamp identically cannot double-deliver lines) maps to 
 executed it. A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
 choose a different range/pattern or answer now.` instead of duplicating lines in the transcript, and
 reports `duplicateReads` in `details`/`structuredContent` plus `; N duplicate reads skipped` in the
-answer when positive.
+answer when positive; only fully delivered reads are deduplicated, so a char-clipped read remains retryable
+to page through omitted lines.
+
+`spool-query` LLM mode and `spool-investigate` disclose `; stopped at token limit` and propagate optional
+`tokenLimitHit: true` in `structuredContent` (`tokenLimitHit` is declared in `spool-query`'s `outputSchema`),
+so codemode callers can detect a cut-off ephemeral answer. `queryLlm` bounds its input using the resolved
+ephemeral model's `contextWindow` (including a configured `PI_SPOOL_MODEL` / `ephemeralModel`).
+
+`spool-investigate` also hardens its ephemeral tool loop: malformed JSON `read_lines` arguments return an
+`isError` toolResult (`Invalid read_lines JSON arguments; expected a JSON object`), empty or duplicate
+`toolCallId`s are synthesized into unique ids (with assistant toolCall parts rewritten to match), and an
+aborted signal stops cleanly with `; aborted` plus `aborted: true` in `details`/`structuredContent`.
+Per-call `db.getLines` errors are caught as `isError` `read_lines failed: ...` toolResults so the loop
+continues, while storage-classified errors are forwarded via `onStorageError` to the `recentStorageErrors`
+ring for `/spool doctor`. Each tool call produces one non-empty `toolResult` even under a tight char budget
+(16-char reserved minimum per later toolResult, whole-word prefix or readable fallback stub), and
+success telemetry (`appendUsage` / `record`) is guarded so it never breaks a completed answer.
 
 `spool-list` with `output_pattern` scans stored lines under bounded per-call and global line budgets (5000/100000
 lines by default, rejecting patterns over 500 chars and marking `[scan capped]` when a budget stops the scan)
@@ -60,7 +76,8 @@ rejected with structured errors. The default `purpose` for `script_path` is clip
 `spool-query` declares `outputSchema` and returns `structuredContent` with `lineRanges` (global 1-based arrival
 positions per stream, whereas `[stream:line_no]` labels are per-stream), `matched_line_nos` / `shown_line_nos`
 (per-stream line numbers), `matched`, `total`, `truncated`, optional paging fields (`next_offset`, `remaining`,
-`next_start_line`, `next_end_line`), `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode),
+`next_start_line`, `next_end_line`), `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), `tokenLimitHit?` (true when the
+ephemeral LLM stopped at its token limit),
 `count?: number` and `exists?: boolean` (for `count` / `exists` modes), and optional degradation flags (including `matchedApproximate`
 when a scan cap or regex budget makes `matched` only a lower bound, disclosed as `; matched count approximate` in
 the header) so codemode scripts can consume exact line numbers, answers, range summaries, and matcher status directly.
@@ -202,3 +219,8 @@ Config keys stay camelCase (see `CONTRACT.md` for all keys); env keys are `PI_SP
 `PI_SPOOL_EPHEMERAL_HEADER`, `PI_SPOOL_DELETE_ENABLED`, and `PI_SPOOL_REPLACE_BASH`.
 The default DB path is `<agentDir>/pi-spool/calls.sqlite` (`~/.pi/agent/pi-spool/calls.sqlite`).
 `PI_SPOOL_MODEL` selects an alternative model for ephemeral queries if desired.
+Non-positive `timeoutMs` (env or config file) is ignored and falls back to the 120000 ms default; the runner
+clamps effective `setTimeout` delays to `[1, 2147483647]` ms to avoid `TimeoutOverflowWarning`. Internally,
+`db.getLines` retains matches in a bounded ring buffer (no per-match full-row hydration), delete previews use
+two aggregate count queries instead of N+1 per-call counts, and `getCall` reads at most 2 prefix matches to
+detect ambiguity.

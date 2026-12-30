@@ -1388,3 +1388,41 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 	const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
 	assert.match(agents, /\| `doctor\.ts` \|/, "AGENTS.md layout should include doctor.ts");
 });
+
+test("CONTRACT.md and README.md document token-limit, investigate error-path, and timeout invariants", () => {
+	const root = join(dirname(new URL(import.meta.url).pathname), "..");
+	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	for (const [label, doc] of [["CONTRACT.md", contract], ["README.md", readme]]) {
+		for (const token of [
+			"tokenLimitHit",
+			"; stopped at token limit",
+			"Invalid read_lines JSON arguments; expected a JSON object",
+			"read_lines failed",
+			"; aborted",
+			"onStorageError",
+			"recentStorageErrors",
+			"2147483647",
+			"timeoutMs",
+			"ring buffer",
+			"duplicateReads",
+		]) {
+			assert.ok(doc.includes(token), `${label} should document ${token}`);
+		}
+		assert.match(doc, /synthesiz/i, `${label} should document synthesized unique toolCallIds`);
+		assert.match(doc, /only fully delivered reads|fully delivered reads are deduplicated/i, `${label} should restrict dedup to fully delivered reads`);
+		assert.match(doc, /non-empty `?toolResult`?/i, `${label} should guarantee a non-empty toolResult per tool call`);
+		assert.match(doc, /telemetry[\s\S]{0,80}?guarded|guarded[\s\S]{0,80}?telemetry/i, `${label} should document guarded success telemetry`);
+	}
+	assert.match(contract, /effectiveLlmBudget\(config, model\.contextWindow\)/);
+	assert.match(contract, /resolved ephemeral `model\.contextWindow`/);
+	assert.match(contract, /stopReason === "length"/);
+	assert.match(contract, /tokenLimitHit\?: boolean/);
+	assert.match(contract, /investigateOutputSchema[\s\S]*?aborted\?/);
+	assert.match(contract, /onStorageError\?: \(message: string\) => void/);
+	assert.match(contract, /onStorageError: \(message\) => recordStorageError\(message\)/);
+	assert.match(contract, /MIN_TOOL_RESULT_CHARS = 16/);
+	assert.match(contract, /non-positive values|parsePositiveNumber/);
+	assert.match(contract, /SELECT \.\.\. LIMIT 2/);
+	assert.match(contract, /two aggregate statements/);
+});
