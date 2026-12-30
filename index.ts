@@ -681,7 +681,9 @@ const queryParameters = Type.Object({
 	end_line: Type.Optional(Type.Integer({ minimum: 1, description: "Last per-stream line number to include" })),
 	around: Type.Optional(Type.Integer({ minimum: 0, description: "Context lines around each match in around mode" })),
 	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max lines to return, capped by maxQueryLines" })),
-	offset: Type.Optional(Type.Integer({ minimum: 0, description: "Skip this many matched lines" })),
+	offset: Type.Optional(
+		Type.Integer({ minimum: 0, description: "Skip this many matched lines (ignored by summary; rejected by around/errors/llm)" }),
+	),
 	question: Type.Optional(
 		Type.String({ description: "Question for the ephemeral LLM; supplying it implies mode llm" }),
 	),
@@ -1295,25 +1297,37 @@ export default function (pi: ExtensionAPI) {
 						parts.splice(hintIndex, 0, pointer);
 					}
 				}
-				let finalText = dbErrorMessage !== undefined
-					? `${parts.filter(Boolean).join("\n")}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
-					: parts.filter(Boolean).join("\n");
-				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap,
-				// preserving the next: pointer when close to the cap by shrinking earlier body text.
+				let finalText = parts.filter(Boolean).join("\n");
+				if (dbErrorMessage !== undefined) {
+					finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
+				}
+				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
+				// When close to the cap, drop earlier *whole lines* so the next: pointer and all
+				// trailing Hint:/Note:/dbError: disclosures survive without gluing onto a clipped line.
 				const boundedFinal = bounder.boundContext(finalText);
 				if (pointer && !boundedFinal.includes(pointer)) {
 					const idx = finalText.indexOf(pointer);
 					if (idx >= 0) {
-						const header = finalText.slice(0, idx);
+						const headerLines = finalText.slice(0, idx).split("\n");
 						const suffix = finalText.slice(idx);
+						const requiredDisclosures = suffix.split("\n").filter((l) => /^(Hint:|Note:|dbError:)/.test(l));
+						const assemble = (n: number): string => {
+							const dropped = n < headerLines.length;
+							const prefix = `${headerLines.slice(0, n).join("\n")}${n > 0 ? "\n" : ""}`;
+							return `${prefix}${dropped ? `${RESULT_CLIP_NOTE}\n` : ""}${suffix}`;
+						};
+						const fits = (n: number): boolean => {
+							const bounded = bounder.boundContext(assemble(n));
+							return bounded.includes(pointer) && requiredDisclosures.every((l) => bounded.includes(l));
+						};
 						let low = 0;
-						let high = header.length;
+						let high = headerLines.length;
 						while (low < high) {
 							const mid = Math.ceil((low + high) / 2);
-							if (bounder.boundContext(`${header.slice(0, mid)}${suffix}`).includes(pointer)) low = mid;
+							if (fits(mid)) low = mid;
 							else high = mid - 1;
 						}
-						finalText = bounder.boundContext(`${header.slice(0, low)}${suffix}`);
+						finalText = fits(low) ? assemble(low) : boundedFinal;
 					} else {
 						finalText = boundedFinal;
 					}
