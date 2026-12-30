@@ -690,9 +690,10 @@ export class ToolCallsDB {
 	}
 
 	/**
-	 * Stream a call's lines via the (call_id, stream, line_no) index and return the FIRST
-	 * pattern match, scanning at most DEFAULT_OUTPUT_MAX_LINES_PER_CALL lines. Used for
-	 * list snippets so each call costs O(1) lines in the common case.
+	 * Stream a call's candidate lines via the (call_id, stream, line_no) index and the
+	 * requiredLiterals SQL prefilter, returning the FIRST pattern match after scanning at most
+	 * DEFAULT_OUTPUT_MAX_LINES_PER_CALL candidate lines. Used for list snippets so each call
+	 * costs O(1) lines in the common case.
 	 * Honors stream, start_line, end_line, pattern, and regex; ignores limit/offset/tail.
 	 */
 	findFirstMatch(
