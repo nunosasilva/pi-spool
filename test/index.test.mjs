@@ -2205,7 +2205,7 @@ test("spool-execute output_lines: N renders last N stored lines with arrival-seq
 	assert.equal(res.details.outputLinesLimited, true);
 	assert.deepEqual(numberedLines(text), ["[stdout:5] e", "[stderr:1] E1", "[stderr:2] E2"]);
 	assert.match(text, /showing last 3 of 7 lines \(output_lines=3\); full output in SQLite/);
-	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} mode=errors, or start_line=5`));
+	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} mode=errors, or spool-investigate for earlier lines`));
 	assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors/);
 	assert.equal(text.includes("preview stdout"), false);
 	assert.equal(text.includes("preview stderr"), false);
@@ -2262,7 +2262,7 @@ test("spool-execute output_lines: N and \"all\" disclose bounder clipping within
 		const firstShown = Number(/^\[stdout:(\d+)\]/.exec(numberedLines(tailText)[0])[1]);
 		assert.match(
 			tailText,
-			new RegExp(`next: spool-query id ${tail.details.id} mode=errors, or start_line=${firstShown}`),
+			new RegExp(`next: spool-query id ${tail.details.id} end_line=${firstShown - 1} limit=100 \\(earlier lines, mode lines\\)`),
 		);
 
 		const forced = await callTool("spool-execute", {
@@ -2300,7 +2300,7 @@ test("spool-execute output_lines: N clips individual long lines with a truthful 
 		assert.deepEqual(numberedLines(text).map((line) => line.slice(0, 10)), ["[stdout:2]", "[stdout:3]"]);
 		assert.match(text, /showing last 2 of 3 lines \(output_lines=2\); full output in SQLite; line text clipped/);
 		assert.match(text, /… \[clip\]/);
-		assert.match(text, /next: spool-query id .* mode=errors, or start_line=2/);
+		assert.match(text, /next: spool-query id .* end_line=1 limit=2 \(earlier lines, mode lines\)/);
 	} finally {
 		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
 		await fire("session_shutdown");

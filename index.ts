@@ -1281,7 +1281,17 @@ export default function (pi: ExtensionAPI) {
 					parts.push(clause);
 					if (rendered.body) parts.push(rendered.body);
 					if (shown < totalLines) {
-						pointer = `next: spool-query id ${run.id} mode=errors, or start_line=${rendered.shown[0]?.line_no ?? 1}`;
+						if (tailN === 0) {
+							pointer = `next: spool-query id ${run.id} mode=errors, or start_line=1`;
+						} else {
+							// output_lines=N shows a tail, so continuation means EARLIER lines.
+							// start_line/end_line are per-stream, so use end_line only for one stream.
+							const streamsShown = new Set(rendered.shown.map((l) => l.stream));
+							const earliest = rendered.shown.reduce((min, l) => Math.min(min, l.line_no), Infinity);
+							pointer = streamsShown.size === 1 && Number.isFinite(earliest) && earliest > 1
+								? `next: spool-query id ${run.id} end_line=${earliest - 1} limit=${tailN} (earlier lines, mode lines)`
+								: `next: spool-query id ${run.id} mode=errors, or spool-investigate for earlier lines`;
+						}
 						parts.push(pointer);
 					}
 					parts.push(hint);

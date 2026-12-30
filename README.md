@@ -71,7 +71,7 @@ specifier (`any`, `0|1`, `0`).
 omit it for the default (full inline for small outputs, compact stub with previews for large ones), pass `0`
 for zero line text (ID, EC, range summary, duration, notes, `Hint`, and `next:` pointer only), pass a positive
 integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of <total> lines
-(output_lines=<N>); full output in SQLite`, with `next: ... start_line=<firstShownLine>` when earlier lines
+(output_lines=<N>); full output in SQLite`, with a `next:` pointer to earlier lines (`end_line=<earliestShown - 1>` for one stream, or `spool-investigate` for mixed streams)
 remain), or pass `"all"` to force full inline output (bounded by `maxContextChars`, with truthful clipping
 disclosure). Full output always remains in SQLite and can be retrieved with `spool-query`; `details.outputLines`
 and `details.outputLinesLimited` report the delivered line count and whether lines were omitted.
