@@ -99,6 +99,8 @@ export interface LineFilter {
   limit?: number;
   offset?: number;
   tail?: number;
+  /** Optional injected regex budget (tests / long-running scans); defaults to 300ms. */
+  regex_budget?: import("./db.ts").RegexBudget;
 }
 
 export interface LineQueryResult {

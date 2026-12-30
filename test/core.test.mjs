@@ -1003,7 +1003,7 @@ test("db: isNativeSafeRegex screens common patterns and rejects catastrophic one
 });
 
 test("db: native screen over-approximates class first sets for ranges and non-ASCII atoms", (t) => {
-	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_class_first";
 	database.createCall(callRec(id));
@@ -1012,13 +1012,13 @@ test("db: native screen over-approximates class first sets for ranges and non-AS
 	const patterns = ["^([A-z]|[\\-`])+b", "^([A-\u0130]|[j-z])+b"];
 	for (const pattern of patterns) {
 		assert.equal(isNativeSafeRegex(pattern), false, pattern);
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
 		assert.equal(matcher(line), false, pattern);
 		const elapsed = Date.now() - started;
 		assert.ok(elapsed < 300, `${pattern} on a 65k adversarial line took ${elapsed}ms`);
-		assert.deepEqual(database.getLines(id, { pattern }).lines, [], pattern);
+		assert.deepEqual(database.getLines(id, { pattern, regex_budget: createRegexBudget(5000) }).lines, [], pattern);
 		assert.equal(matcher("___b"), true, pattern);
 	}
 	// Common ASCII range classes that are not ambiguous still stay on the native fast path.
@@ -1027,7 +1027,7 @@ test("db: native screen over-approximates class first sets for ranges and non-AS
 });
 
 test("db: heavy quantifiers in any top-level alternative cannot bypass the native screen", (t) => {
-	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_alt_heavy";
 	database.createCall(callRec(id));
@@ -1040,20 +1040,20 @@ test("db: heavy quantifiers in any top-level alternative cannot bypass the nativ
 	});
 	for (const [pattern, line, expected] of cases) {
 		assert.equal(isNativeSafeRegex(pattern), false, pattern);
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
 		assert.equal(matcher(line), expected, pattern);
 		const elapsed = Date.now() - started;
 		assert.ok(elapsed < 300, `${pattern} on a 60k adversarial line took ${elapsed}ms`);
 	}
-	assert.deepEqual(database.getLines(id, { pattern: "a.*b|c" }).lines, []);
+	assert.deepEqual(database.getLines(id, { pattern: "a.*b|c", regex_budget: createRegexBudget(5000) }).lines, []);
 	// `$` alone matches the end of every line, so both lines match (NFA agrees with JS RegExp).
-	assert.equal(database.getLines(id, { pattern: "$|(?:a|b)[^b].*\\s" }).matched_count, 2);
+	assert.equal(database.getLines(id, { pattern: "$|(?:a|b)[^b].*\\s", regex_budget: createRegexBudget(5000) }).matched_count, 2);
 });
 
 test("db: non-ASCII /i canonicalization ambiguity is routed to the linear NFA", (t) => {
-	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_unicode_fold";
 	database.createCall(callRec(id));
@@ -1062,14 +1062,14 @@ test("db: non-ASCII /i canonicalization ambiguity is routed to the linear NFA", 
 	const patterns = ["^(?:σ|ς)+b", "^(?:β|ϐ)+b", "^(?:σ|ς){40}b", "^(?:σ|ς)+b|z"];
 	for (const pattern of patterns) {
 		assert.equal(isNativeSafeRegex(pattern), false, pattern);
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
 		assert.equal(matcher(line), false, pattern);
 		const elapsed = Date.now() - started;
 		assert.ok(elapsed < 400, `${pattern} on a 60k adversarial line took ${elapsed}ms`);
 	}
-	assert.deepEqual(database.getLines(id, { pattern: "^(?:σ|ς)+b" }).lines, []);
+	assert.deepEqual(database.getLines(id, { pattern: "^(?:σ|ς)+b", regex_budget: createRegexBudget(5000) }).lines, []);
 	// Non-ASCII /i alternation still matches correctly on short inputs.
 	assert.equal(makePatternMatcher({ pattern: "^(?:σ|ς)+b" })("σςb"), true);
 });
@@ -1292,7 +1292,7 @@ test("db: overlapping unparenthesized catastrophic quantifiers evaluate quickly"
 });
 
 test("db: NFA adversarial patterns stay linear on 2k-20k char lines", () => {
-	const { makePatternMatcher } = dbMod;
+	const { createRegexBudget, makePatternMatcher } = dbMod;
 	const cases = [
 		["(a+)+b", "a".repeat(20000), false],
 		["(a+)+b", "a".repeat(20000) + "b", true],
@@ -1304,7 +1304,7 @@ test("db: NFA adversarial patterns stay linear on 2k-20k char lines", () => {
 		["(?:(a|aa))+b", "a".repeat(10000) + "b", true],
 	];
 	for (const [pattern, line, expected] of cases) {
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.ok(matcher, pattern);
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
@@ -1558,7 +1558,7 @@ test("db: getCall rejects empty and blank IDs instead of matching LIKE '%%'", (t
 });
 
 test("db: bounded outer repetition over variable inner quantifiers is routed to the linear NFA", (t) => {
-	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_expansion";
 	database.createCall(callRec(id));
@@ -1571,7 +1571,7 @@ test("db: bounded outer repetition over variable inner quantifiers is routed to 
 	];
 	for (const [pattern, line, expected] of cases) {
 		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
 		assert.equal(matcher(line), expected, `${pattern} on ${line.length} chars`);
@@ -1582,7 +1582,7 @@ test("db: bounded outer repetition over variable inner quantifiers is routed to 
 		{ seq: 1, stream: "stdout", line_no: 1, text: "a".repeat(5000) },
 		{ seq: 2, stream: "stdout", line_no: 2, text: "a".repeat(5000) + "b" },
 	]);
-	const result = database.getLines(id, { pattern: "(a?){20}b" });
+	const result = database.getLines(id, { pattern: "(a?){20}b", regex_budget: createRegexBudget(5000) });
 	assert.equal(result.budgetExceeded, false);
 	assert.deepEqual(result.lines.map((l) => l.line_no), [2]);
 
@@ -1601,7 +1601,7 @@ test("db: bounded outer repetition over variable inner quantifiers is routed to 
 });
 
 test("db: fixed-step quantified groups are routed to the linear NFA on 60 KiB adversarial lines", (t) => {
-	const { isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
 	const { database } = newDB(t);
 	const id = "20260110_100000_000_fixed_step";
 	database.createCall(callRec(id));
@@ -1616,13 +1616,13 @@ test("db: fixed-step quantified groups are routed to the linear NFA on 60 KiB ad
 	];
 	for (const [pattern, positive] of cases) {
 		assert.equal(isNativeSafeRegex(pattern), false, `should reject ${pattern}`);
-		const matcher = makePatternMatcher({ pattern });
+		const matcher = makePatternMatcher({ pattern }, createRegexBudget(5000));
 		assert.equal(matcher.engine, "nfa", pattern);
 		const started = Date.now();
 		assert.equal(matcher(line), false, `${pattern} on ${line.length} chars`);
 		const elapsed = Date.now() - started;
 		assert.ok(elapsed < 1000, `${pattern} on ${line.length} chars took ${elapsed}ms`);
-		const result = database.getLines(id, { pattern });
+		const result = database.getLines(id, { pattern, regex_budget: createRegexBudget(5000) });
 		assert.equal(result.regexFallback, false, pattern);
 		assert.equal(result.budgetExceeded, false, pattern);
 		assert.deepEqual(result.lines, [], pattern);

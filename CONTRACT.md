@@ -97,7 +97,7 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
       receives `regexFallback` (matcher degradation) and `budgetExceeded` (true when the regex budget
       aborted the scan), initialized to `false` at entry. Used for `spool-list` snippets so each returned call
       costs O(1) lines in the common case.
-  - `getLines(id: string, filter?: LineFilter): LineQueryResult`
+  - `getLines(id: string, filter?: LineFilter): LineQueryResult` (`LineFilter.regex_budget?: RegexBudget` optionally injects a shared/override regex budget instead of the default 300ms one; `findFirstMatch` honors `budget ?? filter?.regex_budget`)
     - Resolves `idOrPrefix` too; filters by stream, regex/substring `pattern`, `start_line`/`end_line` (per-stream line_no),
       `tail`, `limit`, `offset`; returns total matched count before limit and `truncated` boolean.
     - Regex uses the hybrid matcher over full lines (native screened-safe RegExp or linear-time Thompson

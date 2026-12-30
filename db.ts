@@ -501,7 +501,7 @@ export class ToolCallsDB {
 		}
 		const call = this.getCall(callIdOrPrefix);
 		if (!call) return undefined;
-		const matcher = makePatternMatcher(filter, budget);
+		const matcher = makePatternMatcher(filter, budget ?? filter?.regex_budget);
 		if (!matcher) return undefined;
 		if (out) out.regexFallback = matcher.regexFallback;
 		const { sql: where, params } = this.lineWhere(call.id, filter);
@@ -533,7 +533,7 @@ export class ToolCallsDB {
 				inputTruncated: false,
 			};
 		}
-		const matcher = makePatternMatcher(filter);
+		const matcher = makePatternMatcher(filter, filter?.regex_budget);
 		const regexFallback = matcher?.regexFallback === true;
 		const prefilter = matcher?.engine === "native" ? requiredLiteral(filter?.pattern ?? "") : undefined;
 		const { sql: where, params } = this.lineWhere(call.id, filter, prefilter);
