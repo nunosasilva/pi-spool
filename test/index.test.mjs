@@ -909,7 +909,7 @@ test("unwritable DB path returns structured tool errors instead of throwing", as
 		]) {
 			const res = await callTool(name, params);
 			assert.equal(res.isError, true, `${name} should return a structured error`);
-			assert.match(textOf(res), new RegExp(`${name} failed:`));
+			assert.match(textOf(res), new RegExp(`${name} failed:.*\\(try /spool doctor\\)`));
 		}
 		const cmdCtx = makeCtx(env.pi);
 		await commands.get("spool").handler("stats", cmdCtx.ctx);

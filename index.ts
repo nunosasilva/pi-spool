@@ -239,31 +239,100 @@ function recordStorageError(message: string): void {
 const STORAGE_ERROR_BANNER = "SPOOL STORAGE ERROR — STOP AND REPORT TO USER";
 const STORAGE_ERROR_FIX =
 	"Fix storage (free space / permissions / /spool prune days=7 --yes) and decide with the user whether the command is safe to repeat.";
+const STORAGE_ERROR_RE =
+	/\b(?:SQLITE_[A-Z0-9_]+|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed)\b/i;
+const STORAGE_PREFIX_RE = /^\[pi-spool\]\s+[A-Za-z]+\s+failed(?:\s*\([^)]*\))?:\s*/;
+const MAX_ERROR_LINE_CHARS = 700;
+const MAX_DOCTOR_SUMMARY_CHARS = 360;
 
-/** Loud bounded STOP banner with embedded auto-diagnosis; required lines survive near-cap clipping. */
-function storageErrorText(
-	run: { id: string; actualEc: number | null; expectedEc: ExpectedEc; matched: boolean },
-	dbErrorMessage: string,
-	doctorSummary: string,
-	bounder: ContextBounder,
-): string {
+/** True for SQLite / filesystem storage failures that must trigger the STOP banner. */
+function isStorageError(err: unknown): boolean {
+	const message = err instanceof Error ? err.message : String(err ?? "");
+	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+	return STORAGE_ERROR_RE.test(message) || STORAGE_ERROR_RE.test(code);
+}
+
+function clipErrorLine(line: string, max: number): { text: string; clipped: boolean } {
+	if (line.length <= max) return { text: line, clipped: false };
+	return { text: `${line.slice(0, Math.max(0, max - 1))}…`, clipped: true };
+}
+
+/** Leading error signature that must survive near-cap clipping of the dbError line. */
+function errorEssence(message: string): string {
+	const firstLine = message.replace(/\r\n/g, "\n").split("\n").find((line) => line.trim()) ?? "";
+	return firstLine.replace(STORAGE_PREFIX_RE, "").trim().slice(0, 60);
+}
+
+/**
+ * Loud bounded STOP banner with embedded auto-diagnosis. Reserves room for the banner,
+ * commandRan/no-rerun warning, doctor summary, and fix line before budget-clipping the
+ * `dbError:` lines; strips redundant `[pi-spool] ... failed (...)` prefixes if needed so
+ * the SQLite error code/message survives near the context cap.
+ */
+function storageErrorText(args: {
+	run?: RunCommandResultWithExtras;
+	dbErrorMessage: string;
+	doctorSummary: string;
+	bounder: ContextBounder;
+	commandRan: boolean;
+}): string {
+	const { run, dbErrorMessage, bounder, commandRan } = args;
 	const banner = STORAGE_ERROR_BANNER;
-	const errorLine = `dbError: ${dbErrorMessage} (stored output may be incomplete)`;
-	const stopLine =
-		`The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`;
-	const required = [banner, stopLine, doctorSummary, STORAGE_ERROR_FIX];
-	const meta = [
-		`id: ${run.id}`,
+	const doctor = clipErrorLine(
+		args.doctorSummary,
+		Math.min(MAX_DOCTOR_SUMMARY_CHARS, Math.max(80, Math.floor(bounder.maxChars / 3))),
+	).text;
+	const stopLine = commandRan && run
+		? `The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`
+		: "The command did NOT start; after fixing storage you may retry.";
+	const required = [banner, stopLine, doctor, STORAGE_ERROR_FIX];
+	const requiredLen = required.join("\n").length;
+	// Keep the actual ec line before the no-rerun warning; drop the id first if space is tight.
+	const meta = run ? [
 		`ec: ${run.actualEc ?? "?"} (expected ${formatExpectedEc(run.expectedEc)}) ${run.matched ? "OK" : "MISMATCH"}`,
-	];
-	const errorLines = errorLine.split("\n").map((line) => bounder.clipFormattedLine(line).text);
-	for (let keepError = errorLines.length; keepError >= 0; keepError--) {
+		`id: ${run.id}`,
+	] : [];
+	// boundContextDetailed itself keeps a RESULT_CLIP_NOTE margin while accumulating lines,
+	// so reserve both our own optional clip note and its safety margin.
+	const reserve = 2 * (RESULT_CLIP_NOTE.length + 1) + 2;
+	const essence = errorEssence(dbErrorMessage);
+	const cleanedLines = dbErrorMessage.replace(/\r\n/g, "\n").split("\n");
+
+	const buildErrorBlock = (budget: number, stripPrefix: boolean): { lines: string[]; truncated: boolean } => {
+		const source = stripPrefix
+			? cleanedLines.map((line) => line.replace(STORAGE_PREFIX_RE, ""))
+			: cleanedLines;
+		const lines: string[] = [];
+		let used = 0;
+		let truncated = false;
+		for (let i = 0; i < source.length; i++) {
+			const prefix = lines.length === 0 ? "dbError: " : "";
+			const remaining = budget - used - (lines.length > 0 ? 1 : 0) - prefix.length;
+			if (remaining <= 0) {
+				truncated = true;
+				break;
+			}
+			const { text, clipped } = clipErrorLine(source[i], Math.min(MAX_ERROR_LINE_CHARS, remaining));
+			const out = `${prefix}${text}`;
+			lines.push(out);
+			used += out.length + (lines.length > 0 ? 1 : 0);
+			if (clipped || i < source.length - 1) truncated = true;
+		}
+		return { lines, truncated };
+	};
+
+	for (const stripPrefix of [false, true]) {
 		for (let keepMeta = meta.length; keepMeta >= 0; keepMeta--) {
+			const metaLines = meta.slice(0, keepMeta);
+			const metaLen = metaLines.length ? metaLines.join("\n").length + 1 : 0;
+			const errorBudget = Math.max(0, bounder.maxChars - requiredLen - 1 - metaLen - reserve);
+			const err = buildErrorBlock(errorBudget, stripPrefix);
+			if (!stripPrefix && essence && !err.lines.join("\n").includes(essence)) continue;
 			const parts = [
 				banner,
-				...errorLines.slice(0, keepError),
-				...(keepError < errorLines.length ? [RESULT_CLIP_NOTE] : []),
-				...meta.slice(0, keepMeta),
+				...err.lines,
+				...(err.truncated ? [RESULT_CLIP_NOTE] : []),
+				...metaLines,
 				...required.slice(1),
 			];
 			const bounded = bounder.boundContextDetailed(parts.join("\n"));
@@ -271,6 +340,57 @@ function storageErrorText(
 		}
 	}
 	return bounder.boundContext([banner, ...required.slice(1)].join("\n"));
+}
+
+/** Single STOP-banner response for every spool-execute storage failure point. */
+function storageErrorResponse(args: {
+	db: ToolCallsDB | undefined;
+	bounder: ContextBounder;
+	dbErrorMessage: string;
+	commandRan: boolean;
+	run?: RunCommandResultWithExtras;
+	extraDetails?: Record<string, unknown>;
+	dbPath?: string;
+	openError?: string;
+}) {
+	const { db, bounder, dbErrorMessage, commandRan, run } = args;
+	recordStorageError(dbErrorMessage);
+	const diagnosis = diagnoseStorage(db, recentStorageErrors, {
+		...(db === undefined ? { dbPath: args.dbPath, openError: args.openError } : {}),
+	});
+	const text = storageErrorText({
+		run,
+		dbErrorMessage,
+		doctorSummary: formatDoctorSummary(diagnosis),
+		bounder,
+		commandRan,
+	});
+	return errorResult(text, {
+		...(run ? {
+			id: run.id,
+			actualEc: run.actualEc,
+			expectedEc: run.expectedEc,
+			matched: run.matched,
+			stdoutLines: run.stdoutLines,
+			stderrLines: run.stderrLines,
+			stdoutBytes: run.stdoutBytes,
+			stderrBytes: run.stderrBytes,
+			truncated: run.truncated,
+			killed: run.killed,
+			timedOut: run.timedOut,
+			...(run.binaryDetected ? { binaryDetected: true } : {}),
+			...(run.ansiStripped ? { ansiStripped: true } : {}),
+		} : {}),
+		...args.extraDetails,
+		dbError: dbErrorMessage,
+		doctor: {
+			freeBytes: diagnosis.freeBytes,
+			quickCheck: diagnosis.quickCheck,
+			calls: diagnosis.calls,
+			lines: diagnosis.lines,
+			ephemeralQueries: diagnosis.ephemeralQueries,
+		},
+	});
 }
 
 const FALLBACK_BOUNDER = new ContextBounder(10 * 1024);
@@ -295,7 +415,7 @@ function safeEnsureState(toolName: string, cwd?: string):
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		recordStorageError(`${toolName}: ${message}`);
-		return { error: `${toolName} failed: ${message}` };
+		return { error: `${toolName} failed: ${message} (try /spool doctor)` };
 	}
 }
 
@@ -1372,6 +1492,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const expectedEc: ExpectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
+			let run: RunCommandResultWithExtras | undefined;
 			try {
 				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 				let resolvedScript: string | undefined;
@@ -1484,7 +1605,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 				const settings = ctx.getSettings?.();
-				const run = await runCommand({
+				run = await runCommand({
 					db,
 					id,
 					command: commandText,
@@ -1506,39 +1627,12 @@ export default function (pi: ExtensionAPI) {
 					env: process.env,
 					signal,
 				});
-				const dbError = (run as typeof run & { dbError?: unknown }).dbError;
+				const dbError = run.dbError;
 				const dbErrorMessage = dbError !== undefined
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
 				if (dbErrorMessage !== undefined) {
-					recordStorageError(dbErrorMessage);
-					const diagnosis = diagnoseStorage(db, recentStorageErrors);
-					return errorResult(
-						storageErrorText(run, dbErrorMessage, formatDoctorSummary(diagnosis), bounder),
-						{
-							id: run.id,
-							actualEc: run.actualEc,
-							expectedEc: run.expectedEc,
-							matched: run.matched,
-							stdoutLines: run.stdoutLines,
-							stderrLines: run.stderrLines,
-							stdoutBytes: run.stdoutBytes,
-							stderrBytes: run.stderrBytes,
-							truncated: run.truncated,
-							killed: run.killed,
-							timedOut: run.timedOut,
-							...(run.binaryDetected ? { binaryDetected: true } : {}),
-							...(run.ansiStripped ? { ansiStripped: true } : {}),
-							dbError: dbErrorMessage,
-							doctor: {
-								freeBytes: diagnosis.freeBytes,
-								quickCheck: diagnosis.quickCheck,
-								calls: diagnosis.calls,
-								lines: diagnosis.lines,
-								ephemeralQueries: diagnosis.ephemeralQueries,
-							},
-						},
-					);
+					return storageErrorResponse({ db, bounder, dbErrorMessage, commandRan: true, run });
 				}
 				const outputLines = params.output_lines;
 				const totalLines = run.stdoutLines + run.stderrLines;
@@ -1712,7 +1806,17 @@ export default function (pi: ExtensionAPI) {
 				};
 				return textResult(finalText, details);
 			} catch (err) {
-				return errorResult(bounder.boundContext(`spool-execute failed: ${err instanceof Error ? err.message : String(err)}`));
+				const message = err instanceof Error ? err.message : String(err);
+				if (isStorageError(err)) {
+					return storageErrorResponse({
+						db,
+						bounder,
+						dbErrorMessage: message,
+						commandRan: run !== undefined,
+						run,
+					});
+				}
+				return errorResult(bounder.boundContext(`spool-execute failed: ${message}`));
 			}
 		},
 	});
@@ -2303,6 +2407,31 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			try {
+				if (sub === "doctor") {
+					// Runs even when DB initialization fails: filesystem diagnostics, the open
+					// error, and the recent-error ring still explain the storage failure.
+					const config = loadConfig({ agentDir: getAgentDir(), cwd: ctx.cwd });
+					let db: ToolCallsDB | undefined = loadedDb;
+					let openError: string | undefined;
+					if (!db) {
+						try {
+							db = new ToolCallsDB(config.dbPath);
+							loadedDb = db;
+						} catch (err) {
+							openError = err instanceof Error ? err.message : String(err);
+							recordStorageError(`/spool doctor: ${openError}`);
+						}
+					}
+					ctx.ui.notify(
+						formatDoctorReport(diagnoseStorage(db, recentStorageErrors, {
+							full: true,
+							dbPath: config.dbPath,
+							openError,
+						})),
+						"info",
+					);
+					return;
+				}
 				const { config, db } = ensureState(ctx.cwd);
 				if (sub === "stats") {
 					const stats = db.stats();
@@ -2389,8 +2518,6 @@ export default function (pi: ExtensionAPI) {
 						`pruned ${result.deleted_calls} calls (${result.deleted_lines} lines) older than ${days} days`,
 						"info",
 					);
-				} else if (sub === "doctor") {
-					ctx.ui.notify(formatDoctorReport(diagnoseStorage(db, recentStorageErrors, { full: true })), "info");
 				} else if (sub === "path") {
 					ctx.ui.notify(config.dbPath, "info");
 				} else {
@@ -2400,7 +2527,7 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 			} catch (err) {
-				ctx.ui.notify(`/spool failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+				ctx.ui.notify(`/spool failed: ${err instanceof Error ? err.message : String(err)} (try /spool doctor)`, "error");
 			}
 		},
 	});

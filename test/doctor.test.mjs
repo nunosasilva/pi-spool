@@ -165,7 +165,7 @@ test("doctor: diagnoseStorage never throws and formats summary and report", () =
 
 	const summary = doctor.formatDoctorSummary(diag);
 	assert.ok(summary.split("\n").length <= 2);
-	assert.match(summary, /^Doctor \(auto\): db=.*\(\d+(?:\.\d+)? (?:B|KiB|MiB|GiB)\), wal=\d+(?:\.\d+)? (?:B|KiB|MiB|GiB), free=.* on .*, quick_check=ok, \d+ calls \/ \d+ lines, 1 prior storage errors\.$/);
+	assert.match(summary, /^Doctor \(auto\): db=.*\(\d+(?:\.\d+)? (?:B|KiB|MiB|GiB)\), wal=\d+(?:\.\d+)? (?:B|KiB|MiB|GiB), free=.* on .*, quick_check=ok, \d+ calls \/ \d+ lines, 1 recent storage errors\.$/);
 
 	const report = doctor.formatDoctorReport(diag);
 	assert.match(report, /quick_check: ok/);
@@ -276,7 +276,7 @@ test("doctor: failing diagnostics never throw or mask the original storage error
 	}
 });
 
-test("doctor: STOP banner survives near-cap bounding without dropping required lines", async () => {
+test("doctor: STOP banner survives near-cap bounding without dropping required lines or the SQLite error", async () => {
 	await fire("session_shutdown");
 	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
 	try {
@@ -285,6 +285,7 @@ test("doctor: STOP banner survives near-cap bounding without dropping required l
 			const text = textOf(result);
 			assert.ok(text.length <= 2048);
 			assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+			assert.match(text, /dbError: .*SQLITE_FULL: xxxx/);
 			assert.match(text, /do NOT re-run side-effecting commands/);
 			assert.match(text, /^Doctor \(auto\):/m);
 			assert.match(text, /Fix storage \(free space/);
@@ -296,6 +297,85 @@ test("doctor: STOP banner survives near-cap bounding without dropping required l
 	}
 });
 
+test("doctor: a very long dbPath cannot push required lines or the SQLite error out of near-cap text", async () => {
+	await fire("session_shutdown");
+	const origPath = process.env.PI_SPOOL_DB_PATH;
+	process.env.PI_SPOOL_DB_PATH = join(dir, ...Array.from({ length: 8 }, () => "p".repeat(40)), "calls.sqlite");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		await withAppendLinesFailure("SQLITE_FULL: database or disk is full " + "y".repeat(6000), async () => {
+			const result = await execute({ command: "printf 'x\\n'" });
+			const text = textOf(result);
+			assert.ok(text.length <= 2048, `text too long (${text.length}): ${text.slice(0, 400)}`);
+			assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+			assert.match(text, /dbError: .*SQLITE_FULL: database or disk is full/);
+			assert.match(text, /do NOT re-run side-effecting commands/);
+			assert.match(text, /^Doctor \(auto\):/m);
+			assert.match(text, /Fix storage \(free space/);
+		});
+	} finally {
+		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+		else process.env.PI_SPOOL_DB_PATH = origPath;
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+/** Patch one ToolCallsDB method to throw a storage error, restoring in finally. */
+async function withDbMethodFailure(method, message, fn) {
+	const original = dbModule.ToolCallsDB.prototype[method];
+	dbModule.ToolCallsDB.prototype[method] = function () {
+		throw new Error(message);
+	};
+	try {
+		return await fn();
+	} finally {
+		dbModule.ToolCallsDB.prototype[method] = original;
+	}
+}
+
+test("doctor: post-run DB read failure produces the STOP banner with actual ec and no-rerun warning", async () => {
+	await withDbMethodFailure("getStreamRanges", "SQLITE_IOERR: read failed after command", async () => {
+		const result = await execute({ command: "printf 'side effect\\n'; exit 7" });
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*SQLITE_IOERR: read failed after command/);
+		assert.match(text, /ec: 7 \(expected 0\) MISMATCH/);
+		assert.match(text, /The command ran \(ec: 7 above\); do NOT re-run side-effecting commands just to recover output\./);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.match(text, /Fix storage \(free space/);
+		assert.match(result.details.dbError, /SQLITE_IOERR: read failed after command/);
+		assert.equal(result.details.actualEc, 7);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+
+		const notes = await doctorCommand("doctor");
+		assert.match(notes[0].message, /recent storage errors \([1-9][0-9]*\):/);
+		assert.match(notes[0].message, /SQLITE_IOERR: read failed after command/);
+	});
+});
+
+test("doctor: createCall failure produces the STOP banner with truthful did-NOT-start wording", async () => {
+	await withDbMethodFailure("createCall", "SQLITE_FULL: database or disk is full", async () => {
+		const result = await execute({ command: "printf 'side effect\\n'" });
+		assert.equal(result.isError, true);
+		const text = textOf(result);
+		assert.match(text, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(text, /dbError: .*SQLITE_FULL: database or disk is full/);
+		assert.match(text, /The command did NOT start; after fixing storage you may retry\./);
+		assert.equal(text.includes("do NOT re-run side-effecting commands just to recover output"), false);
+		assert.match(text, /^Doctor \(auto\):/m);
+		assert.match(text, /Fix storage \(free space/);
+		assert.match(result.details.dbError, /SQLITE_FULL: database or disk is full/);
+		assert.equal(result.details.actualEc, undefined);
+		assert.equal(result.details.doctor.quickCheck, "ok");
+
+		const notes = await doctorCommand("doctor");
+		assert.match(notes[0].message, /recent storage errors \([1-9][0-9]*\):/);
+		assert.match(notes[0].message, /SQLITE_FULL: database or disk is full/);
+	});
+});
+
 test("doctor: safeEnsureState failures are recorded in the recent-error ring", async () => {
 	await fire("session_shutdown");
 	const unwritable = join(dir, "readonly-dir", "calls.sqlite");
@@ -305,7 +385,7 @@ test("doctor: safeEnsureState failures are recorded in the recent-error ring", a
 	try {
 		const result = await tools.get("spool-query").execute("call-init", {}, undefined, () => {}, ctx);
 		assert.equal(result.isError, true);
-		assert.match(textOf(result), /spool-query failed:/);
+		assert.match(textOf(result), /spool-query failed:.*\(try \/spool doctor\)/);
 	} finally {
 		delete process.env.PI_SPOOL_DB_PATH;
 		await fire("session_shutdown");
@@ -314,4 +394,48 @@ test("doctor: safeEnsureState failures are recorded in the recent-error ring", a
 	const notes = await doctorCommand("doctor");
 	assert.match(notes[0].message, /recent storage errors \([1-9][0-9]*\):/);
 	assert.match(notes[0].message, /spool-query:/);
+});
+
+test("doctor: /spool doctor works when DB initialization fails", async () => {
+	await fire("session_shutdown");
+	const origPath = process.env.PI_SPOOL_DB_PATH;
+	const unwritable = join(dir, "doctor-no-db", "calls.sqlite");
+	process.env.PI_SPOOL_DB_PATH = unwritable;
+	// A regular file at the intended parent directory makes mkdirSync fail deterministically.
+	writeFileSync(dirname(unwritable), "not a directory");
+	try {
+		const notes = await doctorCommand("doctor");
+		assert.equal(notes.length, 1);
+		assert.equal(notes[0].level, "info");
+		const report = notes[0].message;
+		assert.match(report, /^pi-spool storage doctor/);
+		assert.match(report, new RegExp(`db: ${unwritable.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(exists: false\\)`));
+		assert.match(report, /sizes: db=/);
+		assert.match(report, /free space on /);
+		assert.match(report, /db open error:/);
+		assert.match(report, /quick_check: unavailable: DB could not open/);
+		assert.match(report, /integrity_check: unavailable: DB could not open/);
+		assert.match(report, /counts: unavailable: DB could not open/);
+		assert.match(report, /recent storage errors \([1-9][0-9]*\):/);
+		assert.match(report, /\/spool prune days=7 --yes/);
+		assert.equal(report.includes("/spool failed:"), false);
+
+		// diagnoseStorage also works directly with no DB handle.
+		const diag = doctor.diagnoseStorage(undefined, [{ at: "2026-12-30T00:00:00.000Z", message: "EACCES: permission denied" }], {
+			full: true,
+			dbPath: unwritable,
+			openError: "EACCES: permission denied",
+		});
+		assert.equal(diag.dbPath, unwritable);
+		assert.equal(diag.dbExists, false);
+		assert.equal(diag.quickCheck, "unavailable: DB could not open");
+		assert.equal(diag.integrityCheck, "unavailable: DB could not open");
+		assert.match(doctor.formatDoctorReport(diag), /EACCES: permission denied/);
+		assert.match(doctor.formatDoctorSummary(diag), /quick_check=unavailable: DB could not open/);
+	} finally {
+		if (origPath === undefined) delete process.env.PI_SPOOL_DB_PATH;
+		else process.env.PI_SPOOL_DB_PATH = origPath;
+		await fire("session_shutdown");
+		rmSync(dirname(unwritable), { force: true });
+	}
 });

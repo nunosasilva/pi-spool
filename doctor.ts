@@ -1,5 +1,5 @@
 /** Read-only storage diagnostics for SQLite write failures and `/spool doctor`. */
-import { existsSync } from "node:fs";
+import { existsSync, statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ToolCallsDB } from "./db.ts";
 
@@ -21,10 +21,15 @@ export interface StorageDiagnostics {
 	lines: number;
 	ephemeralQueries: number;
 	errors: StorageErrorEntry[];
+	/** Set when the DB handle could not be opened, e.g. permissions or path errors. */
+	openError?: string;
 }
 
 const UNAVAILABLE = "unavailable: diagnostics failed";
+const UNAVAILABLE_OPEN = "unavailable: DB could not open";
 const MAX_DETAIL_CHARS = 160;
+const MAX_SUMMARY_DBPATH_CHARS = 120;
+const MAX_SUMMARY_CHARS = 360;
 
 function safe<T>(fn: () => T, fallback: T): T {
 	try {
@@ -32,6 +37,22 @@ function safe<T>(fn: () => T, fallback: T): T {
 	} catch {
 		return fallback;
 	}
+}
+
+/** Byte sizes of the DB and WAL/SHM sidecars without needing an open DB handle. */
+function fileSizesAt(dbPath: string): { db: number; wal: number; shm: number } {
+	const sizeOf = (path: string): number => safe(() => statSync(path).size, 0);
+	return { db: sizeOf(dbPath), wal: sizeOf(`${dbPath}-wal`), shm: sizeOf(`${dbPath}-shm`) };
+}
+
+/** Free bytes on the filesystem containing dbPath without needing an open DB handle. */
+function freeDiskBytesAt(dbPath: string): number | null {
+	return safe(() => {
+		const stats = statfsSync(dirname(dbPath));
+		return typeof stats.bsize === "number" && typeof stats.bavail === "number"
+			? stats.bsize * stats.bavail
+			: null;
+	}, null);
 }
 
 /** Compact human-readable byte size; null/unavailable free space is rendered as "unknown". */
@@ -55,43 +76,49 @@ function oneLine(value: unknown, max = MAX_DETAIL_CHARS): string {
 
 /**
  * Snapshot of SQLite storage health and recent write errors. Every DB call is wrapped so
- * diagnostics can never throw or mask the original storage failure.
+ * diagnostics can never throw or mask the original storage failure. When `db` is undefined
+ * (DB initialization failed), filesystem diagnostics still work while DB-backed checks report
+ * "unavailable: DB could not open".
  */
 export function diagnoseStorage(
-	db: ToolCallsDB,
+	db: ToolCallsDB | undefined,
 	recentErrors: StorageErrorEntry[],
-	opts?: { full?: boolean },
+	opts?: { full?: boolean; dbPath?: string; openError?: string },
 ): StorageDiagnostics {
-	const dbPath = safe(() => String(db.dbPath ?? ""), "");
-	const sizes = safe(() => db.fileSizes(), { db: 0, wal: 0, shm: 0 });
-	const stats = safe(() => db.stats(), { calls: 0, lines: 0, ephemeral_queries: 0, dbPath });
+	const dbPath = safe(() => String(db?.dbPath ?? opts?.dbPath ?? ""), "");
+	const sizes = safe(() => db?.fileSizes() ?? fileSizesAt(dbPath), { db: 0, wal: 0, shm: 0 });
+	const stats = safe(() => db?.stats(), undefined);
 	const errors = safe(
 		() => recentErrors.map((entry) => ({ at: String(entry.at), message: String(entry.message) })),
 		[] as StorageErrorEntry[],
 	);
+	const openError = db === undefined ? (oneLine(opts?.openError, MAX_DETAIL_CHARS) || UNAVAILABLE_OPEN) : undefined;
 	return {
 		dbPath,
 		dbExists: dbPath ? safe(() => existsSync(dbPath), false) : false,
 		dbBytes: safe(() => sizes.db, 0),
 		walBytes: safe(() => sizes.wal, 0),
 		shmBytes: safe(() => sizes.shm, 0),
-		freeBytes: safe(() => db.freeDiskBytes(), null),
-		quickCheck: safe(() => db.quickCheck(), UNAVAILABLE),
-		...(opts?.full ? { integrityCheck: safe(() => db.integrityCheck(), UNAVAILABLE) } : {}),
-		calls: safe(() => stats.calls, 0),
-		lines: safe(() => stats.lines, 0),
-		ephemeralQueries: safe(() => stats.ephemeral_queries, 0),
+		freeBytes: safe(() => db ? db.freeDiskBytes() : freeDiskBytesAt(dbPath), null),
+		quickCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => db.quickCheck(), UNAVAILABLE),
+		...(opts?.full ? { integrityCheck: db === undefined ? UNAVAILABLE_OPEN : safe(() => db.integrityCheck(), UNAVAILABLE) } : {}),
+		calls: safe(() => stats?.calls, 0),
+		lines: safe(() => stats?.lines, 0),
+		ephemeralQueries: safe(() => stats?.ephemeral_queries, 0),
 		errors,
+		...(openError !== undefined ? { openError } : {}),
 	};
 }
 
 /** Compact 1–2 line auto-diagnosis embedded in the model-facing STOP banner. */
 export function formatDoctorSummary(d: StorageDiagnostics): string {
-	const dir = d.dbPath ? dirname(d.dbPath) : "(unknown)";
-	return `Doctor (auto): db=${d.dbPath || "(unknown)"} (${formatBytes(d.dbBytes)}), ` +
+	const path = d.dbPath ? oneLine(d.dbPath, MAX_SUMMARY_DBPATH_CHARS) : "(unknown)";
+	const dir = d.dbPath ? dirname(path) : "(unknown)";
+	const summary = `Doctor (auto): db=${path} (${formatBytes(d.dbBytes)}), ` +
 		`wal=${formatBytes(d.walBytes)}, free=${formatBytes(d.freeBytes)} on ${dir}, ` +
 		`quick_check=${oneLine(d.quickCheck)}, ${d.calls} calls / ${d.lines} lines, ` +
-		`${d.errors.length} prior storage errors.`;
+		`${d.errors.length} recent storage errors.`;
+	return oneLine(summary, MAX_SUMMARY_CHARS);
 }
 
 /** Full human-readable readout for `/spool doctor`. */
@@ -102,9 +129,12 @@ export function formatDoctorReport(d: StorageDiagnostics): string {
 		`db: ${d.dbPath || "(unknown)"} (exists: ${d.dbExists})`,
 		`sizes: db=${formatBytes(d.dbBytes)} (${d.dbBytes} B), wal=${formatBytes(d.walBytes)} (${d.walBytes} B), shm=${formatBytes(d.shmBytes)} (${d.shmBytes} B)`,
 		`free space on ${dir}: ${formatBytes(d.freeBytes)}${d.freeBytes === null ? "" : ` (${d.freeBytes} B)`}`,
+		...(d.openError !== undefined ? [`db open error: ${oneLine(d.openError, 500)}`] : []),
 		`quick_check: ${oneLine(d.quickCheck, 500)}`,
 		...(d.integrityCheck !== undefined ? [`integrity_check: ${oneLine(d.integrityCheck, 500)}`] : []),
-		`counts: ${d.calls} calls, ${d.lines} lines, ${d.ephemeralQueries} ephemeral queries`,
+		...(d.openError !== undefined
+			? [`counts: ${UNAVAILABLE_OPEN}`]
+			: [`counts: ${d.calls} calls, ${d.lines} lines, ${d.ephemeralQueries} ephemeral queries`]),
 		`recent storage errors (${d.errors.length}):`,
 		...(d.errors.length > 0
 			? d.errors.map((entry) => `  - ${oneLine(entry.at, 64)} ${oneLine(entry.message, 500)}`)

@@ -1369,6 +1369,10 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		assert.match(doc, /Doctor \(auto\):/, `${label} should document the embedded auto-diagnosis`);
 		assert.match(doc, /\/spool doctor/, `${label} should document /spool doctor`);
 		assert.match(doc, /10-entry ring|capped at 10/, `${label} should document the recent-error ring cap`);
+		assert.match(doc, /recent storage errors/, `${label} should use "recent storage errors" wording`);
+		assert.match(doc, /createCall/, `${label} should document pre-command createCall storage failures`);
+		assert.match(doc, /The command did NOT start/, `${label} should document truthful did-NOT-start wording`);
+		assert.match(doc, /unavailable: DB could not open/, `${label} should document doctor without an open DB`);
 	}
 	const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
 	assert.match(agents, /\| `doctor\.ts` \|/, "AGENTS.md layout should include doctor.ts");

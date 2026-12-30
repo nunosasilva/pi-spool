@@ -157,14 +157,21 @@ bounded text.
 The database uses SQLite WAL mode, so committed calls survive a Pi crash and remain available for post-crash
 forensics (`/spool path` shows the file location).
 
-When SQLite writes or storage fail (`SQLITE_FULL`, disk full, insert errors), `spool-execute` returns a loud
-`SPOOL STORAGE ERROR — STOP AND REPORT TO USER` error with the actual exit code, an embedded `Doctor (auto):`
-diagnosis (DB/WAL sizes, free space, `quick_check`, call/line counts, prior storage errors), and an explicit
-instruction `do NOT re-run side-effecting commands just to recover output` — the command already ran. `details`
-carries `dbError` and JSON-safe `doctor` fields. Recent storage errors (including DB initialization failures) are
-kept in a 10-entry ring; run `/spool doctor` for the full readout (`quick_check` and `integrity_check`, db/wal/shm
-sizes, free space, counts, timestamped recent errors, and recovery suggestions such as freeing space, checking
-permissions, or `/spool prune days=7 --yes`). Diagnostics are read-only and never throw or mask the original error.
+When SQLite reads or writes fail (`SQLITE_FULL`, `SQLITE_IOERR`, disk full, insert errors, `createCall` failures),
+`spool-execute` returns a loud `SPOOL STORAGE ERROR — STOP AND REPORT TO USER` error with an embedded
+`Doctor (auto):` diagnosis (DB/WAL sizes, free space, `quick_check`, call/line counts, recent storage errors), and
+`details` carries `dbError` plus JSON-safe `doctor` fields. If the command already ran (`run.dbError` or a post-run
+DB read failure), the banner includes the actual exit code and tells you `do NOT re-run side-effecting commands just
+to recover output`; if storage failed before the command started (e.g. `createCall`), the banner says
+`The command did NOT start; after fixing storage you may retry.` Near the context cap, the banner reserves room for all required lines
+and strips redundant `[pi-spool] ... failed (...)` prefixes if needed so the SQLite error code/message (e.g.
+`SQLITE_FULL: database or disk is full`) is preserved. Tool initialization failures include a `(try /spool doctor)`
+hint. Recent storage errors (including DB initialization failures) are kept in a 10-entry ring; run `/spool doctor`
+for the full readout (`quick_check` and `integrity_check`, db/wal/shm sizes, free space, counts, timestamped recent
+errors, and recovery suggestions such as freeing space, checking permissions, or `/spool prune days=7 --yes`).
+`/spool doctor` runs even when the DB cannot be initialized, reporting the path, file existence/sizes, free space,
+the open/permissions error, recent errors, and `unavailable: DB could not open` for DB-backed checks. Diagnostics
+are read-only and never throw or mask the original error.
 
 Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
 in an existing Pi session. Use `/spool stats`, `/spool doctor`, `/spool prune [days|days=N] [--yes]` (default 7 days,
