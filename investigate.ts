@@ -49,6 +49,9 @@ export const investigateOutputSchema = Type.Object({
 	stoppedAtMaxTurns: Type.Optional(
 		Type.Boolean({ description: "True when the investigation stopped at max turns with pending tool calls" }),
 	),
+	rangesOmitted: Type.Optional(
+		Type.Integer({ description: "Number of line ranges omitted because rangesShown is capped at 20" }),
+	),
 });
 
 export interface InvestigateModel {
@@ -68,7 +71,7 @@ export interface InvestigateDeps {
 	};
 	appendUsage?: (record: any) => void;
 	signal?: AbortSignal;
-	/** Optional override for the derived per-turn tool-result character budget. */
+	/** Optional override for the derived cumulative (all-turns) tool-result character budget. */
 	maxContextChars?: number;
 }
 
@@ -139,7 +142,7 @@ function clamp(value: number | undefined, fallback: number, cap: number): number
 	return Math.min(cap, Math.max(1, Math.floor(value)));
 }
 
-/** Derive the per-turn tool-result char budget from explicit config, the bounder, and contextWindow. */
+/** Derive the cumulative (all-turns) tool-result char budget from explicit config, the bounder, and contextWindow. */
 function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): number {
 	let budget = TOOL_RESULT_CHARS;
 	if (
@@ -268,6 +271,41 @@ function renderToolLines(
 	};
 }
 
+function buildToolDescription(
+	turnCharBudget: number,
+	maxToolCallsPerTurn: number,
+	maxLinesPerTurn: number,
+): string {
+	return (
+		"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
+		"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
+		"Initial stream/pattern/regex constraints are enforced on every call. " +
+		`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${turnCharBudget} characters across all results; ask for smaller ranges when truncated.`
+	);
+}
+
+/**
+ * Bound the final answer while keeping the disclosure suffix visible even when the bounder
+ * clips long text. Only shrinks the body if the suffix would otherwise be clipped away.
+ */
+function boundAnswerWithDisclosure(
+	boundContext: (text: string) => string,
+	base: string,
+	suffix: string,
+): string {
+	if (!suffix) return boundContext(base);
+	const full = boundContext(`${base}${suffix}`);
+	if (full.endsWith(suffix)) return full;
+	let low = 0;
+	let high = base.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (boundContext(`${base.slice(0, mid)}${suffix}`).endsWith(suffix)) low = mid;
+		else high = mid - 1;
+	}
+	return boundContext(`${base.slice(0, low)}${suffix}`);
+}
+
 function extractText(response: any): string {
 	if (!response || !Array.isArray(response.content)) return "";
 	return response.content
@@ -307,11 +345,7 @@ export async function investigate(
 
 	const tool: Tool = {
 		name: "read_lines",
-		description:
-			"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
-			"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
-			"Initial stream/pattern/regex constraints are enforced on every call. " +
-			`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${TOOL_RESULT_CHARS} characters across all results; ask for smaller ranges when truncated.`,
+		description: buildToolDescription(turnCharBudget, maxToolCallsPerTurn, maxLinesPerTurn),
 		parameters: Type.Object({
 			start_line: Type.Optional(
 				Type.Integer({ minimum: 1, description: "First per-stream line number to include" }),
@@ -398,7 +432,9 @@ export async function investigate(
 	try {
 		model = resolveModel(deps);
 		modelLabel = `${model.provider}/${model.id}`;
-		turnCharBudget = deriveCharBudget(deps, model);
+		const totalCharBudget = deriveCharBudget(deps, model);
+		turnCharBudget = Math.max(MIN_CHAR_BUDGET, Math.floor(totalCharBudget / maxTurns));
+		tool.description = buildToolDescription(turnCharBudget, maxToolCallsPerTurn, maxLinesPerTurn);
 		for (let turn = 1; turn <= maxTurns; turn++) {
 			turns = turn;
 			const response = await deps.modelRegistry.streamSimple(
@@ -427,6 +463,7 @@ export async function investigate(
 				throw new Error(`ephemeral investigate failed: ${detail}`);
 			}
 
+			if (stopReason === "length") tokenLimitHit = true;
 			const text = extractText(response);
 			if (text) accumulatedText = accumulatedText ? `${accumulatedText}\n${text}` : text;
 			const toolCalls = extractToolCalls(response);
@@ -438,7 +475,6 @@ export async function investigate(
 
 			if (toolCalls.length === 0) {
 				finalAnswer = text;
-				if (stopReason === "length") tokenLimitHit = true;
 				break;
 			}
 
@@ -593,6 +629,7 @@ export async function investigate(
 		throw err;
 	}
 
+	const rangesOmitted = Math.max(0, totalRanges - rangesShown.length);
 	const disclosure: string[] = [];
 	if (stoppedAtMaxTurns) {
 		disclosure.push(
@@ -601,15 +638,10 @@ export async function investigate(
 		);
 	}
 	if (tokenLimitHit) disclosure.push("stopped at token limit");
-	if (totalRanges > rangesShown.length) {
-		disclosure.push(`+${totalRanges - rangesShown.length} more ranges`);
-	}
-	if (disclosure.length > 0) {
-		const base = finalAnswer.trimEnd() || "(no final answer)";
-		finalAnswer = `${base}; ${disclosure.join("; ")}`;
-	}
-
-	const text = deps.boundContext(finalAnswer);
+	if (rangesOmitted > 0) disclosure.push(`+${rangesOmitted} more ranges`);
+	const suffix = disclosure.length > 0 ? `; ${disclosure.join("; ")}` : "";
+	const base = finalAnswer.trimEnd() || "(no final answer)";
+	const text = boundAnswerWithDisclosure(deps.boundContext, base, suffix);
 	record(text);
 	const flagsOut = {
 		...onlyTrueFlags(flags),
@@ -618,6 +650,7 @@ export async function investigate(
 		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
 		...(pendingToolCalls > 0 ? { pendingToolCalls } : {}),
 		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),
+		...(rangesOmitted > 0 ? { rangesOmitted } : {}),
 	};
 	const details = {
 		id: call.id,

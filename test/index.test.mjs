@@ -1706,6 +1706,23 @@ test("spool-investigate discloses degradation and truncation flags in main-conte
 	assert.match(textOf(omitted), /; \d+ lines omitted by char budget/);
 });
 
+test("spool-investigate discloses line text clipping in main-context text", async () => {
+	const huge = await callTool("spool-execute", { command: "printf '%020000d\\n' 0" });
+	const clipCtx = makeInvestigateCtx([
+		{ content: [{ type: "toolCall", id: "tc1", name: "read_lines", arguments: {} }], stopReason: "toolUse" },
+		{ content: [{ type: "text", text: "ephemeral answer" }], stopReason: "stop" },
+	]);
+	const result = await callTool(
+		"spool-investigate",
+		{ id: huge.details.id, question: "Summarize" },
+		clipCtx.ctx,
+	);
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details.lineTextClipped, true);
+	assert.equal(result.structuredContent.lineTextClipped, true);
+	assert.match(textOf(result), /; line text clipped/);
+});
+
 test("spool-investigate rejects oversized patterns and describes read_lines constraints", () => {
 	const invProps = tools.get("spool-investigate").parameters.properties;
 	assert.match(invProps.stream.description, /Constrain every read_lines call/);

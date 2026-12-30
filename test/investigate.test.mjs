@@ -185,6 +185,7 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 		"tokenLimitHit",
 		"pendingToolCalls",
 		"stoppedAtMaxTurns",
+		"rangesOmitted",
 	]) {
 		assert.ok(props[key], `missing optional schema field ${key}`);
 	}
@@ -192,6 +193,7 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 	assert.equal(props.ephemeral.type, "boolean");
 	assert.equal(props.linesOmittedByCharBudget.type, "integer");
 	assert.equal(props.lineTextClipped.type, "boolean");
+	assert.equal(props.rangesOmitted.type, "integer");
 });
 
 test("investigate pages with read_lines, sends ephemeral header on every turn, and records usage/query", async () => {
@@ -751,6 +753,8 @@ test("rangesShown caps at 20 with truthful +N more ranges disclosure and accurat
 		assert.equal(result.details.rangesShown.length, 20);
 		assert.equal(result.structuredContent.ranges_shown.length, 20);
 		assert.match(result.text, /; stopped at max turns \(8\) with 4 pending tool calls; \+8 more ranges/);
+		assert.equal(result.details.rangesOmitted, 8);
+		assert.equal(result.structuredContent.rangesOmitted, 8);
 		assert.equal(result.details.pendingToolCalls, 4);
 		assert.equal(result.details.stoppedAtMaxTurns, true);
 		assert.equal(ephemeralQueries(db)[0].lines_provided, 28);
@@ -789,6 +793,110 @@ test("small contextWindow clamps the char budget and direct API zero values clam
 		assert.equal(one.details.turns, 1);
 		assert.equal(clamped.calls[0].context.tools[0].parameters.properties.limit.maximum, 1);
 		assert.equal(one.text, "One turn.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("cumulative char budget is divided across turns and disclosed in the read_lines description", async () => {
+	const stdoutTexts = Array.from({ length: 100 }, (_, i) => `row ${i + 1} ${"x".repeat(80)}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	try {
+		const maxTurns = 4;
+		const totalBudget = 1600;
+		const turnBudget = Math.max(320, Math.floor(totalBudget / maxTurns));
+		const registry = makeRegistry([
+			{ content: [toolBlock("t1", "read_lines", { start_line: 1, limit: 100 })] },
+			{ content: [toolBlock("t2", "read_lines", { start_line: 20, limit: 100 })] },
+			{ content: [toolBlock("t3", "read_lines", { start_line: 40, limit: 100 })] },
+			{ content: [textBlock("Budget done.")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+				maxContextChars: totalBudget,
+			},
+			{ call, question: "Cumulative", maxTurns },
+		);
+		assert.equal(registry.calls.length, 4);
+		const description = registry.calls[0].context.tools[0].description;
+		assert.match(description, /~400 characters across all results/);
+		assert.ok(!description.includes("~8192 characters"), "description reflects the effective per-turn budget");
+		const allResults = registry.calls[3].messagesSnapshot.filter((m) => m.role === "toolResult");
+		let cumulative = 0;
+		for (const id of ["t1", "t2", "t3"]) {
+			const results = allResults.filter((r) => r.toolCallId === id);
+			assert.ok(results.length >= 1);
+			assert.ok(results.some((r) => !r.isError), `${id} delivers at least one read_lines result`);
+			const chars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
+			assert.ok(chars <= turnBudget, `${id} tool results within ${turnBudget} chars (got ${chars})`);
+			cumulative += chars;
+		}
+		assert.ok(cumulative <= totalBudget, `cumulative tool-result chars stay within ${totalBudget} (got ${cumulative})`);
+		assert.ok(cumulative < 3 * totalBudget, "turns do not each accumulate a full context window");
+		assert.equal(result.text, "Budget done.");
+		assert.ok(result.structuredContent.lines_provided > 0);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("stopReason length with tool calls discloses token limit alongside pending calls", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2"], []);
+	try {
+		const finalTurn = makeRegistry([
+			{ content: [toolBlock("t1", "read_lines", { limit: 1 })], stopReason: "length" },
+		]);
+		const capped = await investigate(
+			{ db, config: makeConfig(), boundContext, model: finalTurn.defaultModel, modelRegistry: finalTurn },
+			{ call, question: "Explain", maxTurns: 1 },
+		);
+		assert.equal(capped.details.tokenLimitHit, true);
+		assert.equal(capped.structuredContent.tokenLimitHit, true);
+		assert.equal(capped.details.pendingToolCalls, 1);
+		assert.match(capped.text, /stopped at token limit/);
+		assert.match(capped.text, /stopped at max turns \(1\) with 1 pending tool calls/);
+
+		const midTurn = makeRegistry([
+			{ content: [toolBlock("t2", "read_lines", { limit: 1 })], stopReason: "length" },
+			{ content: [textBlock("Done.")] },
+		]);
+		const resumed = await investigate(
+			{ db, config: makeConfig(), boundContext, model: midTurn.defaultModel, modelRegistry: midTurn },
+			{ call, question: "Explain" },
+		);
+		assert.equal(resumed.details.tokenLimitHit, true);
+		assert.match(resumed.text, /Done\.; stopped at token limit/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("rangesOmitted is reported and +N more ranges survives boundContext clipping", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 60 }, (_, i) => `row ${i + 1}`), []);
+	const cappedBound = (text) => boundContext(text, 1600);
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("r1", "read_lines", { pattern: "^row [0-9]*[13579]$", limit: 100 })] },
+			{ content: [textBlock("B".repeat(3000))] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext: cappedBound, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Clipped answer", maxTurns: 2 },
+		);
+		assert.equal(result.details.rangesShown.length, 20);
+		assert.equal(result.details.rangesOmitted, 10);
+		assert.equal(result.structuredContent.rangesOmitted, 10);
+		assert.match(result.text, /; \+10 more ranges/);
+		assert.ok(result.text.length <= 1600, `bounded answer stays within cap (${result.text.length})`);
+		assert.equal(result.structuredContent.answer, result.text);
 	} finally {
 		db.close();
 		cleanupDir(dir);

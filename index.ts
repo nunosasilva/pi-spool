@@ -1543,6 +1543,10 @@ export default function (pi: ExtensionAPI) {
 				if (typeof invDetails.linesOmittedByCharBudget === "number" && invDetails.linesOmittedByCharBudget > 0) {
 					notes.push(`${invDetails.linesOmittedByCharBudget} lines omitted by char budget`);
 				}
+				if (invDetails.lineTextClipped) notes.push("line text clipped");
+				if (typeof invDetails.rangesOmitted === "number" && invDetails.rangesOmitted > 0) {
+					notes.push(`+${invDetails.rangesOmitted} more ranges`);
+				}
 				// Avoid repeating disclosures investigate.ts already appended to its answer text.
 				const disclosure = notes
 					.filter((note) => !answer.text.includes(note))
