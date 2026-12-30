@@ -176,11 +176,22 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 	for (const key of ["id", "mode", "answer", "turns", "lines_provided", "ranges_shown", "ephemeral"]) {
 		assert.ok(props[key], `missing required schema field ${key}`);
 	}
-	for (const key of ["regexFallback", "budgetExceeded", "inputTruncated"]) {
+	for (const key of [
+		"regexFallback",
+		"budgetExceeded",
+		"inputTruncated",
+		"linesOmittedByCharBudget",
+		"lineTextClipped",
+		"tokenLimitHit",
+		"pendingToolCalls",
+		"stoppedAtMaxTurns",
+	]) {
 		assert.ok(props[key], `missing optional schema field ${key}`);
 	}
 	assert.equal(props.ranges_shown.type, "array");
 	assert.equal(props.ephemeral.type, "boolean");
+	assert.equal(props.linesOmittedByCharBudget.type, "integer");
+	assert.equal(props.lineTextClipped.type, "boolean");
 });
 
 test("investigate pages with read_lines, sends ephemeral header on every turn, and records usage/query", async () => {
@@ -333,8 +344,11 @@ test("read_lines enforces maxLinesPerTurn, char budget, and propagates degradati
 		assert.ok(hugeToolResult.content[0].text.length <= 8192 + 300, "tool result stays near 8192 chars");
 		assert.match(hugeToolResult.content[0].text, /\[stdout:8\] big/);
 		assert.match(hugeToolResult.content[0].text, /line text clipped/);
+		assert.ok(!hugeToolResult.content[0].text.includes("lines omitted by char budget"));
 		assert.equal(huge.structuredContent.lines_provided, 1);
 		assert.deepEqual(huge.structuredContent.ranges_shown, ["stdout:8-8"]);
+		assert.equal(huge.structuredContent.lineTextClipped, true);
+		assert.equal(huge.structuredContent.linesOmittedByCharBudget, undefined);
 
 		// Invalid regex triggers literal-substring fallback and must propagate the flag.
 		const fallbackRegistry = makeRegistry([
@@ -369,10 +383,20 @@ test("maxTurns cap discloses incompleteness; unknown tool and invalid args are i
 		const capped = await investigate(deps, { call, question: "Paging", maxTurns: 2 });
 		assert.equal(registry.calls.length, 2);
 		assert.equal(capped.details.turns, 2);
-		assert.match(capped.text, /; stopped at max turns \(2\)/);
-		assert.match(capped.structuredContent.answer, /; stopped at max turns \(2\)/);
-		assert.equal(capped.structuredContent.lines_provided, 5);
-		assert.deepEqual(capped.structuredContent.ranges_shown, ["stdout:1-3", "stdout:2-3"]);
+		assert.match(capped.text, /; stopped at max turns \(2\) with 1 pending tool calls/);
+		assert.match(capped.structuredContent.answer, /; stopped at max turns \(2\) with 1 pending tool calls/);
+		assert.equal(capped.details.stoppedAtMaxTurns, true);
+		assert.equal(capped.details.pendingToolCalls, 1);
+		assert.equal(capped.structuredContent.stoppedAtMaxTurns, true);
+		assert.equal(capped.structuredContent.pendingToolCalls, 1);
+		assert.equal(ephemeralQueries(db)[0].lines_provided, 3, "only delivered lines count");
+		assert.equal(capped.structuredContent.lines_provided, 3, "final-turn tool calls are not executed or counted");
+		assert.deepEqual(capped.structuredContent.ranges_shown, ["stdout:1-3"]);
+		assert.equal(
+			registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult").length,
+			1,
+			"no toolResult message for the final-turn pending tool call",
+		);
 	} finally {
 		db.close();
 		cleanupDir(dir);
@@ -513,4 +537,260 @@ test("formatRanges collapses consecutive per-stream line numbers", () => {
 		["stdout:1-3", "stderr:1-1", "stdout:9-9"],
 	);
 	assert.deepEqual(formatRanges([]), []);
+});
+
+test("per-turn tool-call and line budgets bound fan-out without db.getLines past the budget", async () => {
+	const stdoutTexts = Array.from({ length: 20 }, (_, i) => `row ${i + 1} ${"x".repeat(40)}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const fanout = makeRegistry([
+			{
+				content: Array.from({ length: 10 }, (_, i) =>
+					toolBlock(`fan${i}`, "read_lines", { start_line: i + 1, end_line: i + 1, limit: 1 }),
+				),
+			},
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: fanout.defaultModel, modelRegistry: fanout },
+			{ call, question: "Fan out", maxToolCallsPerTurn: 4, maxLinesPerTurn: 6 },
+		);
+		assert.equal(filters.length, 4, "only the first four tool calls reach db.getLines");
+		const results = fanout.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 10);
+		assert.equal(results.filter((r) => r.isError).length, 6);
+		for (const error of results.slice(4)) {
+			assert.match(error.content[0].text, /read_lines budget exhausted for this turn/);
+		}
+		assert.equal(result.structuredContent.lines_provided, 4);
+		assert.deepEqual(result.structuredContent.ranges_shown, [
+			"stdout:1-1",
+			"stdout:2-2",
+			"stdout:3-3",
+			"stdout:4-4",
+		]);
+		assert.equal(result.text, "Done.");
+
+		// Cumulative line cap across multiple successful tool calls in one turn.
+		filters.length = 0;
+		const cumulative = makeRegistry([
+			{
+				content: [
+					toolBlock("l1", "read_lines", { start_line: 1, limit: 3 }),
+					toolBlock("l2", "read_lines", { start_line: 4, limit: 3 }),
+					toolBlock("l3", "read_lines", { start_line: 7, limit: 3 }),
+					toolBlock("l4", "read_lines", { start_line: 10, limit: 3 }),
+				],
+			},
+			{ content: [textBlock("Cumulative done.")] },
+		]);
+		const linesResult = await investigate(
+			{ db, config: makeConfig(), boundContext, model: cumulative.defaultModel, modelRegistry: cumulative },
+			{ call, question: "Cumulative", maxToolCallsPerTurn: 4, maxLinesPerTurn: 7 },
+		);
+		assert.deepEqual(filters.map((f) => f.limit), [3, 3, 1], "remaining line budget caps each call");
+		const lineResults = cumulative.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(lineResults[3].isError, true);
+		assert.match(lineResults[3].content[0].text, /read_lines budget exhausted for this turn/);
+		assert.equal(linesResult.structuredContent.lines_provided, 7);
+		assert.equal(linesResult.text, "Cumulative done.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("cumulative char budget omits lines truthfully and separates line-text clipping", async () => {
+	const stdoutTexts = Array.from({ length: 30 }, (_, i) => `line ${i + 1} ${"x".repeat(50)}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("c1", "read_lines", { limit: 10 }),
+					toolBlock("c2", "read_lines", { start_line: 11, limit: 10 }),
+					toolBlock("c3", "read_lines", { start_line: 21, limit: 10 }),
+				],
+			},
+			{ content: [textBlock("Char done.")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+				maxContextChars: 600,
+			},
+			{ call, question: "Char budget" },
+		);
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 3);
+		assert.equal(results.length - results.filter((r) => r.isError).length, filters.length, "no db.getLines past char exhaustion");
+		assert.ok(filters.length < 3, "char exhaustion prevents at least one read_lines call");
+		assert.equal(results[0].isError, false);
+		assert.match(results[0].content[0].text, /\d+ lines omitted by char budget \(more lines available\)/);
+		assert.ok(!results[0].content[0].text.includes("line text clipped"), "omitted lines are not text clipping");
+		assert.equal(results[2].isError, true);
+		assert.match(results[2].content[0].text, /read_lines budget exhausted for this turn/);
+		const totalChars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
+		assert.ok(totalChars <= 600, `cumulative tool result chars stay within budget (got ${totalChars})`);
+		const deliveredLines = results
+			.filter((r) => !r.isError)
+			.flatMap((r) => r.content[0].text.split("\n").filter((l) => l.startsWith("[stdout:")).length)
+			.reduce((sum, n) => sum + n, 0);
+		assert.equal(result.structuredContent.lines_provided, deliveredLines);
+		assert.equal(result.details.linesOmittedByCharBudget, 10 - deliveredLines);
+		assert.equal(result.structuredContent.linesOmittedByCharBudget, 10 - deliveredLines);
+		assert.equal(result.structuredContent.lineTextClipped, undefined);
+		assert.equal(result.text, "Char done.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("initial stream, pattern, and regex args constrain every read_lines call and oversized patterns throw", async () => {
+	const { db, dir, call } = setupDb(["failure stdout", "other stdout"], ["failure detail", "other stderr"]);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("c1", "read_lines", {
+						stream: "both",
+						pattern: "stdout",
+						regex: true,
+						limit: 10,
+					}),
+				],
+			},
+			{ content: [textBlock("Only stderr failure.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Find failure", stream: "stderr", pattern: "failure", regex: false },
+		);
+		assert.equal(filters.length, 1);
+		assert.equal(filters[0].stream, "stderr");
+		assert.equal(filters[0].pattern, "failure");
+		assert.equal(filters[0].regex, false);
+		const toolResult = registry.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		assert.ok(toolResult.content[0].text.includes("[stderr:1] failure detail"));
+		assert.ok(!toolResult.content[0].text.includes("[stdout:"));
+		assert.equal(result.structuredContent.lines_provided, 1);
+		assert.deepEqual(result.structuredContent.ranges_shown, ["stderr:1-1"]);
+		assert.equal(result.text, "Only stderr failure.");
+
+		const badArgs = makeRegistry([{ content: [textBlock("unreachable")] }]);
+		await assert.rejects(
+			investigate(
+				{ db, config: makeConfig(), boundContext, model: badArgs.defaultModel, modelRegistry: badArgs },
+				{ call, question: "Too long", pattern: "x".repeat(501) },
+			),
+			/pattern exceeds 500 characters/,
+		);
+		assert.equal(badArgs.calls.length, 0, "invalid initial pattern fails before any model request");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("stopReason length on the final answer discloses the token limit", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Partial answer")], stopReason: "length" }]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Explain" },
+		);
+		assert.equal(result.text, "Partial answer; stopped at token limit");
+		assert.equal(result.details.tokenLimitHit, true);
+		assert.equal(result.structuredContent.tokenLimitHit, true);
+		assert.equal(result.structuredContent.answer, "Partial answer; stopped at token limit");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("rangesShown caps at 20 with truthful +N more ranges disclosure and accurate linesProvided", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 40 }, (_, i) => `row ${i + 1}`), []);
+	try {
+		const scripts = Array.from({ length: 8 }, (_, turn) => ({
+			content: Array.from({ length: 4 }, (_, i) => {
+				const lineNo = turn * 4 + i + 1;
+				return toolBlock(`r${turn}_${i}`, "read_lines", { start_line: lineNo, end_line: lineNo, limit: 1 });
+			}),
+		}));
+		const registry = makeRegistry(scripts);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Many ranges", maxTurns: 8 },
+		);
+		assert.equal(result.structuredContent.lines_provided, 28, "7 executed turns x 4 delivered lines");
+		assert.equal(result.details.rangesShown.length, 20);
+		assert.equal(result.structuredContent.ranges_shown.length, 20);
+		assert.match(result.text, /; stopped at max turns \(8\) with 4 pending tool calls; \+8 more ranges/);
+		assert.equal(result.details.pendingToolCalls, 4);
+		assert.equal(result.details.stoppedAtMaxTurns, true);
+		assert.equal(ephemeralQueries(db)[0].lines_provided, 28);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("small contextWindow clamps the char budget and direct API zero values clamp to 1", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 100 }, (_, i) => `row ${i + 1} ${"x".repeat(80)}`), []);
+	try {
+		const small = makeRegistry([
+			{ content: [toolBlock("s1", "read_lines", { limit: 100 })] },
+			{ content: [textBlock("Small model done.")] },
+		]);
+		small.defaultModel = { provider: "local", id: "tiny", contextWindow: 4096 };
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: small.defaultModel, modelRegistry: small },
+			{ call, question: "Small window" },
+		);
+		const toolResult = small.calls[1].messagesSnapshot.find((m) => m.role === "toolResult");
+		// floor(4096 * 0.5 * 2.5) = 5120, below the 8192 default.
+		assert.ok(toolResult.content[0].text.length <= 5120, `bounded by small contextWindow (${toolResult.content[0].text.length})`);
+		assert.match(toolResult.content[0].text, /\d+ lines omitted by char budget \(more lines available\)/);
+		assert.ok(result.structuredContent.lines_provided > 0);
+		assert.ok(result.structuredContent.lines_provided < 100);
+		assert.equal(result.text, "Small model done.");
+
+		const clamped = makeRegistry([{ content: [textBlock("One turn.")] }]);
+		const one = await investigate(
+			{ db, config: makeConfig(), boundContext, model: clamped.defaultModel, modelRegistry: clamped },
+			{ call, question: "Clamp", maxTurns: 0, maxLinesPerTurn: -5, maxToolCallsPerTurn: 0 },
+		);
+		assert.equal(clamped.calls.length, 1);
+		assert.equal(one.details.turns, 1);
+		assert.equal(clamped.calls[0].context.tools[0].parameters.properties.limit.maximum, 1);
+		assert.equal(one.text, "One turn.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
 });

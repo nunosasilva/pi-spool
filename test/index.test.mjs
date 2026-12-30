@@ -235,9 +235,10 @@ test("spool-execute stub reports line-labeled ranges in text and details.lineRan
 		command: "printf 'a\\nb\\nc\\nd\\n'; echo boom >&2",
 	});
 	assert.equal(mixed.isError, undefined);
-	assert.match(textOf(mixed), /lines: 5 total \(stdout 4 \[1-4\], stderr 1 \[5\]\); bytes: stdout \d+, stderr \d+/);
+	assert.match(textOf(mixed), /lines: 5 total \(arrival positions: stdout 4 \[1-4\], stderr 1 \[5\]\); bytes: stdout \d+, stderr \d+/);
 	assert.deepEqual(mixed.details.lineRanges, {
 		totalLines: 5,
+		positionBasis: "global_arrival_position",
 		streams: {
 			stdout: { count: 4, ranges: [[1, 4]], omittedRanges: 0, firstLine: 1, lastLine: 4 },
 			stderr: { count: 1, ranges: [[5, 5]], omittedRanges: 0, firstLine: 5, lastLine: 5 },
@@ -249,7 +250,7 @@ test("spool-execute stub reports line-labeled ranges in text and details.lineRan
 	try {
 		const compact = await callTool("spool-execute", { command: "seq 1 40" });
 		assert.equal(compact.details.inline, false);
-		assert.match(textOf(compact), /lines: 40 total \(stdout 40 \[1-40\], stderr 0 \[\]\); bytes:/);
+		assert.match(textOf(compact), /lines: 40 total \(arrival positions: stdout 40 \[1-40\], stderr 0 \[\]\); bytes:/);
 		assert.deepEqual(compact.details.lineRanges.streams.stdout, {
 			count: 40, ranges: [[1, 40]], omittedRanges: 0, firstLine: 1, lastLine: 40,
 		});
@@ -268,7 +269,7 @@ test("spool-query deterministic header includes range summary and capped-range d
 	assert.equal(queried.isError, undefined);
 	assert.match(
 		textOf(queried).split("\n")[0],
-		new RegExp(`id: ${id}  ec: 0 \\(expected 0\\)  lines: 4 total \\(stdout 3 \\[1-3\\], stderr 1 \\[4\\]\\)`),
+		new RegExp(`id: ${id}  ec: 0 \\(expected 0\\)  lines: 4 total \\(arrival positions: stdout 3 \\[1-3\\], stderr 1 \\[4\\]\\)`),
 	);
 	assert.deepEqual(queried.details.lineRanges, run.details.lineRanges);
 	assert.deepEqual(queried.structuredContent.lineRanges, run.details.lineRanges);
@@ -298,7 +299,7 @@ test("spool-query deterministic header includes range summary and capped-range d
 	}
 	const capped = await callTool("spool-query", { id: sparseId, limit: 3 });
 	const header = textOf(capped).split("\n")[0];
-	assert.match(header, /lines: 45 total \(stdout 30 \[.*\+6 more ranges \(first=1, last=45\)/);
+	assert.match(header, /lines: 45 total \(arrival positions: stdout 30 \[.*\+6 more ranges \(first=1, last=45\)/);
 	assert.equal(capped.details.lineRanges.streams.stdout.omittedRanges, 6);
 	assert.equal(capped.details.lineRanges.streams.stdout.lastLine, 45);
 	assert.equal(capped.structuredContent.lineRanges.streams.stderr.omittedRanges, 5);
@@ -1080,6 +1081,7 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 	const id = run.details.id;
 	const expectedRanges = {
 		totalLines: 5,
+		positionBasis: "global_arrival_position",
 		streams: {
 			stdout: { count: 5, ranges: [[1, 5]], omittedRanges: 0, firstLine: 1, lastLine: 5 },
 			stderr: { count: 0, ranges: [], omittedRanges: 0 },
@@ -1604,6 +1606,146 @@ test("spool-list with output_regex: false does not flag budgetExceeded or partia
 		dbModule.ToolCallsDB.prototype.listCallsWithMatches = originalList;
 		Date.now = realNow;
 	}
+});
+
+function makeInvestigateCtx(scripts) {
+	const streamCalls = [];
+	const streamSimple = (model, context, options) => {
+		const index = streamCalls.length;
+		streamCalls.push({ model, context, options });
+		const script = scripts[index];
+		if (!script) throw new Error(`Unexpected streamSimple turn ${index + 1}`);
+		return {
+			async result() {
+				return {
+					role: "assistant",
+					api: "openai-completions",
+					provider: model.provider,
+					model: model.id,
+					content: script.content ?? [{ type: "text", text: "ephemeral answer" }],
+					usage: script.usage ?? { input: 10, output: 5, totalTokens: 15 },
+					stopReason: script.stopReason ?? "stop",
+					errorMessage: script.errorMessage,
+					timestamp: Date.now(),
+				};
+			},
+		};
+	};
+	const local = makeCtx(env.pi, {
+		modelRegistry: { find: () => undefined, complete: async () => ({}), streamSimple },
+	});
+	return { ctx: local.ctx, streamCalls };
+}
+
+test("spool-investigate discloses degradation and truncation flags in main-context text", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'" });
+	const id = run.details.id;
+
+	// Invalid initial regex forces regexFallback inside read_lines and must surface in main-context text.
+	const fallbackCtx = makeInvestigateCtx([
+		{ content: [{ type: "toolCall", id: "tc1", name: "read_lines", arguments: {} }], stopReason: "toolUse" },
+		{ content: [{ type: "text", text: "ephemeral answer" }], stopReason: "stop" },
+	]);
+	const fallback = await callTool(
+		"spool-investigate",
+		{ id, question: "What is here?", pattern: "[unclosed" },
+		fallbackCtx.ctx,
+	);
+	assert.equal(fallback.isError, undefined);
+	assert.equal(fallback.details.regexFallback, true);
+	assert.equal(fallback.structuredContent.regexFallback, true);
+	assert.match(textOf(fallback), /; invalid regex treated as literal substring/);
+
+	// Token limit hit: must be visible in the main-context text, not only in details/structuredContent.
+	const lengthCtx = makeInvestigateCtx([
+		{ content: [{ type: "text", text: "partial ephemeral answer" }], stopReason: "length" },
+	]);
+	const length = await callTool("spool-investigate", { id, question: "Summarize" }, lengthCtx.ctx);
+	assert.equal(length.isError, undefined);
+	assert.equal(length.details.tokenLimitHit, true);
+	assert.equal(length.structuredContent.tokenLimitHit, true);
+	assert.match(textOf(length), /; stopped at token limit/);
+
+	// Max turns with pending tool calls: count of unexecuted calls must reach main-context text.
+	const pendingCtx = makeInvestigateCtx([
+		{
+			content: [
+				{ type: "toolCall", id: "tc1", name: "read_lines", arguments: {} },
+				{ type: "toolCall", id: "tc2", name: "read_lines", arguments: { limit: 1 } },
+			],
+			stopReason: "toolUse",
+		},
+	]);
+	const pending = await callTool(
+		"spool-investigate",
+		{ id, question: "Inspect lines", max_turns: 1 },
+		pendingCtx.ctx,
+	);
+	assert.equal(pending.isError, undefined);
+	assert.equal(pending.details.pendingToolCalls, 2);
+	assert.equal(pending.structuredContent.pendingToolCalls, 2);
+	assert.match(textOf(pending), /; stopped at max turns \(1\) with 2 pending tool calls/);
+
+	// Per-turn char budget omissions must be disclosed to the main model.
+	await fire("session_shutdown");
+	const large = await callTool("spool-execute", {
+		command: "i=1; while [ \"$i\" -le 200 ]; do printf '%0100d\\n' \"$i\"; i=$((i+1)); done",
+	});
+	const omitCtx = makeInvestigateCtx([
+		{ content: [{ type: "toolCall", id: "tc1", name: "read_lines", arguments: { limit: 200 } }], stopReason: "toolUse" },
+		{ content: [{ type: "text", text: "ephemeral answer" }], stopReason: "stop" },
+	]);
+	const omitted = await callTool(
+		"spool-investigate",
+		{ id: large.details.id, question: "Summarize", max_lines_per_turn: 200 },
+		omitCtx.ctx,
+	);
+	assert.equal(omitted.isError, undefined);
+	assert.ok(omitted.details.linesOmittedByCharBudget > 0);
+	assert.equal(omitted.structuredContent.linesOmittedByCharBudget, omitted.details.linesOmittedByCharBudget);
+	assert.match(textOf(omitted), /; \d+ lines omitted by char budget/);
+});
+
+test("spool-investigate rejects oversized patterns and describes read_lines constraints", () => {
+	const invProps = tools.get("spool-investigate").parameters.properties;
+	assert.match(invProps.stream.description, /Constrain every read_lines call/);
+	assert.match(invProps.pattern.description, /Force this regex\/substring prefilter on every read_lines call/);
+	assert.match(invProps.pattern.description, /max 500 chars/);
+	assert.match(invProps.regex.description, /Force regex or literal substring/);
+	assert.match(invProps.max_lines_per_turn.description, /Per-turn cumulative budget/);
+
+	const queryProps = tools.get("spool-query").outputSchema.properties;
+	const stdoutRange = queryProps.lineRanges.properties.streams.properties.stdout.properties;
+	assert.match(stdoutRange.ranges.description, /global 1-based arrival position ranges \(seq order/);
+	assert.match(stdoutRange.ranges.description, /query result labels \[stream:line_no\] are per-stream/);
+	assert.match(stdoutRange.firstLine.description, /First global arrival position/);
+	assert.match(stdoutRange.lastLine.description, /Last global arrival position/);
+});
+
+test("spool-investigate validates pattern length before calling investigate", async () => {
+	const run = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'" });
+	const id = run.details.id;
+	const { ctx: investigateCtx, streamCalls } = makeInvestigateCtx([
+		{ content: [{ type: "text", text: "ephemeral answer" }], stopReason: "stop" },
+	]);
+	const oversized = await callTool(
+		"spool-investigate",
+		{ id, question: "Inspect", pattern: "a".repeat(501) },
+		investigateCtx,
+	);
+	assert.equal(oversized.isError, true);
+	assert.equal(oversized.details.reason, "pattern_too_long");
+	assert.equal(oversized.details.maxChars, 500);
+	assert.match(textOf(oversized), /pattern exceeds 500 characters/);
+	assert.equal(streamCalls.length, 0, "investigate must not be called for an oversized pattern");
+
+	const atCap = await callTool(
+		"spool-investigate",
+		{ id, question: "Inspect", pattern: "a".repeat(500) },
+		investigateCtx,
+	);
+	assert.equal(atCap.isError, undefined);
+	assert.equal(streamCalls.length, 1);
 });
 
 test("spool-delete rejects blank id instead of letting it bypass age selectors", async () => {

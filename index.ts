@@ -596,11 +596,12 @@ const queryParameters = Type.Object({
 const streamRangeOutputSchema = Type.Object({
 	count: Type.Integer({ description: "Number of lines in this stream" }),
 	ranges: Type.Array(Type.Array(Type.Integer()), {
-		description: "Contiguous [start, end] per-stream line-number ranges (capped)",
+		description:
+			"Contiguous [start, end] global 1-based arrival position ranges (seq order, capped); query result labels [stream:line_no] are per-stream line numbers",
 	}),
 	omittedRanges: Type.Integer({ description: "Number of additional ranges omitted by the cap" }),
-	firstLine: Type.Optional(Type.Integer({ description: "First stored line number in this stream" })),
-	lastLine: Type.Optional(Type.Integer({ description: "Last stored line number in this stream" })),
+	firstLine: Type.Optional(Type.Integer({ description: "First global arrival position" })),
+	lastLine: Type.Optional(Type.Integer({ description: "Last global arrival position" })),
 });
 
 /** Machine-readable query result for codemode scripts (Pi passes structuredContent instead of text). */
@@ -617,10 +618,17 @@ const queryOutputSchema = Type.Object({
 	total: Type.Integer({ description: "Total stored lines" }),
 	truncated: Type.Boolean({ description: "Whether matches, selected lines, or displayed lines were omitted" }),
 	lineRanges: Type.Optional(
-		Type.Object({
-			totalLines: Type.Integer({ description: "Total stored lines across both streams" }),
-			streams: Type.Object({ stdout: streamRangeOutputSchema, stderr: streamRangeOutputSchema }),
-		}),
+		Type.Object(
+			{
+				totalLines: Type.Integer({ description: "Total stored lines across both streams" }),
+				positionBasis: Type.Optional(Type.Literal("global_arrival_position")),
+				streams: Type.Object({ stdout: streamRangeOutputSchema, stderr: streamRangeOutputSchema }),
+			},
+			{
+				description:
+					"Global 1-based arrival position ranges per stream (seq order); query line labels [stream:line_no] use per-stream line numbers",
+			},
+		),
 	),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
 	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
@@ -1465,16 +1473,29 @@ export default function (pi: ExtensionAPI) {
 			question: Type.String({ description: "Question for the ephemeral LLM to answer from stored lines" }),
 			stream: Type.Optional(
 				Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
-					description: "Restrict read_lines to one stream (default both)",
+					description: "Constrain every read_lines call to one stream (default both)",
 				}),
 			),
-			pattern: Type.Optional(Type.String({ description: "Optional regex/substring prefilter for read_lines" })),
-			regex: Type.Optional(Type.Boolean({ description: "Regex match (false forces literal substring)" })),
+			pattern: Type.Optional(
+				Type.String({
+					description:
+						"Force this regex/substring prefilter on every read_lines call (max 500 chars; regex by default, or literal substring when regex is false)",
+				}),
+			),
+			regex: Type.Optional(
+				Type.Boolean({
+					description: "Force regex or literal substring interpretation of the initial pattern on read_lines (false forces literal substring)",
+				}),
+			),
 			max_turns: Type.Optional(
 				Type.Integer({ minimum: 1, maximum: 8, description: "Max ephemeral LLM turns (default 4, max 8)" }),
 			),
 			max_lines_per_turn: Type.Optional(
-				Type.Integer({ minimum: 1, maximum: 200, description: "Max lines per read_lines call (default 100, max 200)" }),
+				Type.Integer({
+					minimum: 1,
+					maximum: 200,
+					description: "Per-turn cumulative budget of lines provided by read_lines (default 100, max 200)",
+				}),
 			),
 		}),
 		outputSchema: investigateOutputSchema,
@@ -1482,9 +1503,15 @@ export default function (pi: ExtensionAPI) {
 			const ready = safeEnsureState("spool-investigate", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
+			if (params.pattern !== undefined && params.pattern.length > MAX_PATTERN_CHARS) {
+				return errorResult(bounder.boundContext(`pattern exceeds ${MAX_PATTERN_CHARS} characters`), {
+					reason: "pattern_too_long",
+					maxChars: MAX_PATTERN_CHARS,
+				});
+			}
 			try {
 				const call = db.getCall(params.id);
-				if (!call) return errorResult(`Call not found: ${params.id}`);
+				if (!call) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
 				const answer = await investigate(
 					{
 						db,
@@ -1505,10 +1532,26 @@ export default function (pi: ExtensionAPI) {
 						maxLinesPerTurn: params.max_lines_per_turn,
 					},
 				);
+				const invDetails = answer.details;
+				const notes: string[] = [];
+				const degradation = degradationNote(invDetails as unknown as DegradationFlags);
+				if (degradation) notes.push(degradation.slice(2));
+				if (invDetails.tokenLimitHit) notes.push("stopped at token limit");
+				if (typeof invDetails.pendingToolCalls === "number" && invDetails.pendingToolCalls > 0) {
+					notes.push(`stopped at max turns (${invDetails.turns}) with ${invDetails.pendingToolCalls} pending tool calls`);
+				}
+				if (typeof invDetails.linesOmittedByCharBudget === "number" && invDetails.linesOmittedByCharBudget > 0) {
+					notes.push(`${invDetails.linesOmittedByCharBudget} lines omitted by char budget`);
+				}
+				// Avoid repeating disclosures investigate.ts already appended to its answer text.
+				const disclosure = notes
+					.filter((note) => !answer.text.includes(note))
+					.map((note) => `; ${note}`)
+					.join("");
 				const headerParts = [
 					`id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${call.expected_ec})`,
 					formatRangeSummary(db.getStreamRanges(call.id)),
-					`ephemeral investigate: ${answer.details.turns} turns, ${answer.details.linesProvided} lines provided (no shell/tools; main context unchanged)`,
+					`ephemeral investigate: ${invDetails.turns} turns, ${invDetails.linesProvided} lines provided (no shell/tools; main context unchanged)${disclosure}`,
 				];
 				return textResult(
 					bounder.boundContext([...headerParts, answer.text].join("\n")),

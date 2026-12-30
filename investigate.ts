@@ -11,6 +11,7 @@ export const INVESTIGATE_SYSTEM_PROMPT =
 	"You answer focused questions about captured shell command output. " +
 	"Use only the call metadata and numbered lines returned by the read_lines tool. " +
 	"Use read_lines to inspect numbered lines by range (start_line, end_line, limit), stream, or pattern (regex or literal), paging through large output across turns. " +
+	"Each turn has a bounded tool-call, line, and character budget, so prefer a few targeted reads over broad fan-out. " +
 	"Cite relevant [stream:line_no] lines, be concise, and stop as soon as you are confident. " +
 	"Never speculate about lines you have not seen.";
 
@@ -19,9 +20,9 @@ export const investigateOutputSchema = Type.Object({
 	mode: Type.String({ description: "Query mode (investigate)" }),
 	answer: Type.String({ description: "Final answer from the ephemeral LLM" }),
 	turns: Type.Integer({ description: "Number of ephemeral model turns used" }),
-	lines_provided: Type.Integer({ description: "Total stored lines shown to the ephemeral model" }),
+	lines_provided: Type.Integer({ description: "Total stored lines actually delivered in subsequent ephemeral turns" }),
 	ranges_shown: Type.Array(Type.String(), {
-		description: "Line ranges shown via read_lines, e.g. stdout:1-100",
+		description: "Line ranges actually delivered via read_lines, e.g. stdout:1-100 (capped at 20)",
 	}),
 	ephemeral: Type.Boolean({ description: "True when answered by an ephemeral LLM call" }),
 	regexFallback: Type.Optional(
@@ -32,6 +33,21 @@ export const investigateOutputSchema = Type.Object({
 	),
 	inputTruncated: Type.Optional(
 		Type.Boolean({ description: "True when input was truncated before matching" }),
+	),
+	linesOmittedByCharBudget: Type.Optional(
+		Type.Integer({ description: "Number of matched lines omitted from read_lines results due to the per-turn character budget" }),
+	),
+	lineTextClipped: Type.Optional(
+		Type.Boolean({ description: "True when a delivered line's text was clipped to the character budget" }),
+	),
+	tokenLimitHit: Type.Optional(
+		Type.Boolean({ description: "True when the final ephemeral answer stopped at the model token limit" }),
+	),
+	pendingToolCalls: Type.Optional(
+		Type.Integer({ description: "Number of tool calls left unexecuted because max turns was reached" }),
+	),
+	stoppedAtMaxTurns: Type.Optional(
+		Type.Boolean({ description: "True when the investigation stopped at max turns with pending tool calls" }),
 	),
 });
 
@@ -52,6 +68,8 @@ export interface InvestigateDeps {
 	};
 	appendUsage?: (record: any) => void;
 	signal?: AbortSignal;
+	/** Optional override for the derived per-turn tool-result character budget. */
+	maxContextChars?: number;
 }
 
 export interface InvestigateArgs {
@@ -62,6 +80,7 @@ export interface InvestigateArgs {
 	regex?: boolean;
 	maxTurns?: number;
 	maxLinesPerTurn?: number;
+	maxToolCallsPerTurn?: number;
 }
 
 export interface InvestigateResult {
@@ -77,8 +96,16 @@ const DEFAULT_MAX_TURNS = 4;
 const MAX_TURNS_CAP = 8;
 const DEFAULT_MAX_LINES_PER_TURN = 100;
 const MAX_LINES_PER_TURN_CAP = 200;
+const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 4;
+const MAX_TOOL_CALLS_PER_TURN_CAP = 8;
 const TOOL_RESULT_CHARS = 8192;
+const TOOL_RESULT_MARGIN = 16;
+const HEADER_RESERVE = 220;
+const MIN_TOOL_BODY_CHARS = 64;
+const MIN_CHAR_BUDGET = 320;
+const MAX_RANGES_SHOWN = 20;
 const STREAMS = new Set(["stdout", "stderr", "both"]);
+const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
 
 interface DegradationFlags {
 	regexFallback?: boolean;
@@ -106,9 +133,37 @@ function clipText(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}… [clipped]`;
 }
 
+/** Clamp to [1, cap] so direct API callers passing 0 or negatives still get one turn/line/tool call. */
 function clamp(value: number | undefined, fallback: number, cap: number): number {
-	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
-	return Math.min(cap, Math.floor(value));
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.min(cap, Math.max(1, Math.floor(value)));
+}
+
+/** Derive the per-turn tool-result char budget from explicit config, the bounder, and contextWindow. */
+function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): number {
+	let budget = TOOL_RESULT_CHARS;
+	if (
+		typeof deps.maxContextChars === "number" &&
+		Number.isFinite(deps.maxContextChars) &&
+		deps.maxContextChars > 0
+	) {
+		budget = Math.min(TOOL_RESULT_CHARS, Math.floor(deps.maxContextChars));
+	} else {
+		// Probe the bounder with many short lines to discover its effective total cap.
+		try {
+			const probe = deps.boundContext("x\n".repeat(12000));
+			if (typeof probe === "string" && probe.length > 0) {
+				budget = Math.min(TOOL_RESULT_CHARS, probe.length);
+			}
+		} catch {
+			// A custom bounder that cannot be probed keeps the default cap.
+		}
+	}
+	const contextWindow = model?.contextWindow ?? deps.model?.contextWindow;
+	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+		budget = Math.min(budget, Math.floor(contextWindow * 0.5 * 2.5));
+	}
+	return Math.max(MIN_CHAR_BUDGET, Math.min(TOOL_RESULT_CHARS, budget));
 }
 
 /** Ephemeral marker is mandatory even if config has an empty header or case-variant keys. */
@@ -180,30 +235,37 @@ function renderToolLines(
 	lines: LineRecord[],
 	boundContext: (text: string) => string,
 	budget: number,
-): { text: string; shown: LineRecord[]; charClipped: boolean } {
+): { text: string; shown: LineRecord[]; lineTextClipped: boolean; linesOmittedByCharBudget: number } {
 	const rendered: string[] = [];
 	const shown: LineRecord[] = [];
 	let chars = 0;
-	let charClipped = false;
+	let lineTextClipped = false;
 	for (const line of lines) {
-		const formatted = boundContext(`[${line.stream}:${line.line_no}] ${line.text}`);
+		const rawFormatted = `[${line.stream}:${line.line_no}] ${line.text}`;
+		const formatted = boundContext(rawFormatted);
+		if (formatted.length < rawFormatted.length) lineTextClipped = true;
 		const cost = formatted.length + (rendered.length > 0 ? 1 : 0);
-		if (rendered.length > 0 && chars + cost > budget) {
-			charClipped = true;
-			break;
-		}
+		if (rendered.length > 0 && chars + cost > budget) break;
 		if (rendered.length === 0 && formatted.length > budget) {
-			const suffix = "… [clip]";
-			rendered.push(`${formatted.slice(0, Math.max(0, budget - suffix.length))}${suffix}`);
-			shown.push(line);
-			charClipped = true;
+			// Only count a clipped line if enough room remains to show its identity plus a clip marker.
+			if (budget >= 16) {
+				const suffix = "… [clip]";
+				rendered.push(`${formatted.slice(0, Math.max(0, budget - suffix.length))}${suffix}`);
+				shown.push(line);
+				lineTextClipped = true;
+			}
 			break;
 		}
 		rendered.push(formatted);
 		shown.push(line);
 		chars += cost;
 	}
-	return { text: rendered.join("\n"), shown, charClipped };
+	return {
+		text: rendered.join("\n"),
+		shown,
+		lineTextClipped,
+		linesOmittedByCharBudget: lines.length - shown.length,
+	};
 }
 
 function extractText(response: any): string {
@@ -227,11 +289,20 @@ export async function investigate(
 	deps: InvestigateDeps,
 	args: InvestigateArgs,
 ): Promise<InvestigateResult> {
+	if (typeof args.pattern === "string" && args.pattern.length > MAX_PATTERN_CHARS) {
+		throw new Error(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
+	}
 	const maxTurns = clamp(args.maxTurns, DEFAULT_MAX_TURNS, MAX_TURNS_CAP);
 	const maxLinesPerTurn = clamp(args.maxLinesPerTurn, DEFAULT_MAX_LINES_PER_TURN, MAX_LINES_PER_TURN_CAP);
+	const maxToolCallsPerTurn = clamp(
+		args.maxToolCallsPerTurn,
+		DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+		MAX_TOOL_CALLS_PER_TURN_CAP,
+	);
 	const headers = forcedHeader(deps.config);
 	let model: InvestigateModel;
 	let modelLabel = "unknown";
+	let turnCharBudget = TOOL_RESULT_CHARS;
 	const { call, question } = args;
 
 	const tool: Tool = {
@@ -239,7 +310,8 @@ export async function investigate(
 		description:
 			"Read numbered stored output lines from this call. Page with start_line/end_line/limit, " +
 			"filter by stream and/or case-insensitive pattern (regex defaults to true; set false for literal substring). " +
-			"Each response is bounded; ask for smaller ranges when truncated.",
+			"Initial stream/pattern/regex constraints are enforced on every call. " +
+			`Each turn allows at most ${maxToolCallsPerTurn} tool calls, ${maxLinesPerTurn} lines, and ~${TOOL_RESULT_CHARS} characters across all results; ask for smaller ranges when truncated.`,
 		parameters: Type.Object({
 			start_line: Type.Optional(
 				Type.Integer({ minimum: 1, description: "First per-stream line number to include" }),
@@ -292,9 +364,15 @@ export async function investigate(
 	const rangesShown: string[] = [];
 	const flags: DegradationFlags = {};
 	let linesProvided = 0;
+	let totalRanges = 0;
+	let linesOmittedByCharBudget = 0;
+	let lineTextClipped = false;
 	let turns = 0;
 	let finalAnswer = "";
+	let accumulatedText = "";
 	let stoppedAtMaxTurns = false;
+	let pendingToolCalls = 0;
+	let tokenLimitHit = false;
 
 	const record = (text: string, error?: string): void => {
 		const row: EphemeralQueryRecord = {
@@ -320,6 +398,7 @@ export async function investigate(
 	try {
 		model = resolveModel(deps);
 		modelLabel = `${model.provider}/${model.id}`;
+		turnCharBudget = deriveCharBudget(deps, model);
 		for (let turn = 1; turn <= maxTurns; turn++) {
 			turns = turn;
 			const response = await deps.modelRegistry.streamSimple(
@@ -328,13 +407,15 @@ export async function investigate(
 				{ headers, signal: deps.signal, maxTokens: deps.config.ephemeralMaxTokens },
 			).result();
 
-			deps.appendUsage?.({
-				kind: "ephemeral",
-				provider: response?.provider ?? model.provider,
-				model: response?.model ?? model.id,
-				usage: response?.usage,
-				note: "pi-spool investigate",
-			});
+			if (response?.usage) {
+				deps.appendUsage?.({
+					kind: "ephemeral",
+					provider: response.provider ?? model.provider,
+					model: response.model ?? model.id,
+					usage: response.usage,
+					note: "pi-spool investigate",
+				});
+			}
 
 			const stopReason = response?.stopReason;
 			if (stopReason === "error" || stopReason === "aborted" || response?.errorMessage) {
@@ -347,6 +428,7 @@ export async function investigate(
 			}
 
 			const text = extractText(response);
+			if (text) accumulatedText = accumulatedText ? `${accumulatedText}\n${text}` : text;
 			const toolCalls = extractToolCalls(response);
 			messages.push(
 				response?.role === "assistant"
@@ -356,109 +438,187 @@ export async function investigate(
 
 			if (toolCalls.length === 0) {
 				finalAnswer = text;
+				if (stopReason === "length") tokenLimitHit = true;
 				break;
 			}
 
-			for (const tc of toolCalls) {
-				const toolCallId = tc?.id ?? "";
-				const toolName = typeof tc?.name === "string" ? tc.name : "";
-				let resultText = "";
-				let isError = false;
-				if (toolName !== "read_lines") {
-					isError = true;
-					resultText = deps.boundContext(
-						`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`,
-					);
-				} else {
-					const params = parseToolArgs(tc?.arguments);
-					const startLine = params.start_line;
-					const endLine = params.end_line;
-					const stream = params.stream ?? args.stream;
-					const pattern = params.pattern ?? args.pattern;
-					const regex = params.regex ?? args.regex;
-					const requestedLimit = params.limit;
-					const invalid: string[] = [];
-					if (startLine !== undefined && !isPositiveInt(startLine)) invalid.push("start_line");
-					if (endLine !== undefined && !isPositiveInt(endLine)) invalid.push("end_line");
-					if (stream !== undefined && (typeof stream !== "string" || !STREAMS.has(stream))) {
-						invalid.push("stream");
-					}
-					if (pattern !== undefined && typeof pattern !== "string") invalid.push("pattern");
-					if (typeof pattern === "string" && pattern.length > MAX_PATTERN_CHARS) {
-						invalid.push(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
-					}
-					if (regex !== undefined && typeof regex !== "boolean") invalid.push("regex");
-					if (requestedLimit !== undefined && !isPositiveInt(requestedLimit)) invalid.push("limit");
-					if (tc?.argumentsError) invalid.push(String(tc.argumentsError));
+			// Tool results on the final turn would have no subsequent model request to receive them.
+			if (turn === maxTurns) {
+				pendingToolCalls = toolCalls.length;
+				stoppedAtMaxTurns = true;
+				finalAnswer = text;
+				break;
+			}
 
-					if (invalid.length > 0) {
-						isError = true;
-						resultText = deps.boundContext(`Invalid read_lines arguments: ${invalid.join(", ")}`);
-					} else {
-						const limit = Math.min(
-							requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number),
-							maxLinesPerTurn,
-						);
-						const lineResult = deps.db.getLines(call.id, {
-							stream: stream as "stdout" | "stderr" | "both" | undefined,
-							pattern: pattern as string | undefined,
-							regex: regex as boolean | undefined,
-							start_line: startLine as number | undefined,
-							end_line: endLine as number | undefined,
-							limit,
-						});
-						const turnFlags: DegradationFlags = {
-							regexFallback: lineResult.regexFallback,
-							budgetExceeded: lineResult.budgetExceeded,
-							inputTruncated: lineResult.inputTruncated,
-						};
-						if (lineResult.regexFallback) flags.regexFallback = true;
-						if (lineResult.budgetExceeded) flags.budgetExceeded = true;
-						if (lineResult.inputTruncated) flags.inputTruncated = true;
-
-						const preliminaryHeader =
-							`showing up to ${limit} lines (${lineResult.matched_count} matched, ${lineResult.total_lines} stored)` +
-							(lineResult.truncated ? "; more lines available" : "") +
-							degradationNote(onlyTrueFlags(turnFlags));
-						const bodyBudget = Math.max(0, TOOL_RESULT_CHARS - preliminaryHeader.length - 1);
-						const rendered = renderToolLines(lineResult.lines, deps.boundContext, bodyBudget);
-						const header =
-							`showing ${rendered.shown.length} of ${lineResult.matched_count} matched (${lineResult.total_lines} stored)` +
-							(rendered.charClipped ? "; line text clipped" : "") +
-							(lineResult.truncated ? "; more lines available" : "") +
-							degradationNote(onlyTrueFlags(turnFlags));
-						resultText = deps.boundContext([header, rendered.text].join("\n"));
-						linesProvided += rendered.shown.length;
-						rangesShown.push(...formatRanges(rendered.shown));
-					}
-				}
+			let turnLinesUsed = 0;
+			let turnCharsUsed = 0;
+			let turnToolCallsUsed = 0;
+			const pushToolResult = (toolCallId: string, toolName: string, content: string, isError: boolean): void => {
+				const remaining = Math.max(0, turnCharBudget - turnCharsUsed - 1);
+				const bounded = content.length > remaining ? content.slice(0, remaining) : content;
 				messages.push({
 					role: "toolResult",
 					toolCallId,
 					toolName,
-					content: [{ type: "text", text: resultText }],
+					content: [{ type: "text", text: bounded }],
 					isError,
 					timestamp: Date.now(),
 				});
-			}
+				turnCharsUsed += bounded.length + 1;
+			};
 
-			if (turn === maxTurns) stoppedAtMaxTurns = true;
+			for (const tc of toolCalls) {
+				turnToolCallsUsed++;
+				const toolCallId = tc?.id ?? "";
+				const toolName = typeof tc?.name === "string" ? tc.name : "";
+				const remainingChars = Math.max(0, turnCharBudget - turnCharsUsed - 1);
+				if (
+					turnToolCallsUsed > maxToolCallsPerTurn ||
+					turnLinesUsed >= maxLinesPerTurn ||
+					remainingChars < MIN_TOOL_BODY_CHARS + HEADER_RESERVE + TOOL_RESULT_MARGIN
+				) {
+					const detail =
+						`${BUDGET_EXHAUSTED_TEXT} (max ${maxToolCallsPerTurn} tool calls, ` +
+						`${maxLinesPerTurn} lines, ${turnCharBudget} chars per turn)`;
+					pushToolResult(
+						toolCallId,
+						toolName,
+						deps.boundContext(remainingChars >= detail.length ? detail : BUDGET_EXHAUSTED_TEXT),
+						true,
+					);
+					continue;
+				}
+				if (toolName !== "read_lines") {
+					pushToolResult(
+						toolCallId,
+						toolName,
+						deps.boundContext(`Unknown tool ${JSON.stringify(toolName)}; only read_lines is available`),
+						true,
+					);
+					continue;
+				}
+				const params = parseToolArgs(tc?.arguments);
+				const startLine = params.start_line;
+				const endLine = params.end_line;
+				const stream =
+					args.stream === "stdout" || args.stream === "stderr"
+						? args.stream
+						: (params.stream ?? args.stream);
+				const pattern = args.pattern ? args.pattern : params.pattern;
+				const regex = args.pattern ? args.regex : (params.regex ?? args.regex);
+				const requestedLimit = params.limit;
+				const invalid: string[] = [];
+				if (startLine !== undefined && !isPositiveInt(startLine)) invalid.push("start_line");
+				if (endLine !== undefined && !isPositiveInt(endLine)) invalid.push("end_line");
+				if (stream !== undefined && (typeof stream !== "string" || !STREAMS.has(stream))) {
+					invalid.push("stream");
+				}
+				if (pattern !== undefined && typeof pattern !== "string") invalid.push("pattern");
+				if (typeof pattern === "string" && pattern.length > MAX_PATTERN_CHARS) {
+					invalid.push(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
+				}
+				if (regex !== undefined && typeof regex !== "boolean") invalid.push("regex");
+				if (requestedLimit !== undefined && !isPositiveInt(requestedLimit)) invalid.push("limit");
+				if (tc?.argumentsError) invalid.push(String(tc.argumentsError));
+
+				if (invalid.length > 0) {
+					pushToolResult(
+						toolCallId,
+						toolName,
+						deps.boundContext(`Invalid read_lines arguments: ${invalid.join(", ")}`),
+						true,
+					);
+					continue;
+				}
+
+				const limit = Math.min(
+					requestedLimit === undefined ? maxLinesPerTurn : (requestedLimit as number),
+					maxLinesPerTurn - turnLinesUsed,
+				);
+				const available = remainingChars - TOOL_RESULT_MARGIN;
+				const lineResult = deps.db.getLines(call.id, {
+					stream: stream as "stdout" | "stderr" | "both" | undefined,
+					pattern: pattern as string | undefined,
+					regex: regex as boolean | undefined,
+					start_line: startLine as number | undefined,
+					end_line: endLine as number | undefined,
+					limit,
+				});
+				const turnFlags: DegradationFlags = {
+					regexFallback: lineResult.regexFallback,
+					budgetExceeded: lineResult.budgetExceeded,
+					inputTruncated: lineResult.inputTruncated,
+				};
+				if (lineResult.regexFallback) flags.regexFallback = true;
+				if (lineResult.budgetExceeded) flags.budgetExceeded = true;
+				if (lineResult.inputTruncated) flags.inputTruncated = true;
+
+				const buildHeader = (shownCount: number, clipped: boolean, omitted: number): string =>
+					`showing ${shownCount} of ${lineResult.matched_count} matched (${lineResult.total_lines} stored)` +
+					(clipped ? "; line text clipped" : "") +
+					(omitted > 0 ? `; ${omitted} lines omitted by char budget (more lines available)` : "") +
+					(lineResult.truncated && omitted === 0 ? "; more lines available" : "") +
+					degradationNote(onlyTrueFlags(turnFlags));
+
+				let rendered = renderToolLines(
+					lineResult.lines,
+					deps.boundContext,
+					Math.max(0, available - HEADER_RESERVE),
+				);
+				let header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
+				for (let pass = 0; pass < 3 && header.length + 1 + rendered.text.length > available; pass++) {
+					rendered = renderToolLines(
+						lineResult.lines,
+						deps.boundContext,
+						Math.max(0, available - header.length - 1),
+					);
+					header = buildHeader(rendered.shown.length, rendered.lineTextClipped, rendered.linesOmittedByCharBudget);
+				}
+				const resultText = deps.boundContext([header, rendered.text].join("\n"));
+				pushToolResult(toolCallId, toolName, resultText, false);
+				turnLinesUsed += rendered.shown.length;
+				linesProvided += rendered.shown.length;
+				linesOmittedByCharBudget += rendered.linesOmittedByCharBudget;
+				if (rendered.lineTextClipped) lineTextClipped = true;
+				const ranges = formatRanges(rendered.shown);
+				totalRanges += ranges.length;
+				for (const range of ranges) {
+					if (rangesShown.length < MAX_RANGES_SHOWN) rangesShown.push(range);
+				}
+			}
 		}
 	} catch (err) {
 		const error = err instanceof Error ? err.message : String(err);
-		record(deps.boundContext(finalAnswer), error);
+		record(deps.boundContext(accumulatedText || finalAnswer), error);
 		throw err;
 	}
 
+	const disclosure: string[] = [];
 	if (stoppedAtMaxTurns) {
-		finalAnswer = finalAnswer.trimEnd()
-			? `${finalAnswer.trimEnd()}; stopped at max turns (${turns})`
-			: `(no final answer); stopped at max turns (${turns})`;
+		disclosure.push(
+			`stopped at max turns (${turns})` +
+				(pendingToolCalls > 0 ? ` with ${pendingToolCalls} pending tool calls` : ""),
+		);
+	}
+	if (tokenLimitHit) disclosure.push("stopped at token limit");
+	if (totalRanges > rangesShown.length) {
+		disclosure.push(`+${totalRanges - rangesShown.length} more ranges`);
+	}
+	if (disclosure.length > 0) {
+		const base = finalAnswer.trimEnd() || "(no final answer)";
+		finalAnswer = `${base}; ${disclosure.join("; ")}`;
 	}
 
 	const text = deps.boundContext(finalAnswer);
 	record(text);
-	const flagsOut = onlyTrueFlags(flags);
+	const flagsOut = {
+		...onlyTrueFlags(flags),
+		...(linesOmittedByCharBudget > 0 ? { linesOmittedByCharBudget } : {}),
+		...(lineTextClipped ? { lineTextClipped: true } : {}),
+		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
+		...(pendingToolCalls > 0 ? { pendingToolCalls } : {}),
+		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),
+	};
 	const details = {
 		id: call.id,
 		mode: "investigate",

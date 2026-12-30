@@ -1092,16 +1092,78 @@ test("LLM budget expiry and spool-list degradation stay loudly disclosed within 
 	}
 });
 
+test("spool-investigate main-context degradation disclosure stays within the context cap", async () => {
+	const scripts = [
+		{ content: [{ type: "toolCall", id: "tc1", name: "read_lines", arguments: { limit: 200 } }], stopReason: "toolUse" },
+		{ content: [{ type: "text", text: "ephemeral answer" }], stopReason: "stop" },
+	];
+	const streamCalls = [];
+	const local = makeCtx(env.pi, {
+		modelRegistry: {
+			find: () => undefined,
+			complete: async () => ({}),
+			streamSimple: (model, context, options) => {
+				const index = streamCalls.length;
+				streamCalls.push({ model, context, options });
+				const script = scripts[index];
+				if (!script) throw new Error(`Unexpected streamSimple turn ${index + 1}`);
+				return {
+					async result() {
+						return {
+							role: "assistant",
+							provider: model.provider,
+							model: model.id,
+							content: script.content,
+							usage: { input: 10, output: 5 },
+							stopReason: script.stopReason,
+						};
+					},
+				};
+			},
+		},
+	});
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	await fire("session_shutdown");
+	try {
+		const small = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'" });
+		const fallback = await callTool(
+			"spool-investigate",
+			{ id: small.details.id, question: "Inspect", pattern: "[unclosed" },
+			local.ctx,
+		);
+		assert.equal(fallback.isError, undefined);
+		assertBoundedResult(textOf(fallback));
+		assert.match(textOf(fallback), /; invalid regex treated as literal substring/);
+
+		streamCalls.length = 0;
+		const large = await callTool("spool-execute", {
+			command: "i=1; while [ \"$i\" -le 200 ]; do printf '%0100d\\n' \"$i\"; i=$((i+1)); done",
+		});
+		const omitted = await callTool(
+			"spool-investigate",
+			{ id: large.details.id, question: "Summarize", max_lines_per_turn: 200 },
+			local.ctx,
+		);
+		assert.equal(omitted.isError, undefined);
+		assertBoundedResult(textOf(omitted));
+		assert.ok(omitted.details.linesOmittedByCharBudget > 0);
+		assert.match(textOf(omitted), /; \d+ lines omitted by char budget/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
 test("line-labeled range summary stays compact and bounded in stub and header", async () => {
 	const stub = await callTool("spool-execute", { command: "seq 1 1200" });
 	assert.equal(stub.details.inline, false);
 	assertBoundedResult(textOf(stub));
-	assert.match(textOf(stub), /lines: 1200 total \(stdout 1200 \[1-1200\], stderr 0 \[\]\); bytes:/);
+	assert.match(textOf(stub), /lines: 1200 total \(arrival positions: stdout 1200 \[1-1200\], stderr 0 \[\]\); bytes:/);
 	assert.equal(stub.details.lineRanges.streams.stdout.omittedRanges, 0);
 
 	const header = await callTool("spool-query", { id: stub.details.id, limit: 5 });
 	assertBoundedResult(textOf(header));
-	assert.match(textOf(header).split("\n")[0], /lines: 1200 total \(stdout 1200 \[1-1200\], stderr 0 \[\]\)/);
+	assert.match(textOf(header).split("\n")[0], /lines: 1200 total \(arrival positions: stdout 1200 \[1-1200\], stderr 0 \[\]\)/);
 
 	// Pathological range counts must not blow up the main-context line or hide truncation.
 	const ranges = Array.from({ length: 300 }, (_, i) => [100000 + i * 2, 100000 + i * 2]);

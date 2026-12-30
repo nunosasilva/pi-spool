@@ -456,6 +456,7 @@ test("db: getStreamRanges produces exact contiguous ranges for a stdout gap and 
 	const summary = database.getStreamRanges(id);
 	assert.deepEqual(summary, {
 		totalLines: 78,
+		positionBasis: "global_arrival_position",
 		streams: {
 			stdout: { count: 76, ranges: [[1, 25], [27, 77]], omittedRanges: 0, firstLine: 1, lastLine: 77 },
 			stderr: { count: 2, ranges: [[26, 26], [78, 78]], omittedRanges: 0, firstLine: 26, lastLine: 78 },
@@ -464,7 +465,7 @@ test("db: getStreamRanges produces exact contiguous ranges for a stdout gap and 
 	assert.deepEqual(database.getStreamRanges(id.slice(0, -1)), summary, "prefix resolution works");
 	assert.equal(
 		formatRangeSummary(summary),
-		"lines: 78 total (stdout 76 [1-25, 27-77], stderr 2 [26, 78])",
+		"lines: 78 total (arrival positions: stdout 76 [1-25, 27-77], stderr 2 [26, 78])",
 	);
 
 	// Global 1-based arrival positions reveal interleaving (not per-stream line_no).
@@ -488,7 +489,7 @@ test("db: getStreamRanges produces exact contiguous ranges for a stdout gap and 
 	assert.equal(mixed.totalLines, 6);
 	assert.equal(
 		formatRangeSummary(mixed),
-		"lines: 6 total (stdout 3 [1, 3, 5], stderr 3 [2, 4, 6])",
+		"lines: 6 total (arrival positions: stdout 3 [1, 3, 5], stderr 3 [2, 4, 6])",
 	);
 });
 
@@ -542,6 +543,7 @@ test("db: getStreamRanges and formatRangeSummary handle zero-line and unknown ca
 	database.createCall(callRec(id));
 	const empty = {
 		totalLines: 0,
+		positionBasis: "global_arrival_position",
 		streams: {
 			stdout: { count: 0, ranges: [], omittedRanges: 0 },
 			stderr: { count: 0, ranges: [], omittedRanges: 0 },
@@ -549,7 +551,7 @@ test("db: getStreamRanges and formatRangeSummary handle zero-line and unknown ca
 	};
 	assert.deepEqual(database.getStreamRanges(id), empty);
 	assert.deepEqual(database.getStreamRanges("does-not-exist"), empty);
-	assert.equal(formatRangeSummary(empty), "lines: 0 total (stdout 0 [], stderr 0 [])");
+	assert.equal(formatRangeSummary(empty), "lines: 0 total (arrival positions: stdout 0 [], stderr 0 [])");
 });
 
 test("db: listCalls filters and newest-first ordering", (t) => {

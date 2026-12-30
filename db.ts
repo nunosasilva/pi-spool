@@ -118,9 +118,10 @@ export function createRegexBudget(timeoutMs: number): RegexBudget {
 	return { deadlineMs: Date.now() + timeoutMs, calls: 0 };
 }
 
-/** Contiguous line-number coverage per stream, with anchors when ranges are capped. */
+/** Contiguous global arrival-position coverage per stream, with anchors when ranges are capped. */
 export interface StreamRangeSummary {
 	totalLines: number;
+	positionBasis: "global_arrival_position";
 	streams: {
 		stdout: { count: number; ranges: Array<[number, number]>; omittedRanges: number; firstLine?: number; lastLine?: number };
 		stderr: { count: number; ranges: Array<[number, number]>; omittedRanges: number; firstLine?: number; lastLine?: number };
@@ -137,7 +138,7 @@ export function formatRangeSummary(summary: StreamRangeSummary): string {
 	const hidden = RANGE_NAMES.map((name) => summary.streams[name].omittedRanges);
 	let withAnchors = true;
 	const assemble = (): string =>
-		`lines: ${summary.totalLines} total (` +
+		`lines: ${summary.totalLines} total (arrival positions: ` +
 		RANGE_NAMES.map((name, i) => {
 			const info = summary.streams[name];
 			const items = shown[i].map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`));
@@ -638,6 +639,7 @@ export class ToolCallsDB {
 	getStreamRanges(callIdOrPrefix: string, maxRanges = 10): StreamRangeSummary {
 		const summary: StreamRangeSummary = {
 			totalLines: 0,
+			positionBasis: "global_arrival_position",
 			streams: {
 				stdout: { count: 0, ranges: [], omittedRanges: 0 },
 				stderr: { count: 0, ranges: [], omittedRanges: 0 },
