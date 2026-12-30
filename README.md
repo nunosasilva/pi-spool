@@ -108,7 +108,7 @@ during capture — so the piped text is not byte-identical to the original proce
 occurred. Reconstruction is capped at 5 MiB (with a disclosure if clipped), and if the source call's own
 capture was capped (`truncated`), the result explicitly warns `Note: stdin source capture was capped; input
 may be incomplete.` `details.stdinFrom` and `details.stdinStream` record the resolved source and stream.
-`stdin_from` is incompatible with Pi's `stdin` `commandTransport` and returns a structured error in that case.
+`stdin_from` is incompatible with Pi's `stdin` `commandTransport` and returns a `isError: true` result in that case.
 
 By default `spool-execute` puts only a short preview into main context — at most the last 2 stored lines
 with line text capped at 256 chars total (`; tail text clipped to 256 chars` when clipped, with `… [clip]`
