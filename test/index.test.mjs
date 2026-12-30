@@ -507,6 +507,77 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 	}
 });
 
+test("spool-execute reports runCommand streamError as a Note, not a storage STOP banner", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	let streamErrorText = null;
+	let dbErrorText = null;
+	const jitiWithStreamError = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
+				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
+				runCommand: async (opts) => ({
+					...(await runnerModule.runCommand(opts)),
+					...(streamErrorText !== null ? { streamError: streamErrorText } : {}),
+					...(dbErrorText !== null ? { dbError: dbErrorText } : {}),
+				}),
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const extensionWithStreamError = (await jitiWithStreamError.import("../index.ts")).default;
+	const isolated = makePi();
+	extensionWithStreamError(isolated.pi);
+	try {
+		streamErrorText = "stdout stream failed: stdout pipe exploded; stderr stream failed: stderr pipe exploded";
+		const result = await isolated.tools.get("spool-execute").execute(
+			"call-stream-error",
+			{ command: "printf 'partial\\n'" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		const text = textOf(result);
+		assert.equal(result.isError, undefined, "a stream error is not a storage failure");
+		assert.doesNotMatch(text, /SPOOL STORAGE ERROR/);
+		assert.doesNotMatch(text, /Doctor \(auto\):/);
+		assert.equal(result.details.dbError, undefined);
+		assert.equal(result.details.doctor, undefined);
+		assert.match(
+			text,
+			/^Note: stdout stream failed: stdout pipe exploded; stderr stream failed: stderr pipe exploded \(stored output may be incomplete\)$/m,
+		);
+		assert.equal(result.details.streamError, streamErrorText);
+
+		// When both occur, the storage banner wins and the stream error is disclosed as a note.
+		dbErrorText = "appendLines: disk full";
+		const both = await isolated.tools.get("spool-execute").execute(
+			"call-stream-and-db-error",
+			{ command: "printf 'partial\\n'" },
+			undefined,
+			() => {},
+			ctx,
+		);
+		const bothText = textOf(both);
+		assert.equal(both.isError, true);
+		assert.match(bothText, /^SPOOL STORAGE ERROR — STOP AND REPORT TO USER/);
+		assert.match(bothText, /dbError: appendLines: disk full/);
+		assert.match(
+			bothText,
+			/^Note: stdout stream failed: stdout pipe exploded; stderr stream failed: stderr pipe exploded \(stored output may be incomplete\)$/m,
+		);
+		assert.equal(both.details.streamError, streamErrorText);
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+	}
+});
+
 test("spool-query LLM mode rejects slice parameters with guidance", async () => {
 	const run = await callTool("spool-execute", { command: "printf 'ERROR one\\nERROR two\\n'" });
 	const id = run.details.id;

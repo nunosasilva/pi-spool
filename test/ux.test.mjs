@@ -1373,7 +1373,18 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		assert.match(doc, /createCall/, `${label} should document pre-command createCall storage failures`);
 		assert.match(doc, /The command did NOT start/, `${label} should document truthful did-NOT-start wording`);
 		assert.match(doc, /unavailable: DB could not open/, `${label} should document doctor without an open DB`);
+		assert.match(doc, /streamError/, `${label} should document streamError separately from dbError`);
+		assert.match(doc, /stored output may be incomplete/, `${label} should document the streamError Note`);
+		assert.match(doc, /1s exit-drain backstop|EXIT_DRAIN_GRACE_MS = 1000/, `${label} should document the 1s exit-drain backstop`);
+		assert.match(doc, /SIGKILL.*destroy|destroy.*SIGKILL|KILL_FALLBACK_MS = 2250/, `${label} should document the post-SIGKILL stdio fallback`);
 	}
+	assert.match(contract, /LineQueryResult\.scanCapped/);
+	assert.match(contract, /LineFilter\.output_max_lines/);
+	assert.doesNotMatch(contract, /read via a cast/);
+	assert.match(contract, /record\(\).*BEFORE[\s\S]*?appendUsage/);
+	assert.match(contract, /appendUsage\(\).*exceptions are swallowed/);
+	assert.match(contract, /clamped effective limit after applying the remaining per-turn line budget/);
+	assert.match(contract, /dbError` is strictly SQLite\/filesystem/);
 	const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
 	assert.match(agents, /\| `doctor\.ts` \|/, "AGENTS.md layout should include doctor.ts");
 });

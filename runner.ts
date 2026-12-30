@@ -21,7 +21,10 @@ const SIGNAL_NUMBERS = osConstants.signals as unknown as Record<string, number>;
 
 /** Runner result extended with diagnostic fields not part of the shared CallRecord contract. */
 export type RunCommandResultWithExtras = RunCommandResult & {
+	/** SQLite/filesystem storage failure; strictly distinct from pipe/stdio stream errors. */
 	dbError?: string;
+	/** Error reading a piped stdout/stderr stream; does not indicate a storage failure. */
+	streamError?: string;
 	binaryDetected?: boolean;
 	ansiStripped?: boolean;
 };
@@ -334,6 +337,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 		let finished = false;
 		let spawnError: Error | undefined;
 		let dbError: string | undefined;
+		let streamError: string | undefined;
 		let child: ChildProcess | undefined;
 		let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -497,6 +501,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			};
 			if (sanitizer.stdout.binaryDetected || sanitizer.stderr.binaryDetected) result.binaryDetected = true;
 			if (sanitizer.stdout.ansiStripped || sanitizer.stderr.ansiStripped) result.ansiStripped = true;
+			if (streamError) result.streamError = streamError;
 			try {
 				flushBatch();
 				if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
@@ -587,8 +592,12 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 
 		const onStreamError = (stream: StreamName, error: Error): void => {
 			// An 'error' on a piped stdio stream is otherwise unhandled and would crash Pi.
-			recordDbError(`${stream} stream`, error);
-			if (!finished) emitLine("stderr", `[${stream} stream error] ${error.message}`, true);
+			// This is a capture/pipe failure, not a SQLite/filesystem storage failure.
+			const message = error instanceof Error ? error.message : String(error);
+			const detail = `[pi-spool] ${stream} stream error: ${message}`;
+			console.error(detail);
+			streamError = streamError ? `${streamError}; ${detail}` : detail;
+			if (!finished) emitLine("stderr", `[${stream} stream error] ${message}`, true);
 		};
 
 		batchTimer = setInterval(flushBatch, BATCH_MS);
@@ -611,6 +620,9 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			// if a grandchild holds stdout/stderr open after the direct child has exited.
 			exitTimer = setTimeout(() => {
 				if (finished) return;
+				// Pipes still open past the drain grace: any output arriving after this
+				// point will not be captured, so disclose incomplete capture.
+				if (!child?.stdout?.readableEnded || !child?.stderr?.readableEnded) truncated = true;
 				child?.stdout?.destroy();
 				child?.stderr?.destroy();
 				finish(exitCode);

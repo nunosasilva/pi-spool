@@ -32,6 +32,9 @@ import {
 import { formatExpectedEc, generateCallId, resolveShellConfig, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
 import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
+/** Runner result extended with stream pipe diagnostics (distinct from SQLite/filesystem `dbError`). */
+type ExecuteRunResult = RunCommandResultWithExtras & { streamError?: string };
+
 const OUR_TOOLS = ["spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"] as const;
 const MAX_TIMEOUT_MS = 600_000;
 const MAX_CONTEXT_LINE_CHARS = 8 * 1024;
@@ -263,6 +266,14 @@ function errorEssence(message: string): string {
 	return firstLine.replace(STORAGE_PREFIX_RE, "").trim().slice(0, 60);
 }
 
+/** Concise truthful note when stdout/stderr pipe errors occurred (never a storage failure). */
+function streamErrorNote(streamError: string | undefined): string | undefined {
+	if (!streamError) return undefined;
+	const singleLine = streamError.replace(/\s*\r?\n\s*/g, "; ").trim();
+	if (!singleLine) return undefined;
+	return `Note: ${clipErrorLine(singleLine, 400).text} (stored output may be incomplete)`;
+}
+
 /**
  * Loud bounded STOP banner with embedded auto-diagnosis. Reserves room for the banner,
  * commandRan/no-rerun warning, doctor summary, and fix line before budget-clipping the
@@ -270,11 +281,12 @@ function errorEssence(message: string): string {
  * the SQLite error code/message survives near the context cap.
  */
 function storageErrorText(args: {
-	run?: RunCommandResultWithExtras;
+	run?: ExecuteRunResult;
 	dbErrorMessage: string;
 	doctorSummary: string;
 	bounder: ContextBounder;
 	commandRan: boolean;
+	streamError?: string;
 }): string {
 	const { run, dbErrorMessage, bounder, commandRan } = args;
 	const banner = STORAGE_ERROR_BANNER;
@@ -282,10 +294,12 @@ function storageErrorText(args: {
 		args.doctorSummary,
 		Math.min(MAX_DOCTOR_SUMMARY_CHARS, Math.max(80, Math.floor(bounder.maxChars / 3))),
 	).text;
+	const streamNote = streamErrorNote(args.streamError);
 	const stopLine = commandRan && run
 		? `The command ran (ec: ${run.actualEc ?? "?"} above); do NOT re-run side-effecting commands just to recover output.`
 		: "The command did NOT start; after fixing storage you may retry.";
-	const required = [banner, stopLine, doctor, STORAGE_ERROR_FIX];
+	const trailing = [stopLine, doctor, STORAGE_ERROR_FIX];
+	const required = [banner, ...(streamNote ? [streamNote] : []), ...trailing];
 	const requiredLen = required.join("\n").length;
 	// Keep the actual ec line before the no-rerun warning; drop the id first if space is tight.
 	const meta = run ? [
@@ -332,14 +346,15 @@ function storageErrorText(args: {
 				banner,
 				...err.lines,
 				...(err.truncated ? [RESULT_CLIP_NOTE] : []),
+				...(streamNote ? [streamNote] : []),
 				...metaLines,
-				...required.slice(1),
+				...trailing,
 			];
 			const bounded = bounder.boundContextDetailed(parts.join("\n"));
 			if (required.every((line) => bounded.text.includes(line))) return bounded.text;
 		}
 	}
-	return bounder.boundContext([banner, ...required.slice(1)].join("\n"));
+	return bounder.boundContext([banner, ...trailing].join("\n"));
 }
 
 /** Single STOP-banner response for every spool-execute storage failure point. */
@@ -348,7 +363,8 @@ function storageErrorResponse(args: {
 	bounder: ContextBounder;
 	dbErrorMessage: string;
 	commandRan: boolean;
-	run?: RunCommandResultWithExtras;
+	run?: ExecuteRunResult;
+	streamError?: string;
 	extraDetails?: Record<string, unknown>;
 	dbPath?: string;
 	openError?: string;
@@ -364,6 +380,7 @@ function storageErrorResponse(args: {
 		doctorSummary: formatDoctorSummary(diagnosis),
 		bounder,
 		commandRan,
+		streamError: args.streamError,
 	});
 	return errorResult(text, {
 		...(run ? {
@@ -383,6 +400,7 @@ function storageErrorResponse(args: {
 		} : {}),
 		...args.extraDetails,
 		dbError: dbErrorMessage,
+		...(args.streamError ? { streamError: args.streamError } : {}),
 		doctor: {
 			freeBytes: diagnosis.freeBytes,
 			quickCheck: diagnosis.quickCheck,
@@ -778,7 +796,7 @@ function shrinkStubForDisclosures(opts: {
 }
 
 /** Diagnostic notes shared by default and output_lines-controlled execute results. */
-function executeNotes(run: RunCommandResultWithExtras, commandText: string, stderrSample: string): string[] {
+function executeNotes(run: ExecuteRunResult, commandText: string, stderrSample: string): string[] {
 	const notes: string[] = [];
 	if (!run.matched) {
 		if (run.stderrLines === 0) notes.push("stderr: (empty)");
@@ -798,6 +816,8 @@ function executeNotes(run: RunCommandResultWithExtras, commandText: string, stde
 	if (SHELL_SYNTAX_ERROR.test(stderrSample)) {
 		notes.push("Note: shell syntax error; use script_path with write for multi-line or complex commands.");
 	}
+	const streamNote = streamErrorNote(run.streamError);
+	if (streamNote) notes.push(streamNote);
 	return notes;
 }
 
@@ -1491,7 +1511,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const expectedEc: ExpectedEc = params.expected_ec ?? 0;
 			const id = generateCallId();
-			let run: RunCommandResultWithExtras | undefined;
+			let run: ExecuteRunResult | undefined;
 			try {
 				const runCwd = params.cwd ? resolve(ctx.cwd, params.cwd) : ctx.cwd;
 				let resolvedScript: string | undefined;
@@ -1631,7 +1651,14 @@ export default function (pi: ExtensionAPI) {
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
 				if (dbErrorMessage !== undefined) {
-					return storageErrorResponse({ db, bounder, dbErrorMessage, commandRan: true, run });
+					return storageErrorResponse({
+						db,
+						bounder,
+						dbErrorMessage,
+						commandRan: true,
+						run,
+						...(run.streamError ? { streamError: run.streamError } : {}),
+					});
 				}
 				const outputLines = params.output_lines;
 				const totalLines = run.stdoutLines + run.stderrLines;
@@ -1794,6 +1821,7 @@ export default function (pi: ExtensionAPI) {
 						: {}),
 					...(run.binaryDetected ? { binaryDetected: true } : {}),
 					...(run.ansiStripped ? { ansiStripped: true } : {}),
+					...(run.streamError ? { streamError: run.streamError } : {}),
 					...(stdinFromId !== undefined
 						? {
 								stdinFrom: stdinFromId,
@@ -1817,6 +1845,7 @@ export default function (pi: ExtensionAPI) {
 						dbErrorMessage: message,
 						commandRan: run !== undefined,
 						run,
+						...(run?.streamError ? { streamError: run.streamError } : {}),
 					});
 				}
 				return errorResult(bounder.boundContext(`spool-execute failed: ${message}`));

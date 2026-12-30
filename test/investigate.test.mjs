@@ -304,6 +304,42 @@ test("investigate pages with read_lines, sends ephemeral header on every turn, a
 	}
 });
 
+test("investigate returns the answer and records ephemeral_queries even when appendUsage throws", async () => {
+	const { db, dir, call } = setupDb(["out line 1", "out line 2"], ["err one"]);
+	const registry = makeRegistry([
+		{
+			content: [toolBlock("tc1", "read_lines", { start_line: 1, end_line: 2, stream: "stdout" })],
+			usage: { input: 100, output: 20 },
+		},
+		{ content: [textBlock("Answer: [stdout:2] out line 2.")], usage: { input: 50, output: 10 } },
+	]);
+	let usageAttempts = 0;
+	const deps = {
+		db,
+		config: makeConfig(),
+		boundContext,
+		model: registry.defaultModel,
+		modelRegistry: registry,
+		appendUsage: () => {
+			usageAttempts++;
+			throw new Error("telemetry unavailable");
+		},
+	};
+	try {
+		const result = await investigate(deps, { call, question: "What is on line 2?", maxLinesPerTurn: 10 });
+		assert.equal(usageAttempts, 2, "appendUsage attempted once per turn");
+		assert.equal(result.text, "Answer: [stdout:2] out line 2.");
+		assert.equal(result.structuredContent.answer, "Answer: [stdout:2] out line 2.");
+		const rows = ephemeralQueries(db);
+		assert.equal(rows.length, 1, "telemetry row must not be lost");
+		assert.equal(rows[0].mode, "investigate");
+		assert.equal(rows[0].error, null);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
 test("read_lines enforces maxLinesPerTurn, char budget, and propagates degradation flags", async () => {
 	const stdoutTexts = Array.from({ length: 12 }, (_, i) =>
 		i === 7 ? `big ${"x".repeat(12000)}` : i === 3 ? "broken (code 9)" : `row ${i + 1}`,

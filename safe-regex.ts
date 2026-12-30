@@ -1004,7 +1004,9 @@ class NativeScreen {
 		if (ch === "x" || ch === "u") {
 			const escaped = this.readHexEscape(this.pos - 1);
 			if (!escaped) return baseInfo();
-			this.pos += escaped.length;
+			// `this.pos` sits on the escape letter, while `escaped.length` is measured
+			// from the backslash, so advance from the backslash index.
+			this.pos = this.pos - 1 + escaped.length;
 			return charInfo(firstChar(escaped.value));
 		}
 		if (/[A-Za-z0-9]/.test(ch)) {

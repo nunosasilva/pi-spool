@@ -17,9 +17,10 @@ so the local AI server can treat it as a cheap ephemeral session. It does not to
 context. Use `pattern`/`stream` to prefilter LLM input, or deterministic modes for exact line slices.
 
 `spool-investigate` deduplicates repeated `read_lines` calls: a canonical signature of the effective
-filter (stream, pattern, regex, start_line, end_line, effective requested limit — normalizing
-default-equivalent args while keeping pattern case) maps to the first turn that executed it. A repeat
-skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
+filter (stream, pattern, regex, start_line, end_line, and the clamped effective limit after the
+remaining per-turn budget — normalizing default-equivalent args while keeping pattern case, so
+distinct raw limits that clamp identically cannot double-deliver lines) maps to the first turn that
+executed it. A repeat skips `db.getLines` and the regex budget, delivers `Already read these exact lines in turn <N>;
 choose a different range/pattern or answer now.` instead of duplicating lines in the transcript, and
 reports `duplicateReads` in `details`/`structuredContent` plus `; N duplicate reads skipped` in the
 answer when positive.
@@ -41,11 +42,15 @@ states) falls back to literal substring matching and sets `regexFallback: true`.
 query/around scan, 500ms for a `spool-list` output scan); budget expiry returns partial results with
 `budgetExceeded: true` rather than an error. `regex: false` forces native literal substring matching
 over full lines without a regex deadline (still bounded by the line-scan caps) and is never flagged
-as budget-exceeded. Any degradation is disclosed loudly in the tool header/text (`; invalid regex
-treated as literal substring`, `; regex budget exceeded — partial results`, `; input truncated`) and
-in `details` / `structuredContent`. The `inputTruncated` flag (and its `; input truncated` note) is
-vestigial and always `false` now that the 2048-char regex input cap is gone; it is kept only for
-schema and backward compatibility.
+as budget-exceeded. Line scans are also bounded by a 100000-line match-scan cap (`LineFilter.output_max_lines`
+overrides it); `db.getLines` declares `LineQueryResult.scanCapped` (in `types.ts`) and sets it when
+that cap stopped the scan before exhausting candidates, in which case `matched_count` is a lower bound
+and `spool-query` discloses `; matched count approximate` (`matchedApproximate: true`). Any degradation
+is disclosed loudly in the tool header/text (`; invalid regex treated as literal substring`,
+`; regex budget exceeded — partial results`, `; more lines may remain (scan capped/budget exceeded)`,
+`; input truncated`) and in `details` / `structuredContent`. The `inputTruncated` flag (and its
+`; input truncated` note) is vestigial and always `false` now that the 2048-char regex input cap is
+gone; it is kept only for schema and backward compatibility.
 
 `script_path` is confined to the effective `cwd` tree: both the script and cwd are resolved with
 `realpathSync`, symlinks escaping cwd are rejected, `cwd` resolving to `/` is rejected
@@ -172,6 +177,16 @@ errors, and recovery suggestions such as freeing space, checking permissions, or
 `/spool doctor` runs even when the DB cannot be initialized, reporting the path, file existence/sizes, free space,
 the open/permissions error, recent errors, and `unavailable: DB could not open` for DB-backed checks. Diagnostics
 are read-only and never throw or mask the original error.
+
+`run.dbError` is strictly SQLite/filesystem storage errors. Piped stdout/stderr `error` events are
+handled separately: the runner logs each error, stores a `[<stream> stream error] ...` stderr line,
+and returns it in `RunCommandResultWithExtras.streamError` (never `dbError`). `spool-execute` discloses
+`streamError` as a truthful `Note: <streamError> (stored output may be incomplete)` on the normal result,
+without the STOP banner, doctor, or `recentStorageErrors` ring; if a real `dbError` also occurred, the
+storage banner wins and the streamError note is included alongside it. The runner also guards against
+hung pipes: `close` is primary, a 1s exit-drain backstop after the direct child exits destroys still-open
+stdio and settles the promise, and a post-SIGKILL hard fallback (2.25s after SIGKILL) destroys stdio if
+an escaped grandchild holds the write ends open.
 
 Install: `pi install ./pi-spool` (or load with `pi -e ./pi-spool`). Run `/reload`
 in an existing Pi session. Use `/spool stats`, `/spool doctor`, `/spool prune [days|days=N] [--yes]` (default 7 days,

@@ -502,13 +502,17 @@ export async function investigate(
 			).result();
 
 			if (response?.usage) {
-				deps.appendUsage?.({
-					kind: "ephemeral",
-					provider: response.provider ?? model.provider,
-					model: response.model ?? model.id,
-					usage: response.usage,
-					note: "pi-spool investigate",
-				});
+				try {
+					deps.appendUsage?.({
+						kind: "ephemeral",
+						provider: response.provider ?? model.provider,
+						model: response.model ?? model.id,
+						usage: response.usage,
+						note: "pi-spool investigate",
+					});
+				} catch {
+					// Telemetry must never break an investigation answer or lose the telemetry row.
+				}
 			}
 
 			const stopReason = response?.stopReason;

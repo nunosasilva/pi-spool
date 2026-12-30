@@ -1982,6 +1982,46 @@ test("db: hex/unicode escapes are screened and prefiltered without false negativ
 	}
 });
 
+test("db: hex/unicode escapes immediately before quantifiers cannot bypass the native screen", (t) => {
+	const { createRegexBudget, isNativeSafeRegex, makePatternMatcher } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260110_100000_000_hex_quant";
+	database.createCall(callRec(id));
+	const allA = "A".repeat(60000);
+	const allB = "B".repeat(60000);
+	database.appendLines(id, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: allA },
+		{ seq: 2, stream: "stdout", line_no: 2, text: allB },
+	]);
+	const cases = [
+		["^\\u0041+.*b", "^A+.*b", false, "Ab"],
+		["\\u0041+a", "A+a", true, "Aa"],
+		["\\x41+.*b", "A+.*b", false, "AAA any b"],
+	];
+	for (const [escaped, literal, expectedA, positive] of cases) {
+		assert.equal(isNativeSafeRegex(escaped), isNativeSafeRegex(literal), `${escaped} vs ${literal}`);
+		assert.equal(isNativeSafeRegex(escaped), false, escaped);
+		assert.equal(makePatternMatcher({ pattern: escaped }).engine, "nfa", escaped);
+		const matcher = makePatternMatcher({ pattern: escaped }, createRegexBudget(10000));
+		assert.equal(matcher.engine, "nfa", escaped);
+		// Never evaluate native RegExp on the 60k adversarial line — that would itself hang.
+		const started = Date.now();
+		assert.equal(matcher(allA), expectedA, `${escaped} on a 60k A line`);
+		assert.equal(matcher(allB), false, `${escaped} on a 60k B line`);
+		const elapsed = Date.now() - started;
+		assert.ok(elapsed < 3000, `${escaped} on 60k lines took ${elapsed}ms`);
+		const result = database.getLines(id, { pattern: escaped, regex_budget: createRegexBudget(10000) });
+		assert.deepEqual(result.lines.map((l) => l.line_no), expectedA ? [1] : [], escaped);
+		assert.equal(result.regexFallback, false, escaped);
+		assert.equal(result.budgetExceeded, false, escaped);
+		const re = new RegExp(escaped, "i");
+		assert.equal(matcher(positive), true, `${escaped} should match positive sample`);
+		assert.equal(matcher(positive), re.test(positive), escaped);
+		const shortA = allA.slice(0, 20);
+		assert.equal(matcher(shortA), re.test(shortA), `${escaped} NFA/RegExp parity`);
+	}
+});
+
 // ---------------------------------------------------------------------------
 // runner.ts
 // ---------------------------------------------------------------------------
@@ -2187,6 +2227,28 @@ test("runner: timeout settles even when a grandchild escapes the process group",
 	assert.notEqual(call.ended_at, null);
 });
 
+test("runner: exit-drain fallback discloses truncated capture when an escaped process holds a pipe open", { timeout: 8000 }, async (t) => {
+	const { database, dir } = newDB(t);
+	const pidFile = join(dir, "escaped-drain.pid");
+	t.after(() => {
+		try {
+			process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGKILL");
+		} catch {
+			// Grandchild may already be gone.
+		}
+	});
+	const started = Date.now();
+	const result = await runCommand(runOpts(database, dir, {
+		command: `setsid sh -c 'echo $$ > "${pidFile}"; sleep 5; echo late-output'`,
+		timeoutMs: 10000,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.equal(result.truncated, true, "drain fallback must disclose dropped late output");
+	assert.equal(database.getCall(result.id).truncated, 1);
+	assert.ok(result.durationMs >= 900, `settled too early for drain fallback: ${result.durationMs}ms`);
+	assert.ok(Date.now() - started < 5000, `runCommand hung on escaped grandchild: ${result.durationMs}ms`);
+});
+
 test("runner: piped stdout/stderr stream errors are handled instead of crashing Pi", async (t) => {
 	const { database, dir } = newDB(t);
 	// jiti's CJS require path reads node:child_process.spawn at call time, so wrapping it
@@ -2212,8 +2274,9 @@ test("runner: piped stdout/stderr stream errors are handled instead of crashing 
 		captured.stderr.emit("error", new Error("stderr pipe exploded"));
 		const result = await promise;
 		assert.equal(result.actualEc, 0);
-		assert.match(result.dbError ?? "", /stdout stream failed: stdout pipe exploded/);
-		assert.match(result.dbError ?? "", /stderr stream failed: stderr pipe exploded/);
+		assert.equal(result.dbError, undefined, "pipe/stdio errors must not be reported as storage failures");
+		assert.match(result.streamError ?? "", /stdout stream error: stdout pipe exploded/);
+		assert.match(result.streamError ?? "", /stderr stream error: stderr pipe exploded/);
 		assert.ok(errors.some((e) => e.includes("stdout pipe exploded")));
 		assert.ok(errors.some((e) => e.includes("stderr pipe exploded")));
 		const stderr = database.getLines(result.id, { stream: "stderr" }).lines.map((l) => l.text);
