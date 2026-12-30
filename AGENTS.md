@@ -17,7 +17,7 @@ zero context.
 |---|---|
 | `types.ts` | Shared TypeScript interfaces (source of truth for module boundaries) |
 | `CONTRACT.md` | Module API contracts and default configuration |
-| `config.ts` | Config loading (env > project > global > defaults, with legacy fallbacks) |
+| `config.ts` | Config loading (`PI_SPOOL_*` env > project `.pi/pi-spool.json` > global `pi-spool.json` > defaults) |
 | `db.ts` | SQLite schema and queries (`node:sqlite`) |
 | `runner.ts` | Command spawning, streaming line capture, timeouts, ID generation |
 | `query.ts` | Deterministic line selection + single-turn ephemeral LLM query |

@@ -21,13 +21,6 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
   `PI_SPOOL_EPHEMERAL_HEADER` (JSON object),
   `PI_SPOOL_DELETE_ENABLED`, `PI_SPOOL_REPLACE_BASH`.
 - Config file may set any of the same keys (camelCase).
-- Backwards compatibility with `pi-tool-calls-db`: each `PI_TOOL_CALLS_*` env var is used as a
-  fallback when the corresponding `PI_SPOOL_*` var is unset; legacy config files
-  `tool-calls-db.json` (in `<cwd>/.pi/` and `<agentDir>/`) are used when the matching
-  `pi-spool.json` does not exist. If no `dbPath` was explicitly configured (neither new nor legacy
-  env/file) and `<agentDir>/pi-spool/calls.sqlite` does not exist while
-  `<agentDir>/tool-calls-db/calls.sqlite` exists, `dbPath` falls back to the legacy DB path so
-  existing call history stays visible.
 
 ## db.ts
 `export const MAX_PATTERN_CHARS = 500`,

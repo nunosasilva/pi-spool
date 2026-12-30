@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { config as configMod, db as dbMod, findJiti, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
@@ -196,113 +196,33 @@ test("config: ephemeralHeader always forces x-session-ephemeral: 1", (t) => {
 	assert.deepEqual(emptyMap.ephemeralHeader, { "x-session-ephemeral": "1" });
 });
 
-test("config: legacy PI_TOOL_CALLS_* env and tool-calls-db.json files work as fallbacks", (t) => {
+test("config: legacy PI_TOOL_CALLS_* env, tool-calls-db.json, and old default DB are ignored", (t) => {
 	const dir = withTemp(t);
 	const agentDir = join(dir, "agent");
 	const cwd = join(dir, "project");
-	mkdirSync(agentDir, { recursive: true });
+	const defaultDbPath = join(agentDir, "pi-spool", "calls.sqlite");
+	mkdirSync(join(agentDir, "tool-calls-db"), { recursive: true });
 	mkdirSync(join(cwd, ".pi"), { recursive: true });
 	writeFileSync(
 		join(agentDir, "tool-calls-db.json"),
-		JSON.stringify({ timeoutMs: 1000, previewLines: 9, ephemeralModel: "legacy/global" }),
+		JSON.stringify({ dbPath: join(dir, "old-file.sqlite"), timeoutMs: 1000 }),
 	);
 	writeFileSync(
 		join(cwd, ".pi", "tool-calls-db.json"),
 		JSON.stringify({ deleteEnabled: false }),
 	);
+	writeFileSync(join(agentDir, "tool-calls-db", "calls.sqlite"), "");
 
-	const fromLegacyFiles = loadConfig({ agentDir, cwd, env: {} });
-	assert.equal(fromLegacyFiles.timeoutMs, 1000);
-	assert.equal(fromLegacyFiles.previewLines, 9);
-	assert.equal(fromLegacyFiles.ephemeralModel, "legacy/global");
-	assert.equal(fromLegacyFiles.deleteEnabled, false);
-
-	// A new config file masks the legacy file in the same directory.
-	writeFileSync(join(agentDir, "pi-spool.json"), JSON.stringify({ timeoutMs: 3000 }));
-	const newGlobalWins = loadConfig({ agentDir, cwd, env: {} });
-	assert.equal(newGlobalWins.timeoutMs, 3000);
-	// The new global file masks the legacy global file, so its other keys fall back to defaults.
-	assert.equal(newGlobalWins.previewLines, 5);
-	assert.equal(newGlobalWins.deleteEnabled, false);
-
-	// Legacy env vars fill in every supported key when the PI_SPOOL_* var is unset.
-	const fromLegacyEnv = loadConfig({ agentDir, cwd, env: {
-		PI_TOOL_CALLS_DB_PATH: join(dir, "legacy.sqlite"),
+	const cfg = loadConfig({ agentDir, cwd, env: {
+		PI_TOOL_CALLS_DB_PATH: join(dir, "old-env.sqlite"),
 		PI_TOOL_CALLS_TIMEOUT_MS: "4500",
-		PI_TOOL_CALLS_MAX_BYTES: "1234",
-		PI_TOOL_CALLS_MAX_LINES: "77",
-		PI_TOOL_CALLS_INLINE_LINES: "7",
-		PI_TOOL_CALLS_INLINE_BYTES: "100",
-		PI_TOOL_CALLS_MAX_CONTEXT_CHARS: "4096",
-		PI_TOOL_CALLS_MODEL: "legacy/model",
-		PI_TOOL_CALLS_EPHEMERAL_HEADER: '{"x-session-ephemeral":"1","x-legacy":"yes"}',
-		PI_TOOL_CALLS_DELETE_ENABLED: "true",
-		PI_TOOL_CALLS_REPLACE_BASH: "0",
+		PI_TOOL_CALLS_MODEL: "old/model",
+		PI_TOOL_CALLS_DELETE_ENABLED: "false",
 	} });
-	assert.equal(fromLegacyEnv.dbPath, join(dir, "legacy.sqlite"));
-	assert.equal(fromLegacyEnv.timeoutMs, 4500);
-	assert.equal(fromLegacyEnv.maxBytesPerStream, 1234);
-	assert.equal(fromLegacyEnv.maxLinesPerStream, 77);
-	assert.equal(fromLegacyEnv.inlineLineThreshold, 7);
-	assert.equal(fromLegacyEnv.inlineByteThreshold, 100);
-	assert.equal(fromLegacyEnv.maxContextChars, 4096);
-	assert.equal(fromLegacyEnv.ephemeralModel, "legacy/model");
-	assert.deepEqual(fromLegacyEnv.ephemeralHeader, { "x-session-ephemeral": "1", "x-legacy": "yes" });
-	assert.equal(fromLegacyEnv.deleteEnabled, true);
-	assert.equal(fromLegacyEnv.replaceBash, false);
-
-	// New env vars take precedence over their legacy counterparts.
-	const fromNewEnv = loadConfig({ agentDir, cwd, env: {
-		PI_TOOL_CALLS_DB_PATH: join(dir, "legacy.sqlite"),
-		PI_SPOOL_DB_PATH: join(dir, "new.sqlite"),
-		PI_TOOL_CALLS_TIMEOUT_MS: "4500",
-		PI_SPOOL_TIMEOUT_MS: "6000",
-		PI_TOOL_CALLS_MODEL: "legacy/model",
-		PI_SPOOL_MODEL: "new/model",
-	} });
-	assert.equal(fromNewEnv.dbPath, join(dir, "new.sqlite"));
-	assert.equal(fromNewEnv.timeoutMs, 6000);
-	assert.equal(fromNewEnv.ephemeralModel, "new/model");
-});
-
-test("config: legacy default DB path is adopted when no explicit dbPath is configured", (t) => {
-	const dir = withTemp(t);
-	const agentDir = join(dir, "agent");
-	const cwd = join(dir, "project");
-	const newDefault = join(agentDir, "pi-spool", "calls.sqlite");
-	const legacyDefault = join(agentDir, "tool-calls-db", "calls.sqlite");
-	mkdirSync(join(agentDir, "pi-spool"), { recursive: true });
-	mkdirSync(join(agentDir, "tool-calls-db"), { recursive: true });
-	mkdirSync(cwd, { recursive: true });
-	writeFileSync(legacyDefault, "");
-
-	// Nothing configured: keep existing history visible at the legacy default path.
-	assert.equal(loadConfig({ agentDir, cwd, env: {} }).dbPath, legacyDefault);
-
-	// An explicit legacy env/file dbPath still wins.
-	assert.equal(
-		loadConfig({ agentDir, cwd, env: { PI_TOOL_CALLS_DB_PATH: join(dir, "legacy-env.sqlite") } }).dbPath,
-		join(dir, "legacy-env.sqlite"),
-	);
-	writeFileSync(join(agentDir, "tool-calls-db.json"), JSON.stringify({ dbPath: join(dir, "legacy-file.sqlite") }));
-	assert.equal(loadConfig({ agentDir, cwd, env: {} }).dbPath, join(dir, "legacy-file.sqlite"));
-
-	// Explicitly naming the new default path prevents the legacy fallback.
-	assert.equal(
-		loadConfig({ agentDir, cwd, env: { PI_SPOOL_DB_PATH: newDefault } }).dbPath,
-		newDefault,
-	);
-
-	// Once the new default DB exists, prefer it over the legacy default.
-	unlinkSync(join(agentDir, "tool-calls-db.json"));
-	writeFileSync(newDefault, "");
-	assert.equal(loadConfig({ agentDir, cwd, env: {} }).dbPath, newDefault);
-
-	// Explicit new env dbPath overrides both defaults.
-	assert.equal(
-		loadConfig({ agentDir, cwd, env: { PI_SPOOL_DB_PATH: join(dir, "new-env.sqlite") } }).dbPath,
-		join(dir, "new-env.sqlite"),
-	);
+	assert.equal(cfg.dbPath, defaultDbPath);
+	assert.equal(cfg.timeoutMs, 120000);
+	assert.equal(cfg.ephemeralModel, undefined);
+	assert.equal(cfg.deleteEnabled, true);
 });
 
 // ---------------------------------------------------------------------------

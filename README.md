@@ -57,19 +57,9 @@ in an existing Pi session. Use `/spool stats`, `/spool prune [days] [--yes]`, `/
 ## Configuration
 
 Precedence: `PI_SPOOL_*` env > `<cwd>/.pi/pi-spool.json` > `~/.pi/agent/pi-spool.json` > defaults.
-Config keys stay camelCase (see `CONTRACT.md` for all keys). `PI_SPOOL_MODEL` selects an alternative
-model for ephemeral queries if desired.
-
-Backwards compatibility with the previous name (`pi-tool-calls-db`):
-
-- Config files `tool-calls-db.json` (in `<cwd>/.pi/` and `<agentDir>/`) are used when the matching
-  `pi-spool.json` file does not exist.
-- Env vars `PI_TOOL_CALLS_*` are used when the corresponding `PI_SPOOL_*` var is unset, for all
-  supported keys (`DB_PATH`, `TIMEOUT_MS`, `MAX_BYTES`, `MAX_LINES`, `INLINE_LINES`, `INLINE_BYTES`,
-  `MAX_CONTEXT_CHARS`, `MODEL`, `EPHEMERAL_HEADER`, `DELETE_ENABLED`, `REPLACE_BASH`).
-- The default DB path is `~/.pi/agent/pi-spool/calls.sqlite`. The legacy DB
-  `~/.pi/agent/tool-calls-db/calls.sqlite` is adopted automatically only when NO explicit `dbPath` is
-  configured (neither new/legacy env var nor config file) and the new default DB does not exist, so
-  existing call history remains visible. Setting an explicit `dbPath` (`PI_SPOOL_DB_PATH` or `"dbPath"`
-  in `pi-spool.json`) or removing/moving the legacy DB switches to the new location; merely creating a
-  `pi-spool.json` without `dbPath` does not.
+Config keys stay camelCase (see `CONTRACT.md` for all keys); env keys are `PI_SPOOL_DB_PATH`,
+`PI_SPOOL_TIMEOUT_MS`, `PI_SPOOL_MAX_BYTES`, `PI_SPOOL_MAX_LINES`, `PI_SPOOL_INLINE_LINES`,
+`PI_SPOOL_INLINE_BYTES`, `PI_SPOOL_MAX_CONTEXT_CHARS`, `PI_SPOOL_MODEL`,
+`PI_SPOOL_EPHEMERAL_HEADER`, `PI_SPOOL_DELETE_ENABLED`, and `PI_SPOOL_REPLACE_BASH`.
+The default DB path is `<agentDir>/pi-spool/calls.sqlite` (`~/.pi/agent/pi-spool/calls.sqlite`).
+`PI_SPOOL_MODEL` selects an alternative model for ephemeral queries if desired.
