@@ -57,6 +57,9 @@ export const investigateOutputSchema = Type.Object({
 	duplicateReads: Type.Optional(
 		Type.Integer({ description: "Number of repeated read_lines calls skipped because the exact same lines were already read" }),
 	),
+	aborted: Type.Optional(
+		Type.Boolean({ description: "True when the investigation stopped because the abort signal fired" }),
+	),
 });
 
 export interface InvestigateModel {
@@ -116,6 +119,7 @@ const MAX_RANGES_SHOWN = 20;
 const INVESTIGATE_REGEX_BUDGET_MS = 1000;
 const STREAMS = new Set(["stdout", "stderr", "both"]);
 const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
+const BUDGET_EXHAUSTED_SHORT = "read_lines budget exhausted";
 
 interface DegradationFlags {
 	regexFallback?: boolean;
@@ -197,15 +201,16 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return undefined;
 }
 
-function parseToolArgs(raw: unknown): Record<string, unknown> {
+/** Returns undefined when tool arguments cannot be parsed as a JSON object. */
+function parseToolArgs(raw: unknown): Record<string, unknown> | undefined {
 	if (typeof raw === "string") {
 		try {
-			return asRecord(JSON.parse(raw)) ?? {};
+			return asRecord(JSON.parse(raw));
 		} catch {
-			return {};
+			return undefined;
 		}
 	}
-	return asRecord(raw) ?? {};
+	return asRecord(raw);
 }
 
 function isPositiveInt(value: unknown): boolean {
@@ -461,9 +466,11 @@ export async function investigate(
 	let stoppedAtMaxTurns = false;
 	let pendingToolCalls = 0;
 	let tokenLimitHit = false;
+	let aborted = false;
 	let charsUsedAllTurns = 0;
 	/** Canonical read_lines signature -> first turn that executed it. */
 	const executedReads = new Map<string, number>();
+	const usedToolCallIds = new Set<string>();
 	let duplicateReads = 0;
 
 	const record = (text: string, error?: string): void => {
@@ -494,6 +501,12 @@ export async function investigate(
 		turnCharBudget = Math.max(MIN_CHAR_BUDGET, Math.floor(totalCharBudget / maxTurns));
 		tool.description = buildToolDescription(turnCharBudget, maxToolCallsPerTurn, maxLinesPerTurn);
 		for (let turn = 1; turn <= maxTurns; turn++) {
+			if (deps.signal?.aborted) {
+				aborted = true;
+				turns = turn - 1;
+				finalAnswer = accumulatedText;
+				break;
+			}
 			turns = turn;
 			const response = await deps.modelRegistry.streamSimple(
 				model,
@@ -529,14 +542,37 @@ export async function investigate(
 			const text = extractText(response);
 			if (text) accumulatedText = accumulatedText ? `${accumulatedText}\n${text}` : text;
 			const toolCalls = extractToolCalls(response);
+			// Models may emit empty or duplicate toolCallIds; synthesize unique ids so the
+			// assistant toolCall parts and their toolResult responses stay valid.
+			const resolvedIds: string[] = [];
+			for (let i = 0; i < toolCalls.length; i++) {
+				const rawId = typeof toolCalls[i]?.id === "string" ? toolCalls[i].id : "";
+				let id = rawId;
+				if (!id || usedToolCallIds.has(id)) {
+					id = `read_lines_${turn}_${i}`;
+					let suffix = 1;
+					while (usedToolCallIds.has(id)) id = `read_lines_${turn}_${i}_${suffix++}`;
+				}
+				usedToolCallIds.add(id);
+				resolvedIds.push(id);
+			}
+			const assistantContent = Array.isArray(response?.content)
+				? response.content.map((part: any) => {
+					if (part?.type !== "toolCall") return part;
+					const index = toolCalls.indexOf(part);
+					return index >= 0 && resolvedIds[index] !== part.id
+						? { ...part, id: resolvedIds[index] }
+						: part;
+				})
+				: [];
 			messages.push(
 				response?.role === "assistant"
-					? response
-					: { role: "assistant", content: response?.content ?? [], timestamp: Date.now() },
+					? { ...response, content: assistantContent }
+					: { role: "assistant", content: assistantContent, timestamp: Date.now() },
 			);
 
 			if (toolCalls.length === 0) {
-				finalAnswer = text;
+				finalAnswer = text.trim() ? text : accumulatedText;
 				break;
 			}
 
@@ -544,7 +580,7 @@ export async function investigate(
 			if (turn === maxTurns) {
 				pendingToolCalls = toolCalls.length;
 				stoppedAtMaxTurns = true;
-				finalAnswer = text;
+				finalAnswer = text.trim() ? text : accumulatedText;
 				break;
 			}
 
@@ -559,7 +595,19 @@ export async function investigate(
 			let turnToolCallsUsed = 0;
 			const pushToolResult = (toolCallId: string, toolName: string, content: string, isError: boolean): void => {
 				const remaining = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
-				const bounded = content.length > remaining ? content.slice(0, remaining) : content;
+				let bounded = content.length <= remaining ? content : "";
+				if (!bounded) {
+					// Prefer a readable whole-word prefix; never push an empty or half-word stub.
+					const clipped = content.slice(0, remaining);
+					const clean = clipped.replace(/\s+\S*$/, "").trim();
+					const wholeWord =
+						clean.length >= 4 && clipped.startsWith(clean) && /\s/.test(content[clean.length] ?? "");
+					const fallbacks = isError
+						? [BUDGET_EXHAUSTED_SHORT, "budget exhausted", "exhausted", "error"]
+						: ["read_lines returned no lines", "no lines", "empty"];
+					bounded = wholeWord ? clean : (fallbacks.find((s) => s.length <= remaining) ?? "");
+				}
+				if (!bounded) return;
 				messages.push({
 					role: "toolResult",
 					toolCallId,
@@ -572,9 +620,10 @@ export async function investigate(
 				charsUsedAllTurns += bounded.length + 1;
 			};
 
-			for (const tc of toolCalls) {
+			for (let i = 0; i < toolCalls.length; i++) {
+				const tc = toolCalls[i];
 				turnToolCallsUsed++;
-				const toolCallId = tc?.id ?? "";
+				const toolCallId = resolvedIds[i];
 				const toolName = typeof tc?.name === "string" ? tc.name : "";
 				const remainingChars = Math.max(0, currentTurnCharBudget - turnCharsUsed - 1);
 				if (
@@ -585,12 +634,13 @@ export async function investigate(
 					const detail =
 						`${BUDGET_EXHAUSTED_TEXT} (max ${maxToolCallsPerTurn} tool calls, ` +
 						`${maxLinesPerTurn} lines, ${currentTurnCharBudget} chars remaining this turn)`;
-					pushToolResult(
-						toolCallId,
-						toolName,
-						clipEphemeral(remainingChars >= detail.length ? detail : BUDGET_EXHAUSTED_TEXT, 512),
-						true,
-					);
+					const body =
+						remainingChars >= detail.length ? detail
+							: remainingChars >= BUDGET_EXHAUSTED_TEXT.length ? BUDGET_EXHAUSTED_TEXT
+								: remainingChars >= BUDGET_EXHAUSTED_SHORT.length ? BUDGET_EXHAUSTED_SHORT
+									: remainingChars >= "budget exhausted".length ? "budget exhausted"
+										: BUDGET_EXHAUSTED_TEXT;
+					pushToolResult(toolCallId, toolName, body, true);
 					continue;
 				}
 				if (toolName !== "read_lines") {
@@ -603,6 +653,15 @@ export async function investigate(
 					continue;
 				}
 				const params = parseToolArgs(tc?.arguments);
+				if (!params) {
+					pushToolResult(
+						toolCallId,
+						toolName,
+						clipEphemeral("Invalid read_lines JSON arguments; expected a JSON object", 512),
+						true,
+					);
+					continue;
+				}
 				const startLine = params.start_line;
 				const endLine = params.end_line;
 				// Initial stream/pattern/regex are defaults for the ephemeral model, not hard
@@ -667,7 +726,7 @@ export async function investigate(
 					typeof pattern === "string" && pattern !== "" && regex !== false;
 				const scanBudget = runsRegex ? createRegexBudget(Math.max(1, remainingRegexMs)) : undefined;
 				const started = Date.now();
-				let lineResult: LineQueryResult;
+				let lineResult: LineQueryResult | undefined;
 				try {
 					lineResult = deps.db.getLines(call.id, {
 						stream: stream as "stdout" | "stderr" | "both" | undefined,
@@ -678,10 +737,19 @@ export async function investigate(
 						limit,
 						...(scanBudget ? { regex_budget: scanBudget } : {}),
 					});
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					pushToolResult(
+						toolCallId,
+						toolName,
+						clipEphemeral(`read_lines failed: ${message}`, 512),
+						true,
+					);
+					continue;
 				} finally {
 					if (scanBudget) remainingRegexMs = Math.max(0, remainingRegexMs - (Date.now() - started));
 				}
-				executedReads.set(signature, turn);
+				if (!lineResult) continue;
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
 					budgetExceeded: lineResult.budgetExceeded,
@@ -733,6 +801,9 @@ export async function investigate(
 					finalResult = clipEphemeral([correctedHeader, deliveredBody].filter(Boolean).join("\n"), available);
 				}
 				pushToolResult(toolCallId, toolName, finalResult, false);
+				// Only a fully delivered read is deduplicated: a char-clipped read must remain
+				// retryable so the model can page through omitted lines.
+				if (!deliveredClipped && deliveredOmitted === 0) executedReads.set(signature, turn);
 				turnLinesUsed += deliveredShown.length;
 				linesProvided += deliveredShown.length;
 				linesOmittedByCharBudget += deliveredOmitted;
@@ -765,6 +836,7 @@ export async function investigate(
 		);
 	}
 	if (tokenLimitHit) disclosure.push("stopped at token limit");
+	if (aborted) disclosure.push("aborted");
 	if (rangesOmitted > 0) disclosure.push(`+${rangesOmitted} more ranges`);
 	if (duplicateReads > 0) disclosure.push(`${duplicateReads} duplicate reads skipped`);
 	const suffix = disclosure.length > 0 ? `; ${disclosure.join("; ")}` : "";
@@ -776,6 +848,7 @@ export async function investigate(
 		...(linesOmittedByCharBudget > 0 ? { linesOmittedByCharBudget } : {}),
 		...(lineTextClipped ? { lineTextClipped: true } : {}),
 		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
+		...(aborted ? { aborted: true } : {}),
 		...(pendingToolCalls > 0 ? { pendingToolCalls } : {}),
 		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),
 		...(rangesOmitted > 0 ? { rangesOmitted } : {}),

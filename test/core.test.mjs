@@ -163,6 +163,26 @@ test("config: malformed JSON, unknown keys, and bad env values are ignored", (t)
 	assert.equal("unknownKey" in cfg, false);
 });
 
+test("config: non-positive timeoutMs is invalid and falls back to the default", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+	assert.equal(loadConfig({ agentDir, cwd, env: { PI_SPOOL_TIMEOUT_MS: "0" } }).timeoutMs, 120000);
+	assert.equal(loadConfig({ agentDir, cwd, env: { PI_SPOOL_TIMEOUT_MS: "-5" } }).timeoutMs, 120000);
+	writeFileSync(join(cwd, ".pi", "pi-spool.json"), JSON.stringify({ timeoutMs: 0 }));
+	assert.equal(loadConfig({ agentDir, cwd, env: {} }).timeoutMs, 120000);
+	writeFileSync(join(cwd, ".pi", "pi-spool.json"), JSON.stringify({ timeoutMs: -100 }));
+	assert.equal(loadConfig({ agentDir, cwd, env: {} }).timeoutMs, 120000);
+
+	// Valid values still take precedence, and large finite timeouts are preserved for runner clamping.
+	writeFileSync(join(cwd, ".pi", "pi-spool.json"), JSON.stringify({ timeoutMs: 5000 }));
+	assert.equal(loadConfig({ agentDir, cwd, env: { PI_SPOOL_TIMEOUT_MS: "0" } }).timeoutMs, 5000);
+	assert.equal(loadConfig({ agentDir, cwd, env: { PI_SPOOL_TIMEOUT_MS: "99999999999" } }).timeoutMs, 99999999999);
+});
+
 test("config: ephemeralHeader always forces x-session-ephemeral: 1", (t) => {
 	const dir = withTemp(t);
 	const agentDir = join(dir, "agent");
@@ -966,6 +986,71 @@ test("db: malformed before cutoffs throw and delete nothing", (t) => {
 	assert.equal(database.stats().calls, 3);
 	assert.equal(database.stats().lines, 1);
 	assert.equal(database.getCall(ids[0]).id, ids[0]);
+});
+
+test("db: previewDelete and deleteCalls count many calls without N+1 line COUNT queries", (t) => {
+	const { database } = newDB(t);
+	const callCount = 200;
+	const linesPerCall = 10;
+	for (let c = 0; c < callCount; c++) {
+		const id = `20260101_000000_${String(c).padStart(3, "0")}_${String(c).padStart(8, "0")}`;
+		database.createCall(callRec(id, {
+			pi_session_id: "old-session",
+			started_at: new Date(Date.UTC(2026, 0, 1, 0, 0, c)).toISOString(),
+		}));
+		database.appendLines(id, Array.from({ length: linesPerCall }, (_, i) => ({
+			seq: i + 1,
+			stream: "stdout",
+			line_no: i + 1,
+			text: `call${c} line${i}`,
+		})));
+	}
+	const currentId = generateCallId();
+	database.createCall(callRec(currentId, {
+		pi_session_id: "current-session",
+		started_at: "2026-01-02T00:00:00.000Z",
+	}));
+	database.appendLines(currentId, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "keep" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "keep" },
+		{ seq: 3, stream: "stdout", line_no: 3, text: "keep" },
+	]);
+
+	const realPrepare = database.db.prepare.bind(database.db);
+	let perCallCounts = 0;
+	database.db.prepare = (sql, ...args) => {
+		const stmt = realPrepare(sql, ...args);
+		if (/FROM lines WHERE call_id = \?/i.test(String(sql))) {
+			const realGet = stmt.get.bind(stmt);
+			stmt.get = (...getArgs) => {
+				perCallCounts++;
+				return realGet(...getArgs);
+			};
+		}
+		return stmt;
+	};
+	const selection = { older_than_days: 0, current_session_id: "current-session" };
+	try {
+		assert.deepEqual(database.previewDelete(selection), {
+			deleted_calls: callCount,
+			deleted_lines: callCount * linesPerCall,
+		});
+		assert.equal(perCallCounts, 0, "selection counting must not issue one COUNT per call");
+		const started = Date.now();
+		const deleted = database.deleteCalls({ ...selection, confirm: true });
+		const elapsed = Date.now() - started;
+		assert.deepEqual(deleted, {
+			deleted_calls: callCount,
+			deleted_lines: callCount * linesPerCall,
+		});
+		assert.ok(elapsed < 1000, `multi-call delete took ${elapsed}ms`);
+		assert.equal(perCallCounts, 0);
+		assert.equal(database.stats().calls, 1);
+		assert.equal(database.stats().lines, 3);
+		assert.equal(database.getCall(currentId).id, currentId);
+	} finally {
+		database.db.prepare = realPrepare;
+	}
 });
 
 test("db: getLines SQL pushdown parity across all filters", (t) => {
@@ -1940,6 +2025,97 @@ test("db: getLines reports scanCapped under a low output_max_lines scan cap with
 	assert.deepEqual(complete.lines.map((l) => l.line_no), [9]);
 });
 
+test("db: getLines tail + pattern scans 20k matches without N+1 hydration or unbounded buffering", (t) => {
+	const { database } = newDB(t);
+	const { createRegexBudget } = dbMod;
+	const id = "20260110_100000_000_big_tail";
+	database.createCall(callRec(id));
+	const total = 20000;
+	database.appendLines(id, Array.from({ length: total }, (_, i) => ({
+		seq: i + 1,
+		stream: "stdout",
+		line_no: i + 1,
+		text: `NEEDLE line ${i}`,
+	})));
+
+	// Detect the old per-match `SELECT * FROM lines WHERE id = ?` hydration (N+1).
+	const realPrepare = database.db.prepare.bind(database.db);
+	let hydrations = 0;
+	database.db.prepare = (sql, ...args) => {
+		const stmt = realPrepare(sql, ...args);
+		if (/^SELECT \* FROM lines WHERE id = \?$/i.test(String(sql).trim())) {
+			const realGet = stmt.get.bind(stmt);
+			stmt.get = (...getArgs) => {
+				hydrations++;
+				return realGet(...getArgs);
+			};
+		}
+		return stmt;
+	};
+	try {
+		const tailFilter = { pattern: "NEEDLE", tail: 5, regex_budget: createRegexBudget(10000) };
+		database.getLines(id, tailFilter); // warm up statement cache before timing
+		hydrations = 0;
+		const started = Date.now();
+		const result = database.getLines(id, tailFilter);
+		const tailMs = Date.now() - started;
+		assert.equal(hydrations, 0, "tail+pattern must not hydrate each match separately");
+		assert.equal(result.matched_count, total);
+		assert.equal(result.total_lines, total);
+		assert.equal(result.truncated, true);
+		assert.equal(result.scanCapped, false);
+		assert.equal(result.budgetExceeded, false);
+		assert.deepEqual(result.lines.map((l) => l.line_no), [19996, 19997, 19998, 19999, 20000]);
+		assert.deepEqual(result.lines.map((l) => l.text), [
+			"NEEDLE line 19995", "NEEDLE line 19996", "NEEDLE line 19997",
+			"NEEDLE line 19998", "NEEDLE line 19999",
+		]);
+
+		// Bound runtime relative to one lightweight scan of the same rows, so the assertion
+		// catches N+1 hydration without being sensitive to machine speed or parallel test load.
+		const baseStart = Date.now();
+		let scanned = 0;
+		for (const _row of database.db.prepare(
+			"SELECT id, seq, stream, line_no, text FROM lines WHERE call_id = ? ORDER BY seq ASC, id ASC",
+		).iterate(id)) scanned++;
+		const baselineMs = Date.now() - baseStart;
+		assert.equal(scanned, total);
+		assert.ok(
+			tailMs <= Math.max(60, baselineMs * 2 + 40),
+			`20k tail+pattern scan took ${tailMs}ms (lightweight baseline ${baselineMs}ms)`,
+		);
+
+		// Ring buffer + offset/tail/limit and non-tail early stop preserve exact semantics.
+		const paged = database.getLines(id, {
+			pattern: "NEEDLE", offset: 100, tail: 4, limit: 2,
+			regex_budget: createRegexBudget(10000),
+		});
+		assert.equal(paged.matched_count, total);
+		assert.deepEqual(paged.lines.map((l) => l.line_no), [19997, 19998]);
+		assert.equal(paged.truncated, true);
+
+		const early = database.getLines(id, {
+			pattern: "NEEDLE", offset: 2, limit: 3,
+			regex_budget: createRegexBudget(10000),
+		});
+		assert.equal(early.matched_count, 6, "stops at offset + limit + 1 matches");
+		assert.deepEqual(early.lines.map((l) => l.line_no), [3, 4, 5]);
+		assert.equal(early.truncated, true);
+
+		// Alternation disables the SQL requiredLiteral prefilter; all 20k rows are matched in JS.
+		const fullScan = database.getLines(id, {
+			pattern: "NEEDLE|NOPE", tail: 3,
+			regex_budget: createRegexBudget(10000),
+		});
+		assert.equal(fullScan.matched_count, total);
+		assert.deepEqual(fullScan.lines.map((l) => l.line_no), [19998, 19999, 20000]);
+		assert.equal(fullScan.scanCapped, false);
+		assert.equal(hydrations, 0);
+	} finally {
+		database.db.prepare = realPrepare;
+	}
+});
+
 test("db: hex/unicode escapes are screened and prefiltered without false negatives", (t) => {
 	const { database } = newDB(t);
 	const { createRegexBudget, makePatternMatcher } = dbMod;
@@ -2187,6 +2363,37 @@ test("runner: timeout kills the whole process group (pipeline)", async (t) => {
 	assert.equal(call.timed_out, 1);
 	assert.equal(call.killed, 1);
 	assert.equal(call.expected_ec_matched, 0);
+});
+
+test("runner: clamps overflowing and non-positive timeouts instead of overflowing setTimeout", async (t) => {
+	const { database, dir } = newDB(t);
+	const warnings = [];
+	const onWarning = (warning) => {
+		if (warning?.name === "TimeoutOverflowWarning") warnings.push(warning);
+	};
+	process.on("warning", onWarning);
+	try {
+		const huge = await runCommand(runOpts(database, dir, {
+			command: "echo still-alive",
+			timeoutMs: 99999999999,
+		}));
+		assert.equal(huge.actualEc, 0);
+		assert.equal(huge.timedOut, false);
+		assert.equal(huge.killed, false);
+		assert.deepEqual(warnings, [], "huge timeout must not trigger TimeoutOverflowWarning");
+
+		const zero = await runCommand(runOpts(database, dir, {
+			command: "sleep 30",
+			timeoutMs: 0,
+		}));
+		assert.equal(zero.timedOut, true, "timeoutMs: 0 must not disable the timeout");
+		assert.equal(zero.killed, true);
+		assert.ok([143, 137].includes(zero.actualEc), `unexpected EC ${zero.actualEc}`);
+		assert.ok(zero.durationMs < 3000, `clamped 1ms timeout took too long: ${zero.durationMs}ms`);
+		assert.equal(database.getCall(zero.id).timed_out, 1);
+	} finally {
+		process.off("warning", onWarning);
+	}
 });
 
 test("runner: SIGKILL escalation after 2s when SIGTERM is ignored", async (t) => {

@@ -43,6 +43,12 @@ function parseNumber(value: unknown): number | undefined {
 	return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
+/** Timeout must be strictly positive; 0 or negative would disable or invert the kill timer. */
+function parsePositiveNumber(value: unknown): number | undefined {
+	const n = parseNumber(value);
+	return n !== undefined && n > 0 ? n : undefined;
+}
+
 function parseBoolean(value: unknown): boolean | undefined {
 	if (typeof value === "boolean") return value;
 	if (typeof value !== "string") return undefined;
@@ -107,7 +113,7 @@ function applyFile(config: ToolCallsConfig, path: string): void {
 	const header = parseHeader(raw.ephemeralHeader);
 	if (header !== undefined) config.ephemeralHeader = header;
 	for (const key of NUMBER_KEYS) {
-		const n = parseNumber(raw[key]);
+		const n = key === "timeoutMs" ? parsePositiveNumber(raw[key]) : parseNumber(raw[key]);
 		if (n !== undefined) config[key] = n;
 	}
 	for (const key of BOOLEAN_KEYS) {
@@ -120,7 +126,7 @@ function applyFile(config: ToolCallsConfig, path: string): void {
 function applyEnv(config: ToolCallsConfig, env: NodeJS.ProcessEnv): void {
 	const dbPath = parseString(env.PI_SPOOL_DB_PATH);
 	if (dbPath !== undefined) config.dbPath = dbPath;
-	const timeoutMs = parseNumber(env.PI_SPOOL_TIMEOUT_MS);
+	const timeoutMs = parsePositiveNumber(env.PI_SPOOL_TIMEOUT_MS);
 	if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
 	const maxBytes = parseNumber(env.PI_SPOOL_MAX_BYTES);
 	if (maxBytes !== undefined) config.maxBytesPerStream = maxBytes;

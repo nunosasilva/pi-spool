@@ -113,6 +113,8 @@ export interface QueryLlmResult {
 	budgetExceeded?: boolean;
 	/** True when input was truncated before matching. */
 	inputTruncated?: boolean;
+	/** True when the model stopped at its token limit. */
+	tokenLimitHit?: boolean;
 }
 
 /** Concise, accurate statement of which lines reached the ephemeral model and why. */
@@ -126,6 +128,7 @@ export function buildSelectionNote(opts: {
 	regexFallback?: boolean;
 	budgetExceeded?: boolean;
 	inputTruncated?: boolean;
+	tokenLimitHit?: boolean;
 }): string {
 	const { selectedLines, matchedCount, totalLines, callTruncated, filtered, charClipped = false } = opts;
 	let note: string;
@@ -145,6 +148,7 @@ export function buildSelectionNote(opts: {
 	if (opts.regexFallback) note += "; invalid regex treated as literal substring";
 	if (opts.budgetExceeded) note += "; regex budget exceeded — partial results";
 	if (opts.inputTruncated) note += "; input truncated";
+	if (opts.tokenLimitHit) note += "; stopped at token limit";
 	return note;
 }
 
@@ -299,10 +303,10 @@ export async function queryLlm(
 		...(lineResult.budgetExceeded ? { budgetExceeded: true } : {}),
 		...(lineResult.inputTruncated ? { inputTruncated: true } : {}),
 	};
-	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, ctx.model?.contextWindow));
+	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, model.contextWindow));
 	const selected = window.lines;
 	const filtered = Boolean(pattern || (stream && stream !== "both"));
-	const selectionNote = buildSelectionNote({
+	let selectionNote = buildSelectionNote({
 		selectedLines: selected.length,
 		matchedCount: lineResult.matched_count,
 		totalLines: lineResult.total_lines,
@@ -368,12 +372,12 @@ export async function queryLlm(
 		throw err;
 	}
 
-	const text = extractText(response);
+	const rawText = extractText(response);
 	const stopReason = response?.stopReason;
 	const isErrorStop =
 		stopReason === "error" ||
 		stopReason === "aborted" ||
-		(stopReason !== undefined && stopReason !== "stop" && stopReason !== "length" && text.length === 0);
+		(stopReason !== undefined && stopReason !== "stop" && stopReason !== "length" && rawText.length === 0);
 	if (isErrorStop || response?.errorMessage) {
 		const detail =
 			response?.errorMessage ||
@@ -383,6 +387,11 @@ export async function queryLlm(
 		record("", detail);
 		throw new Error(`ephemeral LLM query failed: ${detail}`);
 	}
+	const tokenLimitHit = stopReason === "length";
+	if (tokenLimitHit) selectionNote += "; stopped at token limit";
+	const text = tokenLimitHit
+		? `${rawText.trimEnd() || "(empty answer)"}; stopped at token limit`
+		: rawText;
 	// Persist the audit row before telemetry so a throwing appendUsage can never lose it.
 	record(text, response?.errorMessage);
 	const usage = response?.usage;
@@ -401,5 +410,13 @@ export async function queryLlm(
 			// Telemetry must never break an ephemeral answer.
 		}
 	}
-	return { text, linesProvided: selected.length, model: modelLabel, selectionNote, usage, ...flags };
+	return {
+		text,
+		linesProvided: selected.length,
+		model: modelLabel,
+		selectionNote,
+		usage,
+		...flags,
+		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
+	};
 }

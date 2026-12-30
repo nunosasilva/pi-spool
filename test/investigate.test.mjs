@@ -188,6 +188,7 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 		"stoppedAtMaxTurns",
 		"rangesOmitted",
 		"duplicateReads",
+		"aborted",
 	]) {
 		assert.ok(props[key], `missing optional schema field ${key}`);
 	}
@@ -1468,6 +1469,347 @@ test("deduplication uses the clamped effective limit so distinct raw limits cann
 		assert.equal(ephemeralQueries(db)[0].lines_provided, 5);
 		assert.match(result.text, /Done\.; 1 duplicate reads skipped/);
 	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("char-clipped read_lines results are not deduplicated so the model can retry the same range", async () => {
+	const stdoutTexts = Array.from({ length: 60 }, (_, i) => `row ${i + 1} ${"x".repeat(60)}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{ content: [toolBlock("c1", "read_lines", { limit: 60 })] },
+			{ content: [toolBlock("c2", "read_lines", { limit: 60 })] },
+			{ content: [textBlock("Paged through the rest.")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 400 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Read all rows" },
+		);
+		assert.equal(filters.length, 2, "retry of a char-truncated read must reach db.getLines again");
+		const reads = ["c1", "c2"].map((id, i) =>
+			registry.calls[i + 1].messagesSnapshot.find((m) => m.toolCallId === id),
+		);
+		for (const r of reads) {
+			assert.equal(r.isError, false);
+			assert.match(r.content[0].text, /lines omitted by char budget/);
+			assert.doesNotMatch(r.content[0].text, /Already read these exact lines/);
+		}
+		assert.equal(result.details.duplicateReads, undefined);
+		const deliveredTotal = reads.reduce(
+			(sum, r) => sum + r.content[0].text.split("\n").filter((l) => /^\[stdout:\d+\] /.test(l)).length,
+			0,
+		);
+		assert.equal(result.structuredContent.lines_provided, deliveredTotal);
+		assert.ok(result.details.linesOmittedByCharBudget > 0);
+		assert.equal(result.text, "Paged through the rest.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("malformed read_lines JSON arguments produce an isError toolResult instead of a silent default read", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2"], []);
+	const filters = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		filters.push(filter);
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("bad1", "read_lines", "{not json"),
+					toolBlock("bad2", "read_lines", "[1, 2, 3]"),
+				],
+			},
+			{ content: [textBlock("Recovered without reading.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Check arguments" },
+		);
+		assert.equal(filters.length, 0, "malformed arguments must never trigger a default db.getLines read");
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 2);
+		for (const r of results) {
+			assert.equal(r.isError, true);
+			assert.match(r.content[0].text, /^Invalid read_lines JSON arguments/);
+		}
+		assert.equal(result.structuredContent.lines_provided, 0);
+		assert.equal(result.text, "Recovered without reading.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("accumulated answer text is preserved when ending on a tool-call-only turn", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2"], []);
+	try {
+		const maxTurnsRegistry = makeRegistry([
+			{
+				content: [
+					textBlock("Partial finding from turn 1"),
+					toolBlock("t1", "read_lines", { start_line: 1, limit: 1 }),
+				],
+			},
+			{ content: [toolBlock("t2", "read_lines", { start_line: 2, limit: 1 })] },
+		]);
+		const capped = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: maxTurnsRegistry.defaultModel,
+				modelRegistry: maxTurnsRegistry,
+			},
+			{ call, question: "Explain", maxTurns: 2 },
+		);
+		assert.equal(capped.text, "Partial finding from turn 1; stopped at max turns (2) with 1 pending tool calls");
+		assert.equal(capped.structuredContent.answer, capped.text);
+		assert.equal(ephemeralQueries(db)[0].response_chars, capped.text.length);
+
+		const noToolCallsRegistry = makeRegistry([
+			{
+				content: [
+					textBlock("Earlier explanation"),
+					toolBlock("t1", "read_lines", { start_line: 1, limit: 1 }),
+				],
+			},
+			{ content: [] },
+		]);
+		const emptyFinal = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: noToolCallsRegistry.defaultModel,
+				modelRegistry: noToolCallsRegistry,
+			},
+			{ call, question: "Explain", maxTurns: 2 },
+		);
+		assert.equal(emptyFinal.text, "Earlier explanation");
+		assert.equal(emptyFinal.structuredContent.answer, "Earlier explanation");
+		assert.equal(emptyFinal.details.stoppedAtMaxTurns, undefined);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("abort signal stops the loop before issuing a streamSimple turn and discloses ; aborted", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2"], []);
+	try {
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const preRegistry = makeRegistry([{ content: [textBlock("should not happen")] }]);
+		const preResult = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: preRegistry.defaultModel,
+				modelRegistry: preRegistry,
+				signal: preAborted.signal,
+			},
+			{ call, question: "Explain" },
+		);
+		assert.equal(preRegistry.calls.length, 0, "no model request after pre-abort");
+		assert.equal(preResult.text, "(no final answer); aborted");
+		assert.equal(preResult.details.aborted, true);
+		assert.equal(preResult.structuredContent.aborted, true);
+		assert.equal(preResult.details.turns, 0);
+
+		const midController = new AbortController();
+		const midRegistry = makeRegistry([
+			{
+				onResult: () => midController.abort(),
+				content: [textBlock("Partial turn 1"), toolBlock("t1", "read_lines", { limit: 1 })],
+			},
+		]);
+		const midResult = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: midRegistry.defaultModel,
+				modelRegistry: midRegistry,
+				signal: midController.signal,
+			},
+			{ call, question: "Explain" },
+		);
+		assert.equal(midRegistry.calls.length, 1, "abort must prevent the next turn's streamSimple");
+		assert.equal(midResult.text, "Partial turn 1; aborted");
+		assert.equal(midResult.details.aborted, true);
+		assert.equal(midResult.details.turns, 1);
+		assert.equal(midResult.structuredContent.aborted, true);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("empty and duplicate toolCallIds are synthesized so toolCall and toolResult ids match", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2", "line 3", "line 4"], []);
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("", "read_lines", { start_line: 1, limit: 1 }),
+					toolBlock("dup", "read_lines", { start_line: 2, limit: 1 }),
+					toolBlock("dup", "read_lines", { start_line: 3, limit: 1 }),
+					toolBlock("read_lines_1_0", "read_lines", { start_line: 4, limit: 1 }),
+				],
+			},
+			{ content: [textBlock("Done.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Read rows" },
+		);
+		const turn2 = registry.calls[1].messagesSnapshot;
+		const turn1 = turn2[1];
+		const toolResults = turn2.filter((m) => m.role === "toolResult");
+		const expectedIds = ["read_lines_1_0", "dup", "read_lines_1_2", "read_lines_1_3"];
+		assert.deepEqual(toolResults.map((m) => m.toolCallId), expectedIds);
+		assert.deepEqual(
+			turn1.content.filter((part) => part.type === "toolCall").map((part) => part.id),
+			expectedIds,
+			"assistant toolCall ids must match their toolResult ids",
+		);
+		assert.equal(new Set(expectedIds).size, expectedIds.length);
+		assert.equal(result.structuredContent.lines_provided, 4);
+		assert.equal(result.text, "Done.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("a db.getLines error mid-loop becomes an isError toolResult without losing prior reads", async () => {
+	const { db, dir, call } = setupDb(["line 1", "line 2", "line 3"], []);
+	const calls = [];
+	const rawGetLines = db.getLines.bind(db);
+	db.getLines = (id, filter) => {
+		calls.push(filter);
+		if (calls.length === 2) throw new Error("SQLITE_IOERR: disk error");
+		return rawGetLines(id, filter);
+	};
+	try {
+		const registry = makeRegistry([
+			{
+				content: [
+					toolBlock("ok1", "read_lines", { start_line: 1, limit: 1 }),
+					toolBlock("fail1", "read_lines", { start_line: 2, limit: 1 }),
+					toolBlock("ok2", "read_lines", { start_line: 3, limit: 1 }),
+				],
+			},
+			{ content: [textBlock("Recovered with two lines.")] },
+		]);
+		const result = await investigate(
+			{ db, config: makeConfig(), boundContext, model: registry.defaultModel, modelRegistry: registry },
+			{ call, question: "Read rows" },
+		);
+		assert.equal(calls.length, 3);
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 3);
+		assert.equal(results[0].isError, false);
+		assert.match(results[0].content[0].text, /\[stdout:1\] line 1/);
+		assert.equal(results[1].isError, true);
+		assert.match(results[1].content[0].text, /SQLITE_IOERR: disk error/);
+		assert.equal(results[2].isError, false);
+		assert.match(results[2].content[0].text, /\[stdout:3\] line 3/);
+		assert.equal(result.structuredContent.lines_provided, 2);
+		assert.deepEqual(result.structuredContent.ranges_shown, ["stdout:1-1", "stdout:3-3"]);
+		assert.equal(result.text, "Recovered with two lines.");
+		const rows = ephemeralQueries(db);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].error, null);
+		assert.equal(rows[0].lines_provided, 2);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("budget-exhausted tool results always carry a readable body or are omitted", async () => {
+	const { db, dir, call } = setupDb(Array.from({ length: 50 }, (_, i) => `row ${i + 1} ${"x".repeat(60)}`), []);
+	try {
+		const registry = makeRegistry([
+			{
+				content: Array.from({ length: 8 }, (_, i) =>
+					toolBlock(`b${i}`, "read_lines", { start_line: 1, limit: 10 }),
+				),
+			},
+			{ content: [textBlock("Done.")] },
+		]);
+		await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 256 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Tight budget" },
+		);
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.ok(results.length > 0);
+		assert.ok(results.some((r) => r.isError), "later calls exceed the turn char budget");
+		for (const r of results) {
+			const body = r.content[0].text;
+			assert.ok(body.trim().length > 0, "never push an empty toolResult");
+			assert.ok(!/^read_lines budget e$/.test(body), `no half-word truncation: ${JSON.stringify(body)}`);
+			if (r.isError) assert.ok(/budget|exhausted|error/i.test(body), `readable error body: ${JSON.stringify(body)}`);
+		}
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("throwing recordEphemeralQuery and appendUsage on the success path cannot lose the answer", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	const originalRecord = db.recordEphemeralQuery.bind(db);
+	db.recordEphemeralQuery = () => {
+		throw new Error("telemetry DB unavailable");
+	};
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Answer despite telemetry failure.")] }]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+				appendUsage: () => {
+					throw new Error("usage sink unavailable");
+				},
+			},
+			{ call, question: "Explain" },
+		);
+		assert.equal(result.text, "Answer despite telemetry failure.");
+		assert.equal(result.structuredContent.answer, "Answer despite telemetry failure.");
+		assert.equal(result.details.turns, 1);
+	} finally {
+		db.recordEphemeralQuery = originalRecord;
 		db.close();
 		cleanupDir(dir);
 	}

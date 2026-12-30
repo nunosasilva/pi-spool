@@ -811,3 +811,87 @@ test("queryLlm prompt metadata renders the full expected_ec_spec, not the legacy
 	assert.doesNotMatch(contents[0], /\(expected 0\)/);
 	assert.doesNotMatch(contents[1], /\(expected 0\)/);
 });
+
+test("queryLlm bounds the prompt by the resolved ephemeral model's contextWindow, not the main model's", async () => {
+	const storedLines = Array.from({ length: 200 }, (_, i) =>
+		line(i + 1, "stdout", i + 1, `row ${i + 1} ${"x".repeat(80)}`),
+	);
+	const db = {
+		getLines: () => ({ lines: storedLines, matched_count: 200, total_lines: 200, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	const promptFor = async (mainWindow, ephemeralWindow) => {
+		let content;
+		let usedModel;
+		const ephemeral = { provider: "local", id: "tiny-ephemeral", contextWindow: ephemeralWindow };
+		const ctx = {
+			model: { provider: "local", id: "huge-main", contextWindow: mainWindow },
+			modelRegistry: {
+				find: (provider, id) => (provider === "local" && id === "tiny-ephemeral" ? ephemeral : undefined),
+				complete: async (model, context) => {
+					usedModel = model;
+					content = context.messages[0].content;
+					return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+				},
+			},
+		};
+		const answer = await queryLlm(ctx, db, {
+			call: makeCall(),
+			question: "Summarize",
+			config: makeConfig({ ephemeralModel: "local/tiny-ephemeral" }),
+		});
+		assert.equal(usedModel, ephemeral);
+		assert.equal(answer.model, "local/tiny-ephemeral");
+		const body = content.split("--- output ---\n")[1].split("\n--- end output ---")[0];
+		return body;
+	};
+	// Main model has 1M context, but the routed ephemeral model has only 512 -> 640 char cap.
+	const tinyEphemeral = await promptFor(1_000_000, 512);
+	assert.ok(tinyEphemeral.length <= 640, `ephemeral body too large: ${tinyEphemeral.length}`);
+	assert.ok(tinyEphemeral.length > 0);
+	// The reverse must also hold: a huge routed model is not capped by a tiny main model.
+	const roomyEphemeral = await promptFor(512, 1_000_000);
+	assert.ok(roomyEphemeral.length > 640, "main model's contextWindow must not cap the routed ephemeral model");
+	assert.ok(roomyEphemeral.length < 16000, "config llmInputChars still bounds the prompt");
+});
+
+test("queryLlm discloses stopped at token limit on empty and partial answers without failing", async () => {
+	const queryRecords = [];
+	const ctxFor = (response) => ({
+		model: { provider: "local", id: "active-model" },
+		modelRegistry: { find: () => undefined, complete: async () => response },
+	});
+	const db = {
+		getLines: () => ({ lines: [line(1, "stdout", 1, "only line")], matched_count: 1, total_lines: 1, truncated: false }),
+		recordEphemeralQuery: (row) => queryRecords.push(row),
+	};
+	const empty = await queryLlm(
+		ctxFor({ content: [{ type: "text", text: "" }], stopReason: "length" }),
+		db,
+		{ call: makeCall(), question: "Summarize", config: makeConfig() },
+	);
+	assert.equal(empty.tokenLimitHit, true);
+	assert.match(empty.text, /; stopped at token limit$/);
+	assert.match(empty.selectionNote, /; stopped at token limit$/);
+	assert.equal(queryRecords.length, 1);
+	assert.equal(queryRecords[0].error, undefined);
+	assert.equal(queryRecords[0].response_chars, empty.text.length);
+
+	const partial = await queryLlm(
+		ctxFor({ content: [{ type: "text", text: "Partial answer" }], stopReason: "length" }),
+		db,
+		{ call: makeCall(), question: "Summarize", config: makeConfig() },
+	);
+	assert.equal(partial.tokenLimitHit, true);
+	assert.equal(partial.text, "Partial answer; stopped at token limit");
+	assert.match(partial.selectionNote, /; stopped at token limit$/);
+
+	const clean = await queryLlm(
+		ctxFor({ content: [{ type: "text", text: "Full answer" }], stopReason: "stop" }),
+		db,
+		{ call: makeCall(), question: "Summarize", config: makeConfig() },
+	);
+	assert.equal(clean.tokenLimitHit, undefined);
+	assert.equal(clean.text, "Full answer");
+	assert.equal(clean.selectionNote.includes("stopped at token limit"), false);
+});

@@ -385,16 +385,16 @@ export class ToolCallsDB {
 			| CallRecord
 			| undefined;
 		if (exact) return exact;
+		// LIMIT 2 is enough to detect ambiguity without materializing every matching call row.
 		const matches = this.db
-			.prepare("SELECT * FROM calls WHERE id LIKE ? ESCAPE '\\' ORDER BY id ASC")
+			.prepare("SELECT * FROM calls WHERE id LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 2")
 			.all(`${escapeLike(idOrPrefix)}%`) as CallRecord[];
 		if (matches.length === 0) return undefined;
 		if (matches.length > 1) {
 			throw new Error(
-				`Ambiguous call ID prefix ${JSON.stringify(idOrPrefix)} (${matches.length} matches: ${matches
-					.slice(0, 5)
+				`Ambiguous call ID prefix ${JSON.stringify(idOrPrefix)} (at least 2 matches: ${matches
 					.map((m) => m.id)
-					.join(", ")}${matches.length > 5 ? ", ..." : ""})`,
+					.join(", ")}, ...)`,
 			);
 		}
 		return matches[0];
@@ -653,15 +653,49 @@ export class ToolCallsDB {
 			const stopAfter = tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
 			const scanCap = normalizeCap(filter?.output_max_lines, MAX_GET_LINES_MATCH_SCAN);
 			matchedCount = 0;
-			const found: LineRecord[] = [];
-			// Only materialize id+text while scanning; hydrate full rows for matches.
+			// Scan lightweight rows only (no per-match full-row hydration) and retain at most
+			// `tail` matches (ring buffer) or `limit + 1` matches after `offset`, so a scan with
+			// many matching lines cannot grow memory with the number of matches.
+			const capacity = tail !== undefined
+				? Math.min(tail, scanCap)
+				: limit !== undefined
+					? limit + 1
+					: scanCap;
+			const ring: LineRecord[] = [];
+			let ringStart = 0;
+			let kept = 0;
+			const keepMatch = (row: {
+				id: number;
+				seq: number;
+				stream: StreamName;
+				line_no: number;
+				text: string;
+			}): void => {
+				if (capacity <= 0) return;
+				const rec: LineRecord = {
+					id: row.id,
+					call_id: call.id,
+					seq: row.seq,
+					stream: row.stream,
+					line_no: row.line_no,
+					text: row.text,
+				};
+				if (ring.length < capacity) ring.push(rec);
+				else {
+					ring[ringStart] = rec;
+					ringStart = (ringStart + 1) % capacity;
+				}
+				kept++;
+			};
 			const stmt = this.db.prepare(
-				`SELECT id, text FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
+				`SELECT id, seq, stream, line_no, text FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ?`,
 			);
-			const byId = this.db.prepare("SELECT * FROM lines WHERE id = ?");
 			let scanned = 0;
 			for (const row of stmt.iterate(...params, scanCap + 1) as Iterable<{
 				id: number;
+				seq: number;
+				stream: StreamName;
+				line_no: number;
 				text: string;
 			}>) {
 				if (scanned >= scanCap) {
@@ -679,16 +713,16 @@ export class ToolCallsDB {
 					break;
 				}
 				if (!isMatch) continue;
-				if (matchedCount >= offset && (stopAfter === undefined || found.length < limit! + 1)) {
-					found.push(byId.get(row.id) as LineRecord);
-				}
+				if (matchedCount >= offset) keepMatch(row);
 				matchedCount++;
 				if (stopAfter !== undefined && matchedCount >= stopAfter) break;
 			}
-			out = tail !== undefined
-				? found.slice(Math.max(0, found.length - tail))
-				: found.slice(0, limit);
-			if (tail !== undefined && limit !== undefined) out = out.slice(0, limit);
+			const visible = Math.min(kept, ring.length);
+			out = [];
+			for (let i = 0; i < visible; i++) {
+				out.push(ring[(ringStart + i) % ring.length]);
+			}
+			if (limit !== undefined) out = out.slice(0, limit);
 		} else {
 			matchedCount = (
 				this.db.prepare(`SELECT COUNT(*) AS n FROM lines WHERE ${where}`).get(...params) as { n: number }
@@ -891,15 +925,18 @@ export class ToolCallsDB {
 	}
 
 	private countDeletedSelection(where: string, params: unknown[]): DeleteResult {
-		const ids = (
-			this.db.prepare(`SELECT id FROM calls WHERE ${where}`).all(...params) as { id: string }[]
-		).map((r) => r.id);
-		const countStmt = this.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE call_id = ?");
-		let deletedLines = 0;
-		for (const id of ids) {
-			deletedLines += (countStmt.get(id) as { n: number }).n;
-		}
-		return { deleted_calls: ids.length, deleted_lines: deletedLines };
+		// Two aggregate statements instead of one COUNT per call (N+1 inside the write transaction).
+		const deletedCalls = (
+			this.db.prepare(`SELECT COUNT(*) AS n FROM calls WHERE ${where}`).get(...params) as { n: number }
+		).n;
+		const deletedLines = (
+			this.db
+				.prepare(
+					`SELECT COUNT(*) AS n FROM lines WHERE call_id IN (SELECT id FROM calls WHERE ${where})`,
+				)
+				.get(...params) as { n: number }
+		).n;
+		return { deleted_calls: deletedCalls, deleted_lines: deletedLines };
 	}
 
 	/** Dry-run preview for guarded deleteConfirmation flows; never mutates the database. */

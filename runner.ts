@@ -16,6 +16,8 @@ const KILL_FALLBACK_MS = KILL_GRACE_MS + 250;
 const EXIT_DRAIN_GRACE_MS = 1000;
 const MAX_STORED_LINE_BYTES = 64 * 1024;
 const MAX_PENDING_ESCAPE_CHARS = 4096;
+/** setTimeout delays > 2**31 - 1 overflow to 1ms in Node; clamp effective timeouts into [1, MAX]. */
+const MAX_TIMEOUT_MS = 2147483647;
 
 const SIGNAL_NUMBERS = osConstants.signals as unknown as Record<string, number>;
 
@@ -633,12 +635,13 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			finish(exitCode);
 		});
 
-		if (Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0) {
+		if (Number.isFinite(opts.timeoutMs)) {
+			const effectiveTimeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(opts.timeoutMs)));
 			timeoutTimer = setTimeout(() => {
 				timedOut = true;
 				killed = true;
 				killGroup("SIGTERM");
-			}, opts.timeoutMs);
+			}, effectiveTimeoutMs);
 		}
 		if (opts.signal) {
 			if (opts.signal.aborted) onAbort();
