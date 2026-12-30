@@ -2088,3 +2088,40 @@ test("inline hint is short, shell syntax errors suggest script_path, and normal 
 	});
 	assert.equal(textOf(ordinaryFailure).includes("shell syntax error"), false);
 });
+
+test("spool-execute stub next pointer continues from head preview, not EC-mismatch tail", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_INLINE_LINES = "3";
+	try {
+		const res = await callTool("spool-execute", {
+			command: "seq 1 100; echo BOOM >&2; exit 2",
+			purpose: "stub-tail-pointer",
+		});
+		const text = textOf(res);
+		assert.match(text, /preview stdout \(additional last 5\):/);
+		assert.match(text, /next: spool-query id .* mode=errors, or start_line=6\b/);
+		assert.equal(text.includes("start_line=101"), false, "must not jump past unrendered middle lines");
+	} finally {
+		delete process.env.PI_SPOOL_INLINE_LINES;
+		await fire("session_shutdown");
+	}
+});
+
+test("paging pointer is emitted when lines are omitted AND a line is text-clipped", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		const seeded = await callTool("spool-execute", {
+			command: "node -e 'for(let i=1;i<=6;i++) console.log(\"row\"+i+\" \"+\"x\".repeat(2000))'",
+			purpose: "clip-and-omit",
+		});
+		const q = await callTool("spool-query", { id: seeded.details.id, mode: "lines", limit: 6 });
+		assert.match(textOf(q), /tail omitted/);
+		assert.match(textOf(q), /line text clipped/);
+		assert.ok(q.details.next_offset !== undefined || q.details.next_start_line !== undefined, "paging pointer present");
+		assert.match(textOf(q), /; next: /);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});

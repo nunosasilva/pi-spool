@@ -457,11 +457,13 @@ function computePaging(
 	result: LineQueryResult,
 	rendered: BudgetRender,
 ): PagingMeta | undefined {
-	// around/errors/summary select non-contiguously (and reject offset); keep their
-	// honest `; truncated` / omission disclosures without a sequential paging pointer.
+	// around/errors/summary select non-contiguously (around/errors reject offset, summary ignores it);
+	// keep their honest `; truncated` / omission disclosures without a sequential paging pointer.
 	if (mode === "around" || mode === "errors" || mode === "summary") return undefined;
-	// Text-only clipping omits no lines, so it must not produce a false paging pointer.
-	if (rendered.lineClipped || rendered.shown.length === 0) return undefined;
+	// Text-only clipping omits no lines, so it must not produce a false paging pointer;
+	// when lines were ALSO omitted, a continuation pointer is still valid.
+	if (rendered.lineClipped && rendered.omitted === 0 && !result.truncated) return undefined;
+	if (rendered.shown.length === 0) return undefined;
 	if (rendered.omitted === 0 && !result.truncated) return undefined;
 
 	const { scanCapped, budgetExceeded } = result as LineQueryResult & { scanCapped?: boolean };
@@ -713,7 +715,9 @@ const queryOutputSchema = Type.Object({
 		Type.Integer({ description: "Suggested offset for the next sequential (mode lines/head) spool-query call" }),
 	),
 	remaining: Type.Optional(
-		Type.Integer({ description: "Number of matched lines after next_offset in sequential modes" }),
+		Type.Integer({
+			description: "Approximate number of matched lines after next_offset in sequential modes (lower bound when a pattern scan early-exits)",
+		}),
 	),
 	next_start_line: Type.Optional(
 		Type.Integer({ description: "Suggested start_line for the next single-stream sequential query (no pattern)" }),
@@ -1274,28 +1278,51 @@ export default function (pi: ExtensionAPI) {
 					...(run.binaryDetected ? { binaryDetected: true } : {}),
 					...(run.ansiStripped ? { ansiStripped: true } : {}),
 				};
-				// Derive the stub pointer from the actually rendered preview text (after the
-				// bounder), never from raw DB rows, so clipped-out lines are never skipped.
+				// Derive the stub pointer from the HEAD preview block only (never from raw DB rows
+				// or from EC-mismatch "additional last N" tail sections, which would skip middle lines).
 				const hint = stubHint(run.id);
 				const hintIndex = parts.indexOf(hint);
+				let pointer: string | undefined;
 				if (hintIndex >= 0) {
-					const delivered = bounder.boundContextDetailed(parts.filter(Boolean).join("\n")).text;
-					const lastShownLine = lastRenderedLineNo(delivered);
+					const headPreview =
+						(parts.find((part) => typeof part === "string" && /^preview stdout \(first /.test(part)) as string | undefined) ??
+						(parts.find((part) => typeof part === "string" && /^preview stderr \(first /.test(part)) as string | undefined) ??
+						"";
+					const deliveredHead = bounder.boundContextDetailed(headPreview).text;
+					const lastShownLine = lastRenderedLineNo(deliveredHead);
 					if (lastShownLine !== undefined) {
-						parts.splice(
-							hintIndex,
-							0,
-							`next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`,
-						);
+						pointer = `next: spool-query id ${run.id} mode=errors, or start_line=${lastShownLine + 1}`;
+						parts.splice(hintIndex, 0, pointer);
 					}
 				}
-				const finalText = dbErrorMessage !== undefined
+				let finalText = dbErrorMessage !== undefined
 					? `${parts.filter(Boolean).join("\n")}\ndbError: ${dbErrorMessage} (stored output may be incomplete)`
 					: parts.filter(Boolean).join("\n");
-				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap.
+				// Bound the FINAL assembled text (including dbError) so no suffix can bypass the cap,
+				// preserving the next: pointer when close to the cap by shrinking earlier body text.
+				const boundedFinal = bounder.boundContext(finalText);
+				if (pointer && !boundedFinal.includes(pointer)) {
+					const idx = finalText.indexOf(pointer);
+					if (idx >= 0) {
+						const header = finalText.slice(0, idx);
+						const suffix = finalText.slice(idx);
+						let low = 0;
+						let high = header.length;
+						while (low < high) {
+							const mid = Math.ceil((low + high) / 2);
+							if (bounder.boundContext(`${header.slice(0, mid)}${suffix}`).includes(pointer)) low = mid;
+							else high = mid - 1;
+						}
+						finalText = bounder.boundContext(`${header.slice(0, low)}${suffix}`);
+					} else {
+						finalText = boundedFinal;
+					}
+				} else {
+					finalText = boundedFinal;
+				}
 				return dbErrorMessage !== undefined
-					? errorResult(bounder.boundContext(finalText), { ...details, dbError: dbErrorMessage })
-					: textResult(bounder.boundContext(finalText), details);
+					? errorResult(finalText, { ...details, dbError: dbErrorMessage })
+					: textResult(finalText, details);
 			} catch (err) {
 				return errorResult(bounder.boundContext(`spool-execute failed: ${err instanceof Error ? err.message : String(err)}`));
 			}
