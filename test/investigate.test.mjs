@@ -673,7 +673,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 1000 },
+				model: { ...registry.defaultModel, contextWindow: 2000 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Char budget" },
@@ -688,7 +688,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 		assert.equal(results[2].isError, true);
 		assert.match(results[2].content[0].text, /read_lines budget exhausted for this turn/);
 		const totalChars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
-		const turnBudget = Math.max(320, Math.floor(Math.floor(1000 * 1.25) / 6));
+		const turnBudget = Math.max(320, Math.floor(Math.floor(2000 * 1.25) / 6));
 		assert.ok(totalChars <= turnBudget, `cumulative tool result chars stay within budget (got ${totalChars})`);
 		const deliveredLines = results
 			.filter((r) => !r.isError)
@@ -1897,6 +1897,42 @@ test("throwing recordEphemeralQuery and appendUsage on the success path cannot l
 		assert.equal(result.details.turns, 1);
 	} finally {
 		db.recordEphemeralQuery = originalRecord;
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("reserved per-call budget keeps delivered lines and lineTextClipped accounting consistent", async () => {
+	const stdoutTexts = Array.from({ length: 300 }, (_, i) => `row ${i + 1} ${"x".repeat(70)}`);
+	const { db, dir, call } = setupDb(stdoutTexts, []);
+	try {
+		const toolCalls = Array.from({ length: 12 }, (_, i) =>
+			toolBlock(`c${i}`, "read_lines", { limit: 100 }),
+		);
+		const registry = makeRegistry([
+			{ content: toolCalls },
+			{ content: [textBlock("Done.")] },
+		]);
+		await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 64000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Twelve parallel reads" },
+		);
+		const results = registry.calls[1].messagesSnapshot.filter((m) => m.role === "toolResult");
+		assert.equal(results.length, 12, "every toolCall gets a toolResult");
+		for (const r of results) {
+			assert.ok(r.content[0].text.length > 0);
+			const lines = r.content[0].text.split("\n").filter((l) => /^\[stdout:\d+\] /.test(l));
+			const lineClippedInText = r.content[0].text.includes("line text clipped") || r.content[0].text.includes(CLIP_SUFFIX);
+			const anyLineHasClipSuffix = lines.some((l) => l.includes(CLIP_SUFFIX));
+			assert.equal(anyLineHasClipSuffix, lineClippedInText, "delivered line clipping is disclosed");
+		}
+	} finally {
 		db.close();
 		cleanupDir(dir);
 	}

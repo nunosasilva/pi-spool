@@ -750,7 +750,9 @@ export async function investigate(
 					continue;
 				}
 				// Later toolResults keep their reserved minimum via pushToolResult's remainingForResult.
-				const available = remainingChars - TOOL_RESULT_MARGIN;
+				// Reserve space for later toolResults here too, so the rendered/accounted text
+				// matches what pushToolResult actually delivers (no post-accounting clipping).
+				const available = Math.max(0, remainingChars - reserveChars - TOOL_RESULT_MARGIN);
 				// Only actual regex scans consume the cumulative budget: literal/no-pattern reads
 				// have no regex deadline (they remain bounded by the 100k-line scan cap), and
 				// model inference latency is never charged.
@@ -775,9 +777,13 @@ export async function investigate(
 						err && typeof err === "object" && "code" in err
 							? String((err as { code?: unknown }).code ?? "")
 							: "";
-					if (STORAGE_ERROR_RE.test(message) || code) {
+					const storageCode = STORAGE_ERROR_RE.test(code) ? code : "";
+					const fullMessage = storageCode && !message.includes(storageCode)
+						? `${storageCode}: ${message}`
+						: message;
+					if (STORAGE_ERROR_RE.test(message) || storageCode) {
 						try {
-							deps.onStorageError?.(message);
+							deps.onStorageError?.(fullMessage);
 						} catch {
 							// Diagnostics must never mask the original error or break the loop.
 						}
@@ -785,7 +791,7 @@ export async function investigate(
 					pushToolResult(
 						toolCallId,
 						toolName,
-						clipEphemeral(`read_lines failed: ${message}`, 512),
+						clipEphemeral(`read_lines failed: ${fullMessage}`, 512),
 						true,
 						reserveChars,
 					);
