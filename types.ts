@@ -183,6 +183,8 @@ export interface RunCommandOptions {
   scriptPath?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  /** Shell + args (and optional commandPrefix) used to spawn; defaults to resolveShellConfig(). */
+  shellConfig?: import("./runner.ts").ShellConfigLike;
 }
 
 export interface RunCommandResult {

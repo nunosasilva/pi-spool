@@ -19,7 +19,7 @@ export const EPHEMERAL_SYSTEM_PROMPT =
 	"Do not speculate about lines you were not given.";
 
 const ERROR_HINT =
-	/\b(error|errors|err|exception|fatal|failed?|failure|panic|traceback|critical|warning|warn|denied|refused|timeout|timed\s*out|abort(?:ed)?|assert(?:ion)?|segfault|crash(?:ed)?|unhandled|killed|oom|errno)\b|(?:^|[\s:])(?:E|W|F|ERR|WARN|ERROR|FATAL)\s*[:\]]/i;
+	/\b(error|errors|err|exception|fatal|fail(?:ed|ure)?s?|panic|traceback|critical|warning|warn|denied|refused|timeout|timed\s*out|abort(?:ed)?|assert(?:ion)?|segfault|crash(?:ed)?|unhandled|killed|oom|errno)\b|(?:^|[\s:])(?:E|W|F|ERR|WARN|ERROR|FATAL)\s*[:\]]/i;
 
 export interface ModelLike {
 	provider: string;

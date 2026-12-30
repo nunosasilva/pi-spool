@@ -11,7 +11,7 @@ const { compileSafeRegex, isNativeSafeRegex, requiredLiteral } = safeRegexMod;
 
 const { loadConfig } = configMod;
 const { ToolCallsDB, formatRangeSummary, encodeExpectedEcSpec, expectedEcFromSpec } = dbMod;
-const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc } = runnerMod;
+const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc, resolveShellConfig } = runnerMod;
 
 function withTemp(t, prefix = "pi-spool-") {
 	const dir = tempDir(prefix);
@@ -2279,4 +2279,96 @@ test("runner: timeout kills the process group started from scriptPath", async (t
 	assert.ok(result.durationMs < 3000, `timeout took too long: ${result.durationMs}ms`);
 	assert.equal(database.getCall(result.id).timed_out, 1);
 	assert.equal(database.getCall(result.id).killed, 1);
+});
+
+test("runner: resolveShellConfig defaults to Bash and applies shellPath and commandPrefix", (t) => {
+	const dir = withTemp(t);
+	const def = resolveShellConfig();
+	assert.match(def.shell, /bash$/);
+	assert.deepEqual(def.args, ["-c"]);
+	assert.equal(def.commandPrefix, undefined);
+
+	const custom = resolveShellConfig("/bin/bash", "export PI_SPOOL_PREFIX_CANARY=1");
+	assert.equal(custom.shell, "/bin/bash");
+	assert.deepEqual(custom.args, ["-c"]);
+	assert.equal(custom.commandPrefix, "export PI_SPOOL_PREFIX_CANARY=1");
+
+	assert.throws(
+		() => resolveShellConfig(join(dir, "missing-shell")),
+		/Custom shell path not found/,
+	);
+});
+
+test("runner: resolveShellConfig delegates to Pi's getShellConfig(shellPath) when available", async () => {
+	const calls = [];
+	const isolatedJiti = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": {
+				getShellConfig: (shellPath) => {
+					calls.push(shellPath);
+					return { shell: "/opt/custom/bash", args: ["-c"] };
+				},
+			},
+		},
+	});
+	const { resolveShellConfig: isolatedResolve } = await isolatedJiti.import("../runner.ts");
+	assert.deepEqual(
+		isolatedResolve("/opt/custom/bash", "source /tmp/setup.sh"),
+		{ shell: "/opt/custom/bash", args: ["-c"], commandPrefix: "source /tmp/setup.sh" },
+	);
+	assert.deepEqual(isolatedResolve(), { shell: "/opt/custom/bash", args: ["-c"] });
+	assert.deepEqual(calls, ["/opt/custom/bash", undefined]);
+});
+
+test("runner: default shell supports [[ ]], brace expansion, and brace path expansion", async (t) => {
+	const { database, dir } = newDB(t);
+	writeFileSync(join(dir, "package.json"), "{}\n");
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "src", "api.ts"), "export const api = 1;\n");
+	writeFileSync(join(dir, "src", "auth.ts"), "export const auth = 1;\n");
+
+	const testCmd = await runCommand(runOpts(database, dir, {
+		command: "[[ -f package.json ]] && echo bash-test-ok",
+	}));
+	assert.equal(testCmd.actualEc, 0);
+	assert.deepEqual(database.getLines(testCmd.id).lines.map((l) => l.text), ["bash-test-ok"]);
+
+	const braces = await runCommand(runOpts(database, dir, {
+		command: "printf '%s\\n' {1..3}",
+	}));
+	assert.equal(braces.actualEc, 0);
+	assert.deepEqual(database.getLines(braces.id).lines.map((l) => l.text), ["1", "2", "3"]);
+
+	const paths = await runCommand(runOpts(database, dir, {
+		command: "printf '%s\\n' src/{api,auth}.ts",
+	}));
+	assert.equal(paths.actualEc, 0);
+	assert.deepEqual(database.getLines(paths.id).lines.map((l) => l.text), ["src/api.ts", "src/auth.ts"]);
+});
+
+test("runner: shellConfig commandPrefix is prepended in command mode but not scriptPath mode", async (t) => {
+	const { database, dir } = newDB(t);
+	const shellConfig = {
+		shell: "/bin/bash",
+		args: ["-c"],
+		commandPrefix: "export PI_SPOOL_PREFIX_CANARY=from-prefix",
+	};
+	const command = await runCommand(runOpts(database, dir, {
+		command: "printf '%s\\n' \"$PI_SPOOL_PREFIX_CANARY\"",
+		shellConfig,
+	}));
+	assert.equal(command.actualEc, 0);
+	assert.deepEqual(database.getLines(command.id).lines.map((l) => l.text), ["from-prefix"]);
+
+	const scriptPath = join(dir, "no-prefix.sh");
+	writeFileSync(scriptPath, "printf '%s\\n' \"${PI_SPOOL_PREFIX_CANARY-unset}\"\n");
+	const script = await runCommand(runOpts(database, dir, {
+		command: `[script:${scriptPath}]`,
+		scriptPath,
+		shellConfig,
+	}));
+	assert.equal(script.actualEc, 0);
+	assert.deepEqual(database.getLines(script.id).lines.map((l) => l.text), ["unset"]);
 });

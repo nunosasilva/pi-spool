@@ -23,7 +23,7 @@ import {
 	type QueryLlmContext,
 } from "./query.ts";
 import { investigate, investigateOutputSchema } from "./investigate.ts";
-import { formatExpectedEc, generateCallId, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
+import { formatExpectedEc, generateCallId, resolveShellConfig, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
 import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 const OUR_TOOLS = ["spool-execute", "spool-query", "spool-investigate", "spool-list", "spool-delete"] as const;
@@ -41,6 +41,8 @@ const MAX_SCRIPT_FILE_BYTES = 1024 * 1024;
 const MAX_SCRIPT_PURPOSE_CHARS = 120;
 const DEFAULT_TAIL_LINES = 2;
 const DEFAULT_TAIL_CHARS = 256;
+/** Outputs this small do not need the full query menu even when output_lines suppresses line text. */
+const SMALL_OUTPUT_LINES = 20;
 const NO_MATCH_STAGES = new Set(["grep", "egrep", "fgrep", "rg", "test", "["]);
 
 /** Loud degradation flags propagated from the shared matcher/db layer. */
@@ -276,13 +278,27 @@ function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
 const SHELL_SYNTAX_ERROR = /Syntax error:|redirection unexpected|unexpected EOF|syntax error near/i;
 const QUERY_MENU =
 	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm); for large/unfamiliar output use spool-investigate (paged ephemeral LLM with read_lines)';
-const inlineNote = (id: string): string => `(full output included inline; also stored in SQLite as ID ${id})`;
-const inlineHint = (): string =>
-	"Hint: full output above (also in SQLite); call spool-query for filters/question.";
+const inlineNote = (id: string, truncated: boolean, clipped: boolean): string => truncated
+	? `(output_lines=all; captured output ${clipped ? "clipped to context cap" : "included inline"}; stored output was capped during capture; SQLite ID ${id})`
+	: clipped
+		? `(output_lines=all; output clipped to context cap; full output in SQLite as ID ${id})`
+		: `(output_lines=all; full output included inline; also stored in SQLite as ID ${id})`;
+const inlineHint = (truncated: boolean): string => truncated
+	? "Hint: captured output above (SQLite copy was capped); call spool-query for filters/question."
+	: "Hint: full output above (also in SQLite); call spool-query for filters/question.";
 const tailHint = (id: string): string =>
 	`Hint: full output in SQLite as ${id}; call spool-query for filters/question.`;
+const compactHint = (id: string): string =>
+	`Hint: stored as ${id}; spool-query for output.`;
 const stubHint = (id: string): string =>
 	`Hint: stored output is in SQLite as ${id}; call spool-query with this id using: ${QUERY_MENU}.`;
+const shortQueryHint = (id: string): string =>
+	`Hint: on id "${id}", spool-query supports filters and questions.`;
+const fullQueryHint = (id: string): string =>
+	`Hint: on id "${id}", spool-query also supports: ${QUERY_MENU}.`;
+/** Full query menu only pays for itself when meaningful output was omitted or capture was capped. */
+const needsFullMenu = (shown: number, total: number, runTruncated: boolean): boolean =>
+	runTruncated || (total > SMALL_OUTPUT_LINES && shown < total);
 
 interface ErrorGroups {
 	headStderr: LineRecord[];
@@ -681,7 +697,8 @@ function displaySelectionLine(opts: {
 }): string {
 	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta, summaryMeta } = opts;
 	const shown = rendered.shown;
-	const suffix = degradationNote(result);
+	const approx = Boolean((result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded);
+	const suffix = `${degradationNote(result)}${approx ? "; matched count approximate" : ""}`;
 	const clipChars = mode === "summary" && summaryMeta ? summaryMeta.charBudget : MAX_CONTEXT_LINE_CHARS;
 	const lineClipNote = rendered.lineClipped && !basePolicy.includes("line text clipped")
 		? `; line text clipped to ${clipChars} chars`
@@ -768,7 +785,8 @@ const executeParameters = Type.Object({
 	),
 	script_path: Type.Optional(
 		Type.String({
-			description: "Path to a shell script file to run with sh (relative to cwd or absolute; must resolve inside cwd after symlinks and be <= 1 MiB); use instead of command to avoid shell quoting",
+			description:
+				"Path to a shell script file run with the resolved shell (relative to cwd or absolute); composes with write for multi-line scripts without shell quoting gymnastics, must resolve via realpath strictly inside cwd (symlinks escaping cwd are rejected), and must be <= 1 MiB",
 		}),
 	),
 	expected_ec: Type.Optional(
@@ -799,7 +817,7 @@ const executeParameters = Type.Object({
 			[Type.Integer({ minimum: 0 }), Type.Literal("all")],
 			{
 				description:
-					"How many trailing output lines enter context (default: a short tail of the last 2 lines / at most 256 chars to keep long sessions lean; full stdout/stderr is always stored in SQLite and queryable via spool-query): 0 = no line text when only the exit code matters, positive integer N = last N stored lines in arrival order, \"all\" = full inline output (use for survey/read commands where every line matters, bounded by the context cap).",
+					"How many trailing output lines enter context (default: a short tail of the last 2 lines / at most 256 chars to keep long sessions lean; full captured stdout/stderr is stored in SQLite and queryable via spool-query, subject to capture caps of 5 MiB and 50000 lines per stream): 0 = no line text when only the exit code matters, positive integer N = last N stored lines in arrival order, \"all\" = full inline output (use for survey/read commands where every line matters, bounded by the context cap).",
 			},
 		),
 	),
@@ -837,7 +855,9 @@ const queryParameters = Type.Object({
 	),
 	start_line: Type.Optional(Type.Integer({ minimum: 1, description: "First per-stream line number to include" })),
 	end_line: Type.Optional(Type.Integer({ minimum: 1, description: "Last per-stream line number to include" })),
-	around: Type.Optional(Type.Integer({ minimum: 0, description: "Context lines around each match in around mode" })),
+	around: Type.Optional(
+		Type.Integer({ minimum: 0, description: "Context lines around each match; implies mode around when mode is omitted" }),
+	),
 	limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max lines to return, capped by maxQueryLines" })),
 	offset: Type.Optional(
 		Type.Integer({ minimum: 0, description: "Skip this many matched lines (ignored by summary; rejected by around/errors/llm)" }),
@@ -903,6 +923,7 @@ const queryOutputSchema = Type.Object({
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
 	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
+	matchedApproximate: Type.Optional(Type.Boolean({ description: "True when matched count is only a lower bound because the scan hit a cap or budget" })),
 });
 
 const listParameters = Type.Object({
@@ -963,6 +984,7 @@ const listOutputSchema = Type.Object({
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
 	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
+	matchedApproximate: Type.Optional(Type.Boolean({ description: "True when matched count is only a lower bound because the scan hit a cap or budget" })),
 });
 
 const deleteParameters = Type.Object({
@@ -1227,17 +1249,15 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Run a shell command (command) or script file (script_path, run with sh) and store every stdout/stderr line in SQLite. Provide exactly one of command or script_path; script_path composes with write for multi-line scripts without shell quoting gymnastics, must resolve (via realpath, rejecting symlinks escaping cwd) strictly inside the effective cwd tree, and is capped at 1 MiB. Optional cwd sets the working directory (relative to the session cwd). Always pass expected_ec (the exit code you expect, default 0) so an unexpected EC flags a real problem: an integer for a single code, \"any\" when any exit code is fine, or a non-empty array such as [0,1] for grep/rg pipelines where 1 means no match. By default only a short tail (last 2 lines, at most 256 chars) enters context to keep long sessions lean; the full stdout/stderr is always stored in SQLite and queryable via spool-query with the returned ID. Pass output_lines: \"all\" to return full output inline (use for survey/read commands where every line matters), output_lines: N for a specific trailing line count, or output_lines: 0 when only the exit code matters.",
+			"Execute a shell command in the working directory (honors Pi's Bash settings: shellPath and shellCommandPrefix). Usually pass only `command`: small outputs are returned directly, large ones are stored with a short preview and a call ID. Use `spool-query` with the ID to inspect stored output without rerunning. `output_lines` (0 | N | \"all\") overrides returned line text.",
 		promptSnippet:
-			"Run command (or script_path via write for multi-line scripts) with expected_ec (integer, \"any\", or [0,1]) and purpose; short tail (last 2 lines / <=256 chars) enters context by default, full output in SQLite as a call ID; output_lines: 'all'|N|0",
+			"Execute a shell command; small outputs inline, large ones stored with a short tail + call ID (spool-query to inspect); output_lines: 0|N|'all'",
 		promptGuidelines: [
-			"Use spool-execute instead of bash for shell commands; it returns a call ID and a short tail by default.",
-			"spool-execute shows only a short tail by default to keep filler out of your context; pass output_lines: 'all' for survey/read commands whose full output you need, or output_lines: 0 when only the exit code matters; when EC mismatches or you need detail, call spool-query with the returned ID.",
-			"For multi-line scripts, use write to create a script file and pass script_path to spool-execute (run with sh, relative to cwd or absolute) to avoid shell quoting gymnastics; script_path must resolve strictly inside cwd (symlinks escaping cwd are rejected) and be at most 1 MiB; provide exactly one of command or script_path.",
-			"Always pass expected_ec to spool-execute (default 0): use 1 for simple grep/rg or shell test/[ checks where no match is normal, \"any\" when any exit code is acceptable, or an array like [0,1] for pipelines where several exit codes are valid (0 = match, 1 = no match, >1 = error) to avoid a spurious MISMATCH.",
-			"Include a short purpose with spool-execute so the call is easy to find later with spool-list.",
-			"Pass output_lines: N for a specific tail of the last N stored lines; full output always stays in SQLite for spool-query.",
-			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page through the rest.",
+			"Use spool-execute instead of bash for shell commands; it returns a call ID and a short tail (last 2 lines / <=256 chars) by default. Full captured output stays in SQLite — pass output_lines: 'all' for survey/read commands needing every line, or output_lines: 0 when only the exit code matters.",
+			"Omit `expected_ec` for ordinary commands (defaults to 0); use `[0,1]` or `\"any\"` when multiple exit codes are acceptable. Add a short `purpose` only when the command's intent is unclear or worth remembering.",
+			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures) or ask an ephemeral LLM question; follow the next: pointer on clipped sequential results to page back.",
+			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path.",
+			"Pass output_lines: N for the last N stored lines in arrival order; full stored output always stays in SQLite for spool-query.",
 		],
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
@@ -1312,10 +1332,12 @@ export default function (pi: ExtensionAPI) {
 					realScript = canonicalScript;
 				}
 				const commandText = hasScript ? `[script:${resolvedScript}]` : params.command!;
+				const settings = ctx.getSettings?.();
 				const run = await runCommand({
 					db,
 					id,
 					command: commandText,
+					shellConfig: resolveShellConfig(settings?.shellPath, settings?.shellCommandPrefix),
 					...(realScript !== undefined ? { scriptPath: realScript } : {}),
 					cwd: realCwd ?? runCwd,
 					piSessionId: sessionIdOf(ctx),
@@ -1355,14 +1377,14 @@ export default function (pi: ExtensionAPI) {
 				if (outputLines === "all") {
 					const allBody = bounder.boundFormattedLinesDetailed(db.getLines(id).lines);
 					allBodyClipped = allBody.clipped;
-					allNoteIndex = parts.push(
-						`(output_lines=all; full output included inline; also stored in SQLite as ID ${run.id})`,
-					) - 1;
+					allNoteIndex = parts.push(inlineNote(run.id, run.truncated, allBodyClipped)) - 1;
 					if (allBody.text) parts.push(allBody.text);
-					parts.push(inlineHint());
+					parts.push(inlineHint(run.truncated));
 				} else if (outputLines !== undefined) {
-					const hint = stubHint(run.id);
 					const tailN = Math.floor(outputLines);
+					const hint = needsFullMenu(Math.min(tailN, totalLines), totalLines, run.truncated)
+						? stubHint(run.id)
+						: compactHint(run.id);
 					const tailLines = tailN > 0 ? db.getLines(id, { tail: tailN }).lines : [];
 					const provisionalClause = `showing last ${tailLines.length} of ${totalLines} lines (output_lines=${tailN}); full output in SQLite`;
 					const provisionalPointer = totalLines > 0
@@ -1428,10 +1450,8 @@ export default function (pi: ExtensionAPI) {
 				const boundedFinal = bounder.boundContextDetailed(finalText);
 				if (outputLines === "all") {
 					const clipped = allBodyClipped || boundedFinal.clipped;
-					inlineOutput = !clipped;
-					parts[allNoteIndex] = clipped
-						? `(output_lines=all; output clipped to context cap; full output in SQLite as ID ${run.id})`
-						: `(output_lines=all; full output included inline; also stored in SQLite as ID ${run.id})`;
+					inlineOutput = !clipped && !run.truncated;
+					parts[allNoteIndex] = inlineNote(run.id, run.truncated, clipped);
 					finalText = parts.filter(Boolean).join("\n");
 					if (dbErrorMessage !== undefined) {
 						finalText += `\ndbError: ${dbErrorMessage} (stored output may be incomplete)`;
@@ -1506,11 +1526,11 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
-			"Inspect a stored call's output with exact [stream:line_no] lines, or ask a question answered by an ephemeral LLM call that does not enter main session context.",
+			"Inspect stored command output by call ID with exact [stream:line_no] lines or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset.",
 		promptSnippet: "Inspect stored command output by ID: exact line filters or ephemeral LLM question",
 		promptGuidelines: [
 			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context.",
-			"Prefer deterministic spool-query modes (lines, errors, head, tail, around, summary) with filters (pattern, regex, stream, start_line, end_line, limit, offset) for exact lines; use mode errors for stderr plus stdout head/tail; set question or mode llm only for summarization or interpretation.",
+			"Prefer deterministic modes (lines, errors, head, tail, around, summary) with filters for exact lines; pass around=<N> to imply mode around, or question / mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
 		outputSchema: queryOutputSchema,
@@ -1519,6 +1539,8 @@ export default function (pi: ExtensionAPI) {
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			const hasQuestion = Boolean(params.question?.trim());
+			// Passing around=<N> implies mode around, just as question implies mode llm.
+			const effectiveMode = params.mode ?? (params.around !== undefined && !hasQuestion ? "around" : undefined);
 			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
 				return errorResult(
 					bounder.boundContext(
@@ -1595,12 +1617,19 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 
-				const out = deterministicQuery(db, config, params);
+				const out = deterministicQuery(db, config, { ...params, mode: effectiveMode });
 				if ("error" in out) return errorResult(bounder.boundContext(out.error));
 				const { call, result } = out;
 				if (!call) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
-				const mode = params.mode ?? "lines";
-				const hint = `Hint: on id "${call.id}", spool-query also supports: ${QUERY_MENU}.`;
+				const mode = effectiveMode ?? "lines";
+				let needsMenu = Boolean(
+					result.truncated ||
+						result.lines.length < result.matched_count ||
+						result.lines.length < result.total_lines ||
+						(result as LineQueryResult & { scanCapped?: boolean }).scanCapped ||
+						result.budgetExceeded,
+				);
+				let hint = needsMenu ? fullQueryHint(call.id) : shortQueryHint(call.id);
 				const lineRanges = db.getStreamRanges(call.id);
 				const expectedEcText = formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec));
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${expectedEcText})  ${formatRangeSummary(lineRanges)}`;
@@ -1612,6 +1641,11 @@ export default function (pi: ExtensionAPI) {
 					return renderBudgetedBody(bodyGroupsForMode(mode, result, out.errorGroups, bodyBudget), bodyBudget, bounder);
 				};
 				let rendered = renderFor(basePolicy);
+				if (!needsMenu && rendered.omitted > 0) {
+					needsMenu = true;
+					hint = fullQueryHint(call.id);
+					rendered = renderFor(basePolicy);
+				}
 				let selectionLine = displaySelectionLine({
 					basePolicy,
 					mode,
@@ -1658,6 +1692,10 @@ export default function (pi: ExtensionAPI) {
 						: result.lines.map((line) => line.line_no),
 				);
 				const resultFlags = degradationFlags(result);
+				const matchedApproximate = Boolean(
+					(result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded,
+				);
+				const approximateFlag = matchedApproximate ? { matchedApproximate: true } : {};
 				return textResult(
 					bounder.boundContext([headerWith(finalPolicy), hint, rendered.body].filter(Boolean).join("\n")),
 					{
@@ -1671,6 +1709,7 @@ export default function (pi: ExtensionAPI) {
 						lineRanges,
 						...pagingFields,
 						...resultFlags,
+						...approximateFlag,
 					},
 					{
 						id: call.id,
@@ -1683,6 +1722,7 @@ export default function (pi: ExtensionAPI) {
 						lineRanges,
 						...pagingFields,
 						...resultFlags,
+						...approximateFlag,
 					},
 				);
 			} catch (err) {
@@ -1695,7 +1735,7 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-list",
 		label: "spool-list (stored calls)",
 		description:
-			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored stdout/stderr output text and show a matching line snippet per call. Also returns typed structuredContent (outputSchema) with rows, snippet fields, counts, and degradation flags for codemode scripts.",
+			"Find stored call IDs by purpose, command, date, session, or exit-code mismatch; pass output_pattern to search stored output text and get a matching snippet per call. Returns typed structuredContent (outputSchema) for codemode scripts.",
 		promptSnippet:
 			"Find call IDs by purpose/command/date/session/EC, or search stored output text with output_pattern; returns typed structuredContent for codemode scripts",
 		promptGuidelines: [
@@ -1804,9 +1844,11 @@ export default function (pi: ExtensionAPI) {
 					structuredRows.push(structuredRow);
 				}
 				const scannedCalls = matchResult ? matchResult.scannedCalls : calls.length;
+				const matchedApproximate = Boolean(matchResult?.scanCapped || matchResult?.budgetExceeded);
 				const header =
 					`id | ec | lines (out/err) | purpose [scanned ${scannedCalls} calls]` +
 					`${matchResult?.scanCapped ? " [scan capped]" : ""}${degradationNote(listFlags)}` +
+					`${matchedApproximate ? "; matched count approximate" : ""}` +
 					`${snippetBudgetExceeded ? "; partial snippets" : ""}`;
 				const meta = {
 					count: calls.length,
@@ -1818,6 +1860,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						: {}),
 					...listFlags,
+					...(matchedApproximate ? { matchedApproximate: true } : {}),
 				};
 				return textResult(bounder.boundContext([header, ...rows].join("\n")), meta, {
 					rows: structuredRows,
@@ -1876,7 +1919,7 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-investigate",
 		label: "spool-investigate (ephemeral agent)",
 		description:
-			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM. The ephemeral model can only call read_lines over this call's stored stdout/stderr lines (no shell, no files, no main-session context); every request carries x-session-ephemeral: 1.",
+			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1.",
 		promptSnippet:
 			"Paged ephemeral LLM over stored output: read_lines tool, bounded turns, no shell/tools or main context",
 		promptGuidelines: [

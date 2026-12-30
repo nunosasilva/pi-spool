@@ -1,6 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
@@ -200,6 +200,56 @@ export function generateCallId(now = new Date()): string {
 		.digest("hex")
 		.slice(0, 8);
 	return `${stamp}_${hex}`;
+}
+
+/** Shell + args used to spawn a command, plus Pi's optional command prefix. */
+export interface ShellConfigLike {
+	shell: string;
+	args: string[];
+	commandPrefix?: string;
+}
+
+function loadPiGetShellConfig(): ((shellPath?: string) => ShellConfigLike) | undefined {
+	try {
+		// jiti's `require` honors virtualModules/aliases and resolves the installed Pi package.
+		if (typeof require === "function") {
+			const pi = require("@earendil-works/pi-coding-agent");
+			return typeof pi?.getShellConfig === "function" ? pi.getShellConfig : undefined;
+		}
+	} catch {
+		// Pi package is not installed in isolated test harnesses; use the fallback below.
+	}
+	return undefined;
+}
+
+/** Match Pi's Unix shell lookup when `@earendil-works/pi-coding-agent` is unavailable. */
+function fallbackShellConfig(shellPath?: string): ShellConfigLike {
+	if (shellPath) {
+		if (!existsSync(shellPath)) throw new Error(`Custom shell path not found: ${shellPath}`);
+		return { shell: shellPath, args: ["-c"] };
+	}
+	if (process.platform !== "win32") {
+		if (existsSync("/bin/bash")) return { shell: "/bin/bash", args: ["-c"] };
+		try {
+			const found = spawnSync("which", ["bash"], { encoding: "utf8", timeout: 5000 });
+			const bash = found.status === 0 ? found.stdout?.trim().split(/\r?\n/)[0] : undefined;
+			if (bash) return { shell: bash, args: ["-c"] };
+		} catch {
+			// Fall through to sh.
+		}
+	}
+	return { shell: "sh", args: ["-c"] };
+}
+
+/**
+ * Resolve Pi's shell configuration (Bash by default on Unix), optionally adding a command prefix.
+ * Delegates to `getShellConfig(shellPath)` from `@earendil-works/pi-coding-agent` when available.
+ */
+export function resolveShellConfig(shellPath?: string, commandPrefix?: string): ShellConfigLike {
+	const getShellConfig = loadPiGetShellConfig();
+	const resolved = getShellConfig ? getShellConfig(shellPath) : fallbackShellConfig(shellPath);
+	const base: ShellConfigLike = { shell: resolved.shell, args: [...resolved.args] };
+	return commandPrefix ? { ...base, commandPrefix } : base;
 }
 
 export async function runCommand(opts: RunCommandOptions): Promise<RunCommandResultWithExtras> {
@@ -419,10 +469,16 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			}
 		};
 
-		const spawnArgs = opts.scriptPath !== undefined ? [opts.scriptPath] : ["-c", opts.command];
+		const shellConfig = opts.shellConfig ?? resolveShellConfig();
+		const resolvedCommand = shellConfig.commandPrefix
+			? `${shellConfig.commandPrefix}\n${opts.command}`
+			: opts.command;
+		const spawnArgs = opts.scriptPath !== undefined
+			? [opts.scriptPath]
+			: [...shellConfig.args, resolvedCommand];
 		if (opts.scriptPath !== undefined) {
 			// Validate up front so a missing/unreadable script produces the same EC -1 spawn-error line
-			// as an ENOENT on spawn, rather than relying on `sh`'s stderr wording.
+			// as an ENOENT on spawn, rather than relying on the shell's stderr wording.
 			const resolvedScript = resolvePath(opts.cwd, opts.scriptPath);
 			try {
 				const stat = statSync(resolvedScript);
@@ -436,7 +492,7 @@ export async function runCommand(opts: RunCommandOptions): Promise<RunCommandRes
 			}
 		}
 		try {
-			child = spawn("sh", spawnArgs, {
+			child = spawn(shellConfig.shell, spawnArgs, {
 				cwd: opts.cwd,
 				env: opts.env ?? process.env,
 				detached: true,

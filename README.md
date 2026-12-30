@@ -4,7 +4,7 @@ SQLite-backed tool output store for Pi. Replaces built-in `bash` with five tools
 
 | Tool | Purpose |
 |---|---|
-| `spool-execute` | Run a shell command with `command` **or** `script_path` (a script file run with `sh`, ideal with `write` for multi-line scripts without quoting gymnastics; must resolve inside `cwd` after symlinks and be ≤1 MiB), plus `expected_ec` (`0`, `"any"`, or a list like `[0,1]` for grep pipelines), `purpose`, optional `cwd`/`timeout_ms`/`output_lines`; store every stdout/stderr line in SQLite and return a short tail by default (last 2 lines / ≤256 chars, with a `next:` pointer to earlier lines and a call ID) to keep context lean; `output_lines` (`0`, positive `N`, or `"all"`) controls inline line text while full output always stays in SQLite |
+| `spool-execute` | Run a shell command in the working directory with `command` **or** `script_path` (script file confined inside `cwd` after symlinks, ≤1 MiB, ideal with `write` for multi-line scripts), honoring Pi's Bash settings (`shellPath`, `shellCommandPrefix`); usually pass only `command`: small outputs return directly, large ones return a short tail (last 2 lines / ≤256 chars, with a `next:` pointer to earlier lines and a call ID) while captured output stays in SQLite; `output_lines` (`0`, positive `N`, or `"all"`) overrides returned line text, and `expected_ec` defaults to `0` (`"any"` or `[0,1]` when multiple exit codes are acceptable) |
 | `spool-query` | Inspect a stored call's output — deterministic modes (`lines`, `errors`, `head`, `tail`, `around`, `summary`) with filters (`pattern`, `regex`, `stream`, `start_line`, `end_line`, `limit`, `offset`) **or** `question` for an ephemeral LLM over a small bounded window; clipped sequential results include `; next: ...` paging metadata (`next_offset`, `remaining`, optional `next_start_line` / `next_end_line`); also returns typed `structuredContent` (`outputSchema`) with matched/rendered line numbers, line ranges, paging fields, and the LLM `answer` text for codemode scripts |
 | `spool-investigate` | Bounded, tool-using ephemeral LLM for large/unfamiliar output: its only tool is a read-only `read_lines` over this call's stored lines (no shell, no files, no main-session context), capped turns (default 6, max 16) and a per-turn cumulative `maxLinesPerTurn` budget (default 300, max 1000), initial `stream`/`pattern`/`regex` are defaults that `read_lines` may override to follow multi-hop clues, `x-session-ephemeral: 1` on every request; returns the answer plus disclosed line ranges seen |
 | `spool-list` | Find call IDs by purpose, command, date, session, or exit-code mismatch (`ec` rows show `exp any`, `exp 0|1`, etc.), **or** search stored stdout/stderr output text with `output_pattern` (+ `output_regex`) to get a matching snippet per call — turning the DB into a searchable memory; also returns typed `structuredContent` (`outputSchema`) with `rows`, snippet fields, counts, and degradation flags for codemode scripts |
@@ -48,8 +48,9 @@ rejected with structured errors. The default `purpose` for `script_path` is clip
 positions per stream, whereas `[stream:line_no]` labels are per-stream), `matched_line_nos` / `shown_line_nos`
 (per-stream line numbers), `matched`, `total`, `truncated`, optional paging fields (`next_offset`, `remaining`,
 `next_start_line`, `next_end_line`), `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), and
-optional degradation flags so codemode scripts can consume exact line numbers, answers, range summaries, and
-matcher status directly. Paging pointers are emitted only for sequential head-to-tail selections (`mode: lines` /
+optional degradation flags (including `matchedApproximate` when a scan cap or regex budget makes `matched`
+only a lower bound, disclosed as `; matched count approximate` in the header) so codemode scripts can consume
+exact line numbers, answers, range summaries, and matcher status directly. Paging pointers are emitted only for sequential head-to-tail selections (`mode: lines` /
 `head` and `tail`), never for the non-contiguous `around`, `errors`, or `summary` modes (which keep only their
 honest `; truncated` / omission disclosures) and never for text-only line clipping. For `lines` / `head`, clipped
 results append `; next: offset=<next_offset> (<remaining> more matched)`, plus optional `; start_line=<lastShownLine + 1>`
@@ -71,7 +72,7 @@ numbered body lines are dropped with `… [result clipped]` until the pointer an
 actually shown (falling back to `mode=errors, or start_line=1` when no numbered line survives), so dropped lines
 are never skipped. Clipped `output_lines: "all"` results use the same disclosure-preserving body shrink
 (without a preview pointer) so the clip note, `Hint:`, and diagnostic notes survive.
-Default tail results use only a concise bounded hint (`Hint: full output in SQLite as <id>; call spool-query for filters/question.`), while explicit `output_lines: N` / `0` stubs and deterministic `spool-query` results keep the full query menu, and `output_lines: "all"` uses a short inline hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.`).
+Hints are conditional to save context: default-tail results use a concise bounded hint (`Hint: full output in SQLite as <id>; call spool-query for filters/question.`), small `output_lines: N` / `0` stubs use a compact hint (`Hint: stored as <id>; spool-query for output.`) rather than spending ~280 chars on the query menu, and `output_lines: "all"` uses a short inline hint (`Hint: full output above (also in SQLite); call spool-query for filters/question.`). The full `QUERY_MENU` is reserved for results where meaningful output was omitted/truncated (>20 stored lines omitted, or capture capped), plus truncated or degraded deterministic `spool-query` results; complete `spool-query` results use a short hint (`Hint: on id "<id>", spool-query supports filters and questions.`). Passing `around=<N>` to `spool-query` with `mode` omitted implies `mode: "around"` (just as `question` implies LLM mode).
 When stderr contains a shell parse error, `spool-execute` adds
 `Note: shell syntax error; use script_path with write for multi-line or complex commands.`
 
@@ -91,14 +92,24 @@ truthful clipping disclosure). `output_lines` lets you override the default with
 positive integer `N` for at most the last `N` stored lines in arrival order (`showing last <shown> of
 <total> lines (output_lines=<N>); full output in SQLite`, with the same one-step backward `next:` pointer to
 the immediately preceding block),
-or `"all"` for full inline output. `details.outputLines` and `details.outputLinesLimited` report the
-delivered line count and whether lines were omitted for all modes (default tail N=2); `details.inline`
-is true only for `"all"` when not clipped.
+or `"all"` for full inline output. When capture itself was capped (`run.truncated`, e.g. `maxBytesPerStream` /
+`maxLinesPerStream`), `"all"` never claims "full output included inline": its header says
+`(output_lines=all; captured output included inline; stored output was capped during capture; SQLite ID ...)`,
+its hint mentions the capped SQLite copy, and `details.inline` is `false`. `details.outputLines` and
+`details.outputLinesLimited` report the delivered line count and whether lines were omitted for all modes
+(default tail N=2); `details.inline` is true only for `"all"` when neither display-clipped nor capture-truncated.
+
+Commands honor Pi's Bash settings (`shellPath`, `shellCommandPrefix`) via `resolveShellConfig`, with Bash as
+the default Unix shell; the `spool-execute` description is intentionally short (~3 sentences), with SQLite,
+`realpath`, and 1 MiB script details documented in the parameter descriptions and `CONTRACT.md`. Guideline
+rules keep `expected_ec` and `purpose` optional for ordinary commands.
 
 `spool-list` likewise declares `outputSchema` and returns `structuredContent` with `rows` (`id`, `ec`,
 `expected_ec`, `purpose`, `stdout_lines`, `stderr_lines`, and optional `snippet`, `snippet_stream`,
-`snippet_line_no`), `count`, `scannedCalls`, `scanCapped`, `scannedLines`, and optional degradation flags so
-codemode scripts can consume list results without parsing the bounded text.
+`snippet_line_no`), `count`, `scannedCalls`, `scanCapped`, `scannedLines`, and optional degradation flags
+(including `matchedApproximate` with a `; matched count approximate` header disclosure when a scan cap or
+regex budget makes matches approximate) so codemode scripts can consume list results without parsing the
+bounded text.
 
 The database uses SQLite WAL mode, so committed calls survive a Pi crash and remain available for post-crash
 forensics (`/spool path` shows the file location).

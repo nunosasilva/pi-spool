@@ -158,6 +158,7 @@ async function withDbErrorRunner(dbErrorText, fn) {
 			"./runner.ts": {
 				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
 				runCommand: async (opts) => ({
 					...(await runnerModule.runCommand(opts)),
 					dbError: dbErrorText,
@@ -202,9 +203,9 @@ test("registers 5 tools and /spool command", () => {
 		assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0);
 	}
 	const execute = tools.get("spool-execute");
-	assert.match(execute.promptSnippet, /expected_ec/);
+	assert.ok(execute.parameters.properties.expected_ec);
 	assert.ok(execute.promptGuidelines.some((rule) => rule.includes("expected_ec")));
-	assert.match(execute.description, /expected_ec/);
+	assert.match(execute.description, /Bash settings/);
 });
 
 test("session_start removes bash, preserves read/edit/write, and adds our 5 tools", async () => {
@@ -501,6 +502,7 @@ test("spool-execute surfaces runCommand dbError as an error result", async () =>
 			"./runner.ts": {
 				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
 				runCommand: async (opts) => ({
 					...(await runnerModule.runCommand(opts)),
 					dbError: "appendLines: disk full; finishCall: db closed",
@@ -630,6 +632,7 @@ test("spool-execute bounds final dbError text and error catch messages", async (
 			"./runner.ts": {
 				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
 				runCommand: async (opts) => {
 					if (thrownError) throw new Error(thrownError);
 					return {
@@ -1091,9 +1094,9 @@ test("spool-execute script_path runs a multi-line script file without shell quot
 		assert.match(textOf(bad), /exactly one of command or script_path/);
 	}
 	assert.match(tools.get("spool-execute").promptGuidelines.join(" "), /script_path/);
-	assert.match(tools.get("spool-execute").description, /script_path/);
 	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /relative to cwd or absolute/);
-	assert.match(tools.get("spool-execute").description, /1 MiB/);
+	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /realpath/);
+	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /strictly inside cwd/);
 	assert.match(tools.get("spool-execute").promptGuidelines.join(" "), /1 MiB/);
 	assert.match(tools.get("spool-execute").parameters.properties.script_path.description, /<= 1 MiB/);
 });
@@ -1634,6 +1637,7 @@ test("spool-execute script_path passes canonical realpaths to runCommand to clos
 			"./runner.ts": {
 				formatExpectedEc: runnerModule.formatExpectedEc,
 				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: runnerModule.resolveShellConfig,
 				runCommand: async (opts) => {
 					captured = { scriptPath: opts.scriptPath, cwd: opts.cwd, command: opts.command };
 					return runnerModule.runCommand(opts);
@@ -2027,8 +2031,8 @@ test("flexible expected_ec accepts any and [0,1] across execute, query, and list
 	assert.ok(Array.isArray(executeProps.anyOf), "expected_ec must be a union");
 	assert.ok(executeProps.anyOf.some((option) => option.const === "any"));
 	assert.ok(executeProps.anyOf.some((option) => option.type === "array"));
-	assert.match(tools.get("spool-execute").description, /"any"/);
-	assert.match(tools.get("spool-execute").description, /\[0,1\]/);
+	assert.match(executeProps.description, /"any"/);
+	assert.match(executeProps.description, /\[0,1\]/);
 	assert.ok(tools.get("spool-execute").promptGuidelines.some((rule) => rule.includes('"any"') && rule.includes("[0,1]")));
 
 	const anyExit = await callTool("spool-execute", {
@@ -2220,7 +2224,9 @@ test("spool-execute output_lines: N renders last N stored lines with arrival-seq
 	assert.deepEqual(numberedLines(text), ["[stdout:5] e", "[stderr:1] E1", "[stderr:2] E2"]);
 	assert.match(text, /showing last 3 of 7 lines \(output_lines=3\); full output in SQLite/);
 	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} mode=errors, or spool-investigate for earlier lines`));
-	assert.match(text, /Hint: stored output is in SQLite as .*mode=lines\|errors/);
+	// Small output: a short hint avoids spending ~280 chars on the full query menu.
+	assert.match(text, new RegExp(`Hint: stored as ${res.details.id}; spool-query for output\\.`));
+	assert.equal(text.includes("mode=lines|errors"), false);
 	assert.equal(text.includes("preview stdout"), false);
 	assert.equal(text.includes("preview stderr"), false);
 
@@ -2561,24 +2567,172 @@ test("spool-execute default tail keeps diagnostic notes, range summary, and dura
 	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
 });
 
-test("spool-execute model-facing description, snippet, and guidelines teach context economy", () => {
+test("spool-execute model-facing description, snippet, and guidelines stay concise and teach context economy", () => {
 	const execute = tools.get("spool-execute");
-	assert.match(execute.description, /short tail \(last 2 lines, at most 256 chars\)/);
-	assert.match(execute.description, /stored in SQLite and queryable via spool-query/);
-	assert.match(execute.description, /output_lines: "all"[\s\S]*survey\/read commands/);
-	assert.match(execute.description, /output_lines: 0 when only the exit code matters/);
-	assert.match(execute.promptSnippet, /short tail/);
-	assert.match(execute.promptSnippet, /output_lines: 'all'\|N\|0/);
+	assert.ok(execute.description.length <= 450, `description should be concise: ${execute.description.length}`);
+	assert.match(execute.description, /Execute a shell command in the working directory/);
+	assert.match(execute.description, /Bash settings/);
+	assert.match(execute.description, /spool-query/);
+	assert.match(execute.description, /output_lines/);
+	assert.match(execute.promptSnippet, /call ID/);
+	assert.match(execute.promptSnippet, /output_lines/);
+	assert.ok(execute.promptGuidelines.length <= 5, "keep guidelines to 4-5 crisp rules");
+	const joined = execute.promptGuidelines.join(" ");
+	assert.equal(joined.includes("Always pass expected_ec"), false);
+	assert.equal(joined.includes("Include a short purpose"), false);
+	assert.ok(
+		execute.promptGuidelines.some((rule) =>
+			rule.includes("Omit `expected_ec` for ordinary commands") &&
+			rule.includes('use `[0,1]` or `"any"`') &&
+			rule.includes("Add a short `purpose` only when")),
+		"guidelines should make expected_ec and purpose optional",
+	);
 	assert.ok(
 		execute.promptGuidelines.some((rule) =>
 			rule.includes("spool-execute") &&
-			rule.includes("short tail by default") &&
+			rule.includes("short tail") &&
 			rule.includes("output_lines: 'all'") &&
 			rule.includes("output_lines: 0") &&
-			rule.includes("spool-query with the returned ID")),
+			rule.includes("SQLite")),
 		"prompt guidelines must teach the short-tail default and when to opt into full output",
 	);
 	assert.match(execute.parameters.properties.output_lines.description, /last 2 lines/);
 	assert.match(execute.parameters.properties.output_lines.description, /256 chars/);
 	assert.match(execute.parameters.properties.output_lines.description, /survey\/read commands/);
+	assert.match(execute.parameters.properties.output_lines.description, /5 MiB and 50000 lines/);
+});
+
+test("query menu is conditional: short hints for small results, full menu when output was omitted or truncated", async () => {
+	const menuToken = "mode=lines|errors|head|tail|around|summary|llm";
+	const small = await callTool("spool-execute", { command: "printf 'one\\ntwo\\n'", output_lines: 0 });
+	const smallText = textOf(small);
+	assert.equal(small.details.outputLines, 0);
+	assert.ok(smallText.length < 400, `small output_lines: 0 stub should stay compact: ${smallText.length}`);
+	assert.equal(smallText.includes(menuToken), false);
+	assert.match(smallText, /Hint: stored as .*; spool-query for output\./);
+
+	const large = await callTool("spool-execute", { command: "seq 1 60", output_lines: 0 });
+	const largeText = textOf(large);
+	assert.equal(large.details.outputLines, 0);
+	assert.match(largeText, /Hint: stored output is in SQLite as .*mode=lines\|errors/);
+	assert.ok(largeText.includes(menuToken), "omitted large output should get the full query menu");
+
+	const completeQuery = await callTool("spool-query", { id: small.details.id });
+	assert.equal(completeQuery.isError, undefined);
+	assert.equal(textOf(completeQuery).includes(menuToken), false, "complete query uses a short hint");
+	assert.match(textOf(completeQuery), /Hint: on id "[^"]+", spool-query supports filters and questions\./);
+
+	const truncatedQuery = await callTool("spool-query", { id: large.details.id, limit: 5 });
+	assert.match(textOf(truncatedQuery), new RegExp(menuToken), "truncated query keeps the full query menu");
+});
+
+test('spool-execute output_lines: "all" never claims full output inline when capture was truncated', async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_LINES = "3";
+	try {
+		const res = await callTool("spool-execute", { command: "seq 1 20", output_lines: "all" });
+		const text = textOf(res);
+		assert.equal(res.details.truncated, true);
+		assert.equal(res.details.inline, false);
+		assert.equal(text.includes("full output included inline"), false);
+		assert.equal(text.includes("full output above"), false);
+		assert.equal(text.includes("full output in SQLite"), false);
+		assert.match(text, /captured output included inline; stored output was capped during capture; SQLite ID/);
+		assert.match(text, /Hint: captured output above \(SQLite copy was capped\)/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_LINES;
+		await fire("session_shutdown");
+	}
+});
+
+test("matchedApproximate is disclosed in header, details, and structuredContent when a scan is capped", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'needle\\n'", purpose: "approx-flags" });
+	assert.ok(tools.get("spool-query").outputSchema.properties.matchedApproximate);
+	assert.ok(tools.get("spool-list").outputSchema.properties.matchedApproximate);
+	assert.equal(seeded.details.truncated, false);
+
+	const originalGetLines = dbModule.ToolCallsDB.prototype.getLines;
+	dbModule.ToolCallsDB.prototype.getLines = function (id, filter) {
+		return { ...originalGetLines.call(this, id, filter), scanCapped: true };
+	};
+	try {
+		const q = await callTool("spool-query", { id: seeded.details.id, pattern: "needle" });
+		assert.equal(q.isError, undefined);
+		assert.match(textOf(q), /; matched count approximate/);
+		assert.equal(q.details.matchedApproximate, true);
+		assert.equal(q.structuredContent.matchedApproximate, true);
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
+	}
+
+	const originalList = dbModule.ToolCallsDB.prototype.listCallsWithMatches;
+	dbModule.ToolCallsDB.prototype.listCallsWithMatches = function (opts) {
+		return { ...originalList.call(this, opts), scanCapped: true, scannedCalls: 2, scannedLines: 5000 };
+	};
+	try {
+		const l = await callTool("spool-list", { output_pattern: "needle" });
+		assert.equal(l.isError, undefined);
+		assert.match(textOf(l).split("\n")[0], /; matched count approximate/);
+		assert.equal(l.details.matchedApproximate, true);
+		assert.equal(l.structuredContent.matchedApproximate, true);
+	} finally {
+		dbModule.ToolCallsDB.prototype.listCallsWithMatches = originalList;
+	}
+});
+
+test("spool-query around=<N> implies mode around when mode is omitted", async () => {
+	const seeded = await callTool("spool-execute", { command: "seq 1 10", purpose: "around-auto" });
+	const auto = await callTool("spool-query", { id: seeded.details.id, pattern: "^5$", around: 1 });
+	assert.equal(auto.isError, undefined);
+	assert.equal(auto.details.mode, "around");
+	assert.deepEqual(numberedLines(textOf(auto)), ["[stdout:4] 4", "[stdout:5] 5", "[stdout:6] 6"]);
+	assert.match(textOf(auto), /showing 3 lines \(1 of 1 matched \+ 2 context lines/);
+
+	const conflict = await callTool("spool-query", { id: seeded.details.id, mode: "lines", pattern: "^5$", around: 1 });
+	assert.equal(conflict.isError, true);
+	assert.match(textOf(conflict), /around is only valid with mode "around"/);
+});
+
+test("spool-execute passes Pi Bash settings (shellPath, shellCommandPrefix) into runCommand", async () => {
+	const runnerModule = await jiti.import("../runner.ts");
+	let captured;
+	const jitiCapture = createJiti(import.meta.url, {
+		interopDefault: true,
+		moduleCache: false,
+		fsCache: false,
+		virtualModules: {
+			"@earendil-works/pi-coding-agent": { getAgentDir: () => join(dir, "agent") },
+			"./runner.ts": {
+				formatExpectedEc: runnerModule.formatExpectedEc,
+				generateCallId: runnerModule.generateCallId,
+				resolveShellConfig: (shellPath, commandPrefix) => {
+					captured = { shellPath, commandPrefix };
+					return runnerModule.resolveShellConfig(shellPath, commandPrefix);
+				},
+				runCommand: async (opts) => {
+					captured.shellConfig = opts.shellConfig;
+					return runnerModule.runCommand(opts);
+				},
+			},
+			...(existsSync(typeboxPath) ? {} : { typebox: { Type: minimalType } }),
+		},
+		...(existsSync(typeboxPath) ? { alias: { typebox: typeboxPath } } : {}),
+	});
+	const isolated = makePi();
+	(await jitiCapture.import("../index.ts")).default(isolated.pi);
+	const settingsCtx = makeCtx(isolated.pi, {
+		getSettings: () => ({ shellPath: "/bin/bash", shellCommandPrefix: "export PI_SPOOL_SETTINGS_TEST=ok" }),
+	});
+	try {
+		const res = await isolated.tools.get("spool-execute").execute(
+			"call-settings", { command: "printf '%s\\n' \"$PI_SPOOL_SETTINGS_TEST\"" }, undefined, () => {}, settingsCtx.ctx,
+		);
+		assert.equal(res.isError, undefined);
+		assert.equal(captured.shellPath, "/bin/bash");
+		assert.equal(captured.commandPrefix, "export PI_SPOOL_SETTINGS_TEST=ok");
+		assert.equal(captured.shellConfig.shell, "/bin/bash");
+		assert.equal(captured.shellConfig.commandPrefix, "export PI_SPOOL_SETTINGS_TEST=ok");
+	} finally {
+		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, settingsCtx.ctx);
+	}
 });

@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { db as dbMod, runner as runnerMod, tempDir, cleanupDir } from "./harness.mjs";
 
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
 const { ToolCallsDB, expectedEcFromSpec, encodeExpectedEcSpec } = dbMod;
-const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc } = runnerMod;
+const { generateCallId, runCommand, matchesExpectedEc, formatExpectedEc, resolveShellConfig } = runnerMod;
 
 function withTemp(t, prefix = "pi-spool-robust-") {
 	const dir = tempDir(prefix);
@@ -420,4 +420,58 @@ test("runner: scriptPath respects abort and concurrent executions stay isolated"
 	} finally {
 		clearTimeout(timer);
 	}
+});
+
+test("runner: resolveShellConfig with custom shellPath and commandPrefix runs Bash syntax", async (t) => {
+	const { database, dir } = newDB(t);
+	writeFileSync(join(dir, "package.json"), "{}\n");
+	const shellConfig = resolveShellConfig("/bin/bash", "export PI_SPOOL_ROBUST_PREFIX=prefix-ok");
+	const result = await runCommand(runOpts(database, dir, {
+		command: "[[ -f package.json ]] && printf '%s\\n' \"${PI_SPOOL_ROBUST_PREFIX}\"{_a,_b}",
+		shellConfig,
+	}));
+	assert.equal(result.actualEc, 0);
+	assert.deepEqual(
+		database.getLines(result.id).lines.map((l) => l.text),
+		["prefix-ok_a", "prefix-ok_b"],
+	);
+});
+
+test("runner: shellConfig selects custom shell and args in command and scriptPath modes", async (t) => {
+	const { database, dir } = newDB(t);
+	const wrapper = join(dir, "custom-shell.sh");
+	const argLog = join(dir, "shell-args.txt");
+	writeFileSync(wrapper, [
+		"#!/bin/bash",
+		`printf '%s\\n' "$@" >> "${argLog}"`,
+		'exec /bin/bash "$@"',
+		"",
+	].join("\n"));
+	chmodSync(wrapper, 0o755);
+	const shellConfig = { shell: wrapper, args: ["-c"] };
+
+	const command = await runCommand(runOpts(database, dir, {
+		command: "printf '%s\\n' {1..3}",
+		shellConfig,
+	}));
+	assert.equal(command.actualEc, 0);
+	assert.deepEqual(
+		database.getLines(command.id).lines.map((l) => l.text),
+		["1", "2", "3"],
+	);
+	const commandArgs = readFileSync(argLog, "utf8").trimEnd().split("\n");
+	assert.deepEqual(commandArgs, ["-c", "printf '%s\\n' {1..3}"]);
+
+	const scriptPath = join(dir, "task.sh");
+	writeFileSync(scriptPath, "printf '%s\\n' script-ok\n");
+	const script = await runCommand(runOpts(database, dir, {
+		command: `[script:${scriptPath}]`,
+		scriptPath,
+		shellConfig,
+	}));
+	assert.equal(script.actualEc, 0);
+	assert.deepEqual(database.getLines(script.id).lines.map((l) => l.text), ["script-ok"]);
+	const scriptArgs = readFileSync(argLog, "utf8").trimEnd().split("\n");
+	assert.equal(scriptArgs.length, commandArgs.length + 1);
+	assert.deepEqual(scriptArgs.slice(commandArgs.length), [scriptPath]);
 });

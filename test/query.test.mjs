@@ -107,6 +107,22 @@ test("selectLlmWindow prioritizes stderr, error-ish lines, and stdout head/tail 
 	assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
 });
 
+test("selectLlmWindow prioritizes uppercase FAIL lines as error-ish", () => {
+	const lines = [
+		line(1, "stdout", 1, "head one"),
+		line(2, "stdout", 2, "plain two"),
+		line(3, "stdout", 3, "plain three"),
+		line(4, "stdout", 4, "plain four"),
+		line(5, "stdout", 5, "FAIL: build broke"),
+		line(6, "stdout", 6, "tail six"),
+	];
+	const result = { lines, matched_count: lines.length, total_lines: lines.length, truncated: false };
+	const selected = selectLlmWindow(result, { llmInputLines: 3, llmInputChars: 60000 });
+	assert.equal(selected.length, 3);
+	assert.ok(formatLines(selected).includes("[stdout:5] FAIL: build broke"), "FAIL must be prioritized over plain lines");
+	assert.deepEqual(selected.map((l) => l.seq), [1, 5, 6]);
+});
+
 test("selectLlmWindow enforces hard line and char caps", () => {
 	const lines = Array.from({ length: 40 }, (_, i) =>
 		line(i + 1, "stdout", i + 1, `row ${i + 1} ${"x".repeat(20)}`),

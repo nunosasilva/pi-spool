@@ -961,9 +961,10 @@ test("spool-execute script_path composes with a written script and resolves rela
 	assert.match(textOf(both), /exactly one of command or script_path/);
 
 	const executeTool = tools.get("spool-execute");
-	assert.match(executeTool.description, /realpath/);
-	assert.match(executeTool.description, /1 MiB/);
-	assert.ok(executeTool.promptGuidelines.some((rule) => rule.includes("symlinks escaping cwd")));
+	const scriptProp = executeTool.parameters.properties.script_path;
+	assert.match(scriptProp.description, /realpath/);
+	assert.match(scriptProp.description, /1 MiB/);
+	assert.match(scriptProp.description, /symlinks escaping cwd/);
 });
 
 test("spool-query structuredContent reports accurate line numbers under display clipping and in llm mode", async () => {
