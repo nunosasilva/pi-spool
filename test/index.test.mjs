@@ -2785,3 +2785,185 @@ test("spool-execute passes Pi Bash settings (shellPath, shellCommandPrefix) into
 		for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, settingsCtx.ctx);
 	}
 });
+
+test("spool-query mode count counts matching lines by pattern, stream, and line range without dumping lines", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "printf 'ERROR one\\nok\\nERROR two\\n'; printf 'ERROR err\\nok2\\n' >&2",
+		purpose: "count-mode-seed",
+	});
+	const id = seeded.details.id;
+	const all = await callTool("spool-query", { id, mode: "count", pattern: "ERROR" });
+	assert.equal(all.isError, undefined);
+	assert.equal(textOf(all), `id: ${id}  ec: 0 (expected 0)\ncount: 3 matching lines (of 5 stored)`);
+	assert.deepEqual(numberedLines(textOf(all)), []);
+	assert.equal(textOf(all).includes("Hint:"), false);
+	assert.deepEqual(all.structuredContent, {
+		id,
+		mode: "count",
+		matched_line_nos: [],
+		shown_line_nos: [],
+		matched: 3,
+		total: 5,
+		truncated: false,
+		count: 3,
+		exists: true,
+	});
+	assert.deepEqual(all.details, all.structuredContent);
+
+	const stderrOnly = await callTool("spool-query", { id, mode: "count", pattern: "ERROR", stream: "stderr" });
+	assert.equal(stderrOnly.isError, undefined);
+	assert.equal(textOf(stderrOnly), `id: ${id}  ec: 0 (expected 0)\ncount: 1 matching lines (of 5 stored)`);
+	assert.equal(stderrOnly.structuredContent.count, 1);
+	assert.equal(stderrOnly.structuredContent.total, 5);
+
+	const ranged = await callTool("spool-query", {
+		id, mode: "count", pattern: "ERROR", stream: "stdout", start_line: 3, end_line: 3,
+	});
+	assert.equal(ranged.structuredContent.count, 1);
+	const noPattern = await callTool("spool-query", { id, mode: "count" });
+	assert.equal(noPattern.structuredContent.count, 5);
+	const literal = await callTool("spool-query", { id, mode: "count", pattern: "error", regex: false });
+	assert.equal(literal.structuredContent.count, 3);
+});
+
+test("spool-query mode exists reports true/false with match count and compact text", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "printf 'alpha\\nERROR one\\nbeta\\n'",
+		purpose: "exists-mode-seed",
+	});
+	const id = seeded.details.id;
+	const yes = await callTool("spool-query", { id, mode: "exists", pattern: "ERROR" });
+	assert.equal(yes.isError, undefined);
+	assert.equal(textOf(yes), `id: ${id}  ec: 0 (expected 0)\nexists: true (1 matching lines)`);
+	assert.deepEqual(yes.structuredContent, {
+		id,
+		mode: "exists",
+		matched_line_nos: [],
+		shown_line_nos: [],
+		matched: 1,
+		total: 3,
+		truncated: false,
+		count: 1,
+		exists: true,
+	});
+	assert.deepEqual(yes.details, yes.structuredContent);
+
+	const no = await callTool("spool-query", { id, mode: "exists", pattern: "NEVER_PRESENT" });
+	assert.equal(no.isError, undefined);
+	assert.equal(textOf(no), `id: ${id}  ec: 0 (expected 0)\nexists: false (0 matching lines)`);
+	assert.deepEqual(no.structuredContent, {
+		id,
+		mode: "exists",
+		matched_line_nos: [],
+		shown_line_nos: [],
+		matched: 0,
+		total: 3,
+		truncated: false,
+		count: 0,
+		exists: false,
+	});
+	assert.deepEqual(numberedLines(textOf(no)), []);
+});
+
+test("count/exists disclose matchedApproximate under a scan cap and degradation flags", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'needle\\n'", purpose: "count-approx" });
+	const id = seeded.details.id;
+	const originalGetLines = dbModule.ToolCallsDB.prototype.getLines;
+	dbModule.ToolCallsDB.prototype.getLines = function (callId, filter) {
+		return { ...originalGetLines.call(this, callId, filter), scanCapped: true };
+	};
+	try {
+		for (const mode of ["count", "exists"]) {
+			const res = await callTool("spool-query", { id, mode, pattern: "needle" });
+			assert.equal(res.isError, undefined);
+			assert.match(textOf(res), /; matched count approximate/);
+			assert.equal(res.details.matchedApproximate, true);
+			assert.equal(res.structuredContent.matchedApproximate, true);
+			assert.equal(res.structuredContent.count, 1);
+			assert.equal(res.structuredContent.exists, true);
+		}
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
+	}
+
+	dbModule.ToolCallsDB.prototype.getLines = function (callId, filter) {
+		return { ...originalGetLines.call(this, callId, filter), budgetExceeded: true };
+	};
+	try {
+		const res = await callTool("spool-query", { id, mode: "count", pattern: "needle" });
+		assert.equal(res.isError, undefined);
+		assert.match(textOf(res), /; matched count approximate/);
+		assert.match(textOf(res), /; regex budget exceeded — partial results/);
+		assert.equal(res.details.budgetExceeded, true);
+		assert.equal(res.structuredContent.budgetExceeded, true);
+		assert.equal(res.structuredContent.matchedApproximate, true);
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = originalGetLines;
+	}
+});
+
+test("count/exists reject limit, offset, around, and question with clear errors", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'alpha\\nbeta\\n'", purpose: "count-conflicts" });
+	const id = seeded.details.id;
+	for (const mode of ["count", "exists"]) {
+		for (const [key, value] of [["limit", 1], ["offset", 1], ["around", 1], ["question", "How many?"]]) {
+			const res = await callTool("spool-query", { id, mode, [key]: value });
+			assert.equal(res.isError, true, `${mode} should reject ${key}`);
+			assert.match(textOf(res), new RegExp(`${mode} mode does not support ${key}`));
+			assert.match(textOf(res), /stream, pattern, regex, start_line, or end_line/);
+		}
+		const ok = await callTool("spool-query", {
+			id, mode, pattern: "beta", regex: false, stream: "stdout", start_line: 2, end_line: 2,
+		});
+		assert.equal(ok.isError, undefined);
+		assert.equal(ok.structuredContent.count, 1);
+	}
+	const badRange = await callTool("spool-query", { id, mode: "count", start_line: 3, end_line: 1 });
+	assert.equal(badRange.isError, true);
+	assert.match(textOf(badRange), /start_line must be <= end_line/);
+});
+
+test("count/exists declare schema fields and keep large outputs compact within the context cap", async () => {
+	const schema = tools.get("spool-query").outputSchema;
+	for (const key of ["count", "exists"]) {
+		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
+		assert.equal(schema.required.includes(key), false);
+	}
+	assert.equal(schema.properties.count.type, "integer");
+	assert.equal(schema.properties.exists.type, "boolean");
+
+	const seeded = await callTool("spool-execute", {
+		command: "for i in $(seq 1 600); do printf 'LINE_%03d needle\\n' \"$i\"; done",
+		purpose: "count-compact",
+	});
+	const id = seeded.details.id;
+	const res = await callTool("spool-query", { id, mode: "count", pattern: "needle" });
+	assert.equal(res.isError, undefined);
+	assert.equal(res.structuredContent.count, 600);
+	assert.equal(res.structuredContent.matched, 600);
+	assert.equal(res.structuredContent.total, 600);
+	assert.equal(res.structuredContent.exists, true);
+	for (const [key, value] of Object.entries(res.structuredContent)) {
+		assert.ok(schema.properties[key], `structuredContent.${key} should be declared in outputSchema`);
+		const expectedType = Array.isArray(value) ? "array" : typeof value === "number" ? "integer" : typeof value;
+		assert.equal(expectedType, schema.properties[key].type);
+	}
+	const text = textOf(res);
+	assert.equal(text, `id: ${id}  ec: 0 (expected 0)\ncount: 600 matching lines (of 600 stored)`);
+	assert.ok(text.length < 200, "count text should stay compact");
+	assert.deepEqual(numberedLines(text), []);
+	assert.equal(text.includes("LINE_"), false);
+
+	const linesMode = await callTool("spool-query", { id, mode: "lines", limit: 2 });
+	assert.equal("count" in linesMode.structuredContent, false);
+	assert.equal("exists" in linesMode.structuredContent, false);
+
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		const tight = await callTool("spool-query", { id, mode: "exists", pattern: "needle" });
+		assert.ok(textOf(tight).length <= 2048);
+		assert.match(textOf(tight), /exists: true \(600 matching lines\)/);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+	}
+});

@@ -1360,5 +1360,9 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		assert.match(doc, /one-step/i, `${label} should document the one-step backward pointer`);
 		assert.match(doc, /not.*endless backward chain/i, `${label} should reject endless backward chaining`);
 		assert.match(doc, /start_line.*end_line/, `${label} should document explicit start_line/end_line paging`);
+		assert.match(doc, /mode: "count"/, `${label} should document count mode`);
+		assert.match(doc, /mode: "exists"/, `${label} should document exists mode`);
+		assert.match(doc, /count\?: number/, `${label} should document count in outputSchema`);
+		assert.match(doc, /exists\?: boolean/, `${label} should document exists in outputSchema`);
 	}
 });

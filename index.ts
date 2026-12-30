@@ -840,9 +840,14 @@ const queryParameters = Type.Object({
 				Type.Literal("tail"),
 				Type.Literal("errors"),
 				Type.Literal("summary"),
+				Type.Literal("count", { description: "Return number of matching lines without loading them into context" }),
+				Type.Literal("exists", { description: "Return whether any line matches" }),
 				Type.Literal("llm"),
 			],
-			{ description: "Deterministic mode (default lines; errors = stderr head/tail and stdout head/tail), or llm for an ephemeral model answer" },
+			{
+				description:
+					"Deterministic mode (default lines; errors = stderr head/tail and stdout head/tail; count/exists = cheap deterministic answers), or llm for an ephemeral model answer",
+			},
 		),
 	),
 	pattern: Type.Optional(
@@ -926,6 +931,8 @@ const queryOutputSchema = Type.Object({
 	),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
 	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
+	count: Type.Optional(Type.Integer({ description: "Number of matching lines (count/exists modes)" })),
+	exists: Type.Optional(Type.Boolean({ description: "Whether any line matches (count/exists modes)" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
 	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
@@ -1546,11 +1553,11 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
-			"Inspect stored command output by call ID with exact [stream:line_no] lines or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset.",
-		promptSnippet: "Inspect stored command output by ID: exact line filters or ephemeral LLM question",
+			"Inspect stored command output by call ID with exact [stream:line_no] lines, cheap count/exists answers, or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | count | exists | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset.",
+		promptSnippet: "Inspect stored command output by ID: exact line filters, count/exists, or ephemeral LLM question",
 		promptGuidelines: [
-			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context.",
-			"Prefer deterministic modes (lines, errors, head, tail, around, summary) with filters for exact lines; pass around=<N> to imply mode around, or question / mode llm only for summarization or interpretation.",
+			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context; use mode count or exists with pattern/stream for cheap deterministic answers without loading matching lines.",
+			"Prefer deterministic modes (lines, errors, head, tail, around, summary, count, exists) with filters for exact lines; pass around=<N> to imply mode around, or question / mode llm only for summarization or interpretation.",
 		],
 		parameters: queryParameters,
 		outputSchema: queryOutputSchema,
@@ -1561,6 +1568,23 @@ export default function (pi: ExtensionAPI) {
 			const hasQuestion = Boolean(params.question?.trim());
 			// Passing around=<N> implies mode around, just as question implies mode llm.
 			const effectiveMode = params.mode ?? (params.around !== undefined && !hasQuestion ? "around" : undefined);
+			const countQueryMode = effectiveMode === "count" || effectiveMode === "exists" ? effectiveMode : undefined;
+			if (countQueryMode) {
+				const conflictKeys = (["limit", "offset", "around", "question"] as const).filter((key) =>
+					key === "question" ? hasQuestion : params[key] !== undefined,
+				);
+				if (conflictKeys.length > 0) {
+					return errorResult(
+						bounder.boundContext(
+							`${countQueryMode} mode does not support ${conflictKeys.join(", ")}; ` +
+								`use stream, pattern, regex, start_line, or end_line to filter`,
+						),
+					);
+				}
+				if (params.start_line !== undefined && params.end_line !== undefined && params.start_line > params.end_line) {
+					return errorResult(bounder.boundContext("start_line must be <= end_line"));
+				}
+			}
 			if (hasQuestion && params.mode !== undefined && params.mode !== "llm") {
 				return errorResult(
 					bounder.boundContext(
@@ -1583,6 +1607,45 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			try {
+				if (countQueryMode) {
+					const resolved = db.getCall(params.id);
+					if (!resolved) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
+					const result = db.getLines(resolved.id, {
+						stream: params.stream,
+						pattern: params.pattern,
+						regex: params.regex,
+						start_line: params.start_line,
+						end_line: params.end_line,
+					});
+					const flags = degradationFlags(result);
+					const matchedApproximate = Boolean(
+						(result as LineQueryResult & { scanCapped?: boolean }).scanCapped || result.budgetExceeded,
+					);
+					const notes = `${degradationNote(flags)}${matchedApproximate ? "; matched count approximate" : ""}`;
+					const n = result.matched_count;
+					const summaryLine = countQueryMode === "count"
+						? `count: ${n} matching lines (of ${result.total_lines} stored)`
+						: `exists: ${n > 0} (${n} matching lines)`;
+					const header = `id: ${resolved.id}  ec: ${resolved.actual_ec ?? "?"} (expected ${formatExpectedEc(expectedEcFromSpec(resolved.expected_ec_spec))})`;
+					const payload = {
+						id: resolved.id,
+						mode: countQueryMode,
+						matched_line_nos: [],
+						shown_line_nos: [],
+						matched: n,
+						total: result.total_lines,
+						truncated: false,
+						count: n,
+						exists: n > 0,
+						...flags,
+						...(matchedApproximate ? { matchedApproximate: true } : {}),
+					};
+					return textResult(
+						bounder.boundContext(`${header}\n${summaryLine}${notes}`),
+						payload,
+						{ ...payload },
+					);
+				}
 				if (isLlm) {
 					const resolved = db.getCall(params.id);
 					if (!resolved) return errorResult(bounder.boundContext(`Call not found: ${params.id}`));
