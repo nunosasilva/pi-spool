@@ -24,6 +24,7 @@ zero context.
 | `query.ts` | Deterministic line selection + single-turn ephemeral LLM query |
 | `investigate.ts` | Bounded multi-turn ephemeral LLM with read-only `read_lines` over stored lines |
 | `safe-regex.ts` | Hybrid native-RegExp screen + linear-time Thompson NFA fallback |
+| `shared.ts` | Shared pure helpers: storage-error classifier, degradation flags/notes, metadata clipping, forced ephemeral header |
 | `index.ts` | Extension entry: tool registration, session-start tool swap, `/spool` command |
 | `test/` | `node --test` suite (jiti loads TS from newest Pi release, see below) |
 

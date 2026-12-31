@@ -10,6 +10,8 @@ import { config as configMod, db as dbMod, findJiti, runner as runnerMod, tempDi
 const { createJiti } = createRequire(import.meta.url)(findJiti());
 const safeRegexMod = await createJiti(import.meta.url, { interopDefault: true }).import("../safe-regex.ts");
 const { compileSafeRegex, isNativeSafeRegex, requiredLiteral, requiredLiterals } = safeRegexMod;
+const sharedMod = await createJiti(import.meta.url, { interopDefault: true }).import("../shared.ts");
+const { isStorageError, storageErrorMessage } = sharedMod;
 
 const { loadConfig } = configMod;
 const { ToolCallsDB, formatRangeSummary, encodeExpectedEcSpec, expectedEcFromSpec } = dbMod;
@@ -3098,6 +3100,33 @@ test("db: pattern+tail and findFirstMatch use the multi-literal SQL prefilter", 
 	} finally {
 		database.db.prepare = realPrepare;
 	}
+});
+
+test("shared: classifies Node node:sqlite I/O errors without flagging SQL logic errors", (t) => {
+	const ioError = Object.assign(new Error("disk I/O error"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 10,
+		errstr: "disk I/O error",
+	});
+	assert.equal(isStorageError(ioError), true);
+	assert.match(storageErrorMessage(ioError), /disk I\/O error/);
+	const shortRead = Object.assign(new Error("disk I/O error"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 10 | (6 << 8),
+	});
+	assert.equal(isStorageError(shortRead), true, "extended IOERR codes share primary code 10");
+	const full = Object.assign(new Error("database or disk is full"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 13,
+		errstr: "database or disk is full",
+	});
+	assert.equal(isStorageError(full), true);
+	const logic = Object.assign(new Error("near \"SELEC\": syntax error"), {
+		code: "ERR_SQLITE_ERROR",
+		errcode: 1,
+		errstr: "SQL logic error",
+	});
+	assert.equal(isStorageError(logic), false, "ERR_SQLITE_ERROR alone is not a storage failure");
 });
 
 test("db: count_only counts matches without hydrating LineRecords", (t) => {

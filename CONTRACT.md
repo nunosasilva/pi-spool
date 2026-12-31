@@ -28,7 +28,10 @@ Node >= 22.19; `node:sqlite` (`DatabaseSync`) is used directly (no external deps
 
 ## shared.ts
 Single source of truth for pure cross-module helpers: `STORAGE_ERROR_RE` (word-bounded storage error
-classifier), `isStorageError`, `storageErrorMessage`, `DegradationFlags`, `onlyTrueFlags`,
+classifier including `disk I/O error`), `isStorageError` (also checks Node `node:sqlite` storage
+`errcode` primary values `3/8/10/11/13/14/26` and `errstr`, so `ERR_SQLITE_ERROR` with `errcode: 10`
+classifies as storage while `errcode: 1` SQL logic errors do not), `storageErrorMessage` (preserves
+`code`/`errstr` in the message), `DegradationFlags`, `onlyTrueFlags`,
 `degradationNote`, `clipText` (exact cap including suffix), and `forceEphemeralHeader` (forces
 `x-session-ephemeral: 1`, stripping case variants). Used by `config.ts`, `index.ts`, `query.ts`,
 and `investigate.ts` so classification, degradation disclosure, and the mandatory ephemeral marker

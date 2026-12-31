@@ -1,20 +1,49 @@
 /** Pure shared helpers: one source of truth for storage classification, degradation disclosure, and header forcing. */
 
 export const STORAGE_ERROR_RE =
-	/\b(?:SQLITE_[A-Z0-9_]+|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed)\b/i;
+	/\b(?:SQLITE_[A-Z0-9_]+|database|disk\s+is\s+full|disk\s+I\/O\s+error|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed)\b/i;
+
+/** SQLite primary result codes that mean storage/filesystem failure (not SQL logic errors). */
+const SQLITE_STORAGE_ERRCODES = new Set([
+	3,  // SQLITE_PERM
+	8,  // SQLITE_READONLY
+	10, // SQLITE_IOERR (extended codes share primary code in the low byte)
+	11, // SQLITE_CORRUPT
+	13, // SQLITE_FULL
+	14, // SQLITE_CANTOPEN
+	26, // SQLITE_NOTADB
+]);
+
+function isSqliteStorageErrcode(err: unknown): boolean {
+	const errcode = err && typeof err === "object" && "errcode" in err ? (err as { errcode?: unknown }).errcode : undefined;
+	return typeof errcode === "number" && Number.isInteger(errcode) && SQLITE_STORAGE_ERRCODES.has(errcode & 0xff);
+}
+
+function errorField(err: unknown, key: string): string {
+	return err && typeof err === "object" && key in err
+		? String((err as Record<string, unknown>)[key] ?? "")
+		: "";
+}
 
 /** True for SQLite / filesystem storage failures that must trigger the STOP banner. */
 export function isStorageError(err: unknown): boolean {
+	if (isSqliteStorageErrcode(err)) return true;
 	const message = err instanceof Error ? err.message : String(err ?? "");
-	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-	return STORAGE_ERROR_RE.test(message) || STORAGE_ERROR_RE.test(code);
+	// Node's node:sqlite uses the shared code ERR_SQLITE_ERROR for both SQL logic errors
+	// (errcode 1) and I/O failures (errcode 10), so never blanket-match that code alone.
+	return STORAGE_ERROR_RE.test(message) ||
+		STORAGE_ERROR_RE.test(errorField(err, "code")) ||
+		STORAGE_ERROR_RE.test(errorField(err, "errstr"));
 }
 
-/** Preserve a storage error `code` when it is not already present in the message. */
+/** Preserve a storage error `code`/`errstr` when it is not already present in the message. */
 export function storageErrorMessage(err: unknown): string {
-	const rawMessage = err instanceof Error ? err.message : String(err);
-	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-	return code && STORAGE_ERROR_RE.test(code) && !rawMessage.includes(code) ? `${code}: ${rawMessage}` : rawMessage;
+	let message = err instanceof Error ? err.message : String(err);
+	const code = errorField(err, "code");
+	if (code && STORAGE_ERROR_RE.test(code) && !message.includes(code)) message = `${code}: ${message}`;
+	const errstr = errorField(err, "errstr");
+	if (errstr && STORAGE_ERROR_RE.test(errstr) && !message.includes(errstr)) message = `${message} (${errstr})`;
+	return message;
 }
 
 /** Loud degradation flags propagated from the shared matcher/db layer. */

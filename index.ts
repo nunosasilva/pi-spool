@@ -2210,7 +2210,7 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use spool-list to recover a call ID when you need to query earlier command output with spool-query.",
 			"Pass output_pattern (with optional output_regex) to spool-list to search stored stdout/stderr line text — not purpose/command — and get a bounded matching snippet per call; this turns the DB into a searchable memory.",
-			"Codemode scripts can consume spool-list's typed structuredContent (outputSchema): rows with id, ec, expected_ec, purpose, stdout_lines, stderr_lines, and optional snippet/snippet_stream/snippet_line_no, plus count, scannedCalls, scanCapped, scannedLines, and degradation flags, instead of parsing the bounded text.",
+			"Codemode scripts can consume spool-list's typed structuredContent (outputSchema): rows with id, ec, expected_ec, purpose, stdout_lines, stderr_lines, and optional snippet/snippet_stream/snippet_line_no, plus count, scannedCalls, scanCapped, scannedLines, snippetErrors (when non-storage snippet lookups fail), and degradation flags, instead of parsing the bounded text.",
 		],
 		parameters: listParameters,
 		outputSchema: listOutputSchema,
