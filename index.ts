@@ -1220,6 +1220,21 @@ const queryOutputSchema = Type.Object({
 	),
 	ephemeral: Type.Optional(Type.Boolean({ description: "True when answered by an ephemeral LLM call" })),
 	answer: Type.Optional(Type.String({ description: "Ephemeral LLM answer text (llm mode only)" })),
+	ephemeralBudget: Type.Optional(
+		Type.Object(
+			{
+				contextWindow: Type.Optional(Type.Integer({ description: "Resolved ephemeral model context window in tokens" })),
+				inputChars: Type.Integer({ description: "Context-derived candidate input char budget" }),
+				inputLines: Type.Integer({ description: "Candidate input line cap" }),
+				maxTokens: Type.Integer({ description: "Context-derived answer token cap" }),
+				inputFraction: Type.Number({ description: "Configured input fraction of context (capped at 0.5)" }),
+				outputFraction: Type.Number({ description: "Configured answer fraction of context (capped at 0.5)" }),
+				charsPerToken: Type.Integer({ description: "Conservative chars-per-token estimate" }),
+				boundedByContext: Type.Boolean({ description: "True when contextWindow capped input below config" }),
+			},
+			{ description: "Effective context-derived ephemeral budget (llm mode only)" },
+		),
+	),
 	tokenLimitHit: Type.Optional(
 		Type.Boolean({ description: "True when the ephemeral LLM stopped at its token limit (llm mode)" }),
 	),
@@ -1940,7 +1955,7 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
-			"Inspect stored command output by call ID with exact [stream:line_no] lines, cheap count/exists answers, or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | count | exists | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset.",
+			"Inspect stored command output by call ID with exact [stream:line_no] lines, cheap count/exists answers, or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | count | exists | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset. Ephemeral LLM input and answer are bounded to configurable fractions (default 40% / 25%, hard cap 50%) of the resolved model's context window; the effective budget is disclosed in the result.",
 		promptSnippet: "Inspect stored command output by ID: exact line filters, count/exists, or ephemeral LLM question",
 		promptGuidelines: [
 			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context; use mode count or exists with pattern/stream for cheap deterministic answers without loading matching lines.",
@@ -2075,6 +2090,7 @@ export default function (pi: ExtensionAPI) {
 							ephemeral: true,
 							...llmFlags,
 							...tokenLimitFlag,
+							...(answer.budget ? { ephemeralBudget: answer.budget } : {}),
 						},
 						{
 							id: resolved.id,
@@ -2089,6 +2105,7 @@ export default function (pi: ExtensionAPI) {
 							answer: answer.text,
 							...llmFlags,
 							...tokenLimitFlag,
+							...(answer.budget ? { ephemeralBudget: answer.budget } : {}),
 						},
 					);
 				}
@@ -2406,7 +2423,7 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-investigate",
 		label: "spool-investigate (ephemeral agent)",
 		description:
-			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1.",
+			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1. Cumulative tool-result text and answer tokens are bounded to configurable fractions (~18% and <=25% by default) of the resolved model's context window, with the effective budget disclosed in the result.",
 		promptSnippet:
 			"Paged ephemeral LLM over stored output: read_lines tool, bounded turns, no shell/tools or main context",
 		promptGuidelines: [

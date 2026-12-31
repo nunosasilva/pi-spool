@@ -673,7 +673,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 2000 },
+				model: { ...registry.defaultModel, contextWindow: 4800 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Char budget" },
@@ -688,7 +688,8 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 		assert.equal(results[2].isError, true);
 		assert.match(results[2].content[0].text, /read_lines budget exhausted for this turn/);
 		const totalChars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
-		const turnBudget = Math.max(320, Math.floor(Math.floor(2000 * 1.25) / 6));
+		const totalBudget = Math.max(320, Math.min(32 * 1024, Math.floor(4800 * 0.18 * 3)));
+		const turnBudget = Math.max(320, Math.floor(totalBudget / 6));
 		assert.ok(totalChars <= turnBudget, `cumulative tool result chars stay within budget (got ${totalChars})`);
 		const deliveredLines = results
 			.filter((r) => !r.isError)
@@ -858,7 +859,7 @@ test("cumulative char budget is divided across turns and disclosed in the read_l
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: Math.round(totalBudget / 1.25) },
+				model: { ...registry.defaultModel, contextWindow: Math.round(totalBudget / (0.18 * 3)) },
 				modelRegistry: registry,
 			},
 			{ call, question: "Cumulative", maxTurns },
@@ -1503,7 +1504,7 @@ test("char-clipped read_lines results are not deduplicated so the model can retr
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 400 },
+				model: { ...registry.defaultModel, contextWindow: 1200 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Read all rows" },
@@ -2146,6 +2147,33 @@ test("a db.getLines returning no result pushes an isError toolResult instead of 
 		assert.match(toolResults[0].content[0].text, /read_lines returned no result/);
 		assert.equal(result.structuredContent.lines_provided, 0);
 		assert.equal(result.text, "Recovered.");
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate discloses context-derived budget and caps maxTokens", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Done.")] }]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralMaxTokens: 4096 }),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 8000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Budget check" },
+		);
+		assert.equal(registry.calls[0].options.maxTokens, 2000, "answer cap tied to 25% of 8000-token context");
+		const content = registry.calls[0].context.messages[0].content;
+		assert.match(content, /ephemeral_budget: tool results <= 4320 chars cumulative \(18% of 8000-token context\), answer <= 2000 tokens/);
+		assert.equal(result.details.ephemeralBudget.contextWindow, 8000);
+		assert.equal(result.details.ephemeralBudget.maxTokens, 2000);
+		assert.deepEqual(result.structuredContent.ephemeralBudget, result.details.ephemeralBudget);
+		assert.ok(investigateOutputSchema.properties.ephemeralBudget);
 	} finally {
 		db.close();
 		cleanupDir(dir);

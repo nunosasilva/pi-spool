@@ -236,9 +236,15 @@ Precedence: `PI_SPOOL_*` env > `<cwd>/.pi/pi-spool.json` > `~/.pi/agent/pi-spool
 Config keys stay camelCase (see `CONTRACT.md` for all keys); env keys are `PI_SPOOL_DB_PATH`,
 `PI_SPOOL_TIMEOUT_MS`, `PI_SPOOL_MAX_BYTES`, `PI_SPOOL_MAX_LINES`, `PI_SPOOL_INLINE_LINES`,
 `PI_SPOOL_INLINE_BYTES`, `PI_SPOOL_MAX_CONTEXT_CHARS`, `PI_SPOOL_MODEL`,
-`PI_SPOOL_EPHEMERAL_HEADER`, `PI_SPOOL_DELETE_ENABLED`, and `PI_SPOOL_REPLACE_BASH`.
+`PI_SPOOL_EPHEMERAL_HEADER`, `PI_SPOOL_EPHEMERAL_INPUT_FRACTION`, `PI_SPOOL_EPHEMERAL_OUTPUT_FRACTION`,
+`PI_SPOOL_EPHEMERAL_CHARS_PER_TOKEN`, `PI_SPOOL_DELETE_ENABLED`, and `PI_SPOOL_REPLACE_BASH`.
 The default DB path is `<agentDir>/pi-spool/calls.sqlite` (`~/.pi/agent/pi-spool/calls.sqlite`).
 `PI_SPOOL_MODEL` selects an alternative model for ephemeral queries if desired.
+Ephemeral LLM input and answer sizes are bounded as fractions of the **resolved ephemeral model's**
+`contextWindow` (default 40% input, hard cap 50%; 25% answer; ~3 chars/token estimate, 320-char
+readability floor), and `spool-investigate` bounds cumulative all-turns tool-result text to ~18% of
+context (≤32 KiB). The effective budget is disclosed in the tool description, `selectionNote` /
+prompt metadata, and `ephemeralBudget` in `details` / `structuredContent`.
 Non-positive `timeoutMs` (env or config file) is ignored and falls back to the 120000 ms default; the runner
 clamps effective `setTimeout` delays to `[1, 2147483647]` ms to avoid `TimeoutOverflowWarning`. Internally,
 `db.getLines` retains matches in a bounded ring buffer (no per-match full-row hydration), delete previews use

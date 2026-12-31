@@ -136,6 +136,30 @@ test("config: global < project < env precedence and value parsing", (t) => {
 	assert.equal(fromEnv.replaceBash, false);
 });
 
+test("config: ephemeral context fractions parse from env/file and respect hard caps", (t) => {
+	const dir = withTemp(t);
+	const agentDir = join(dir, "agent");
+	const cwd = join(dir, "project");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(
+		join(cwd, ".pi", "pi-spool.json"),
+		JSON.stringify({ ephemeralInputFraction: 0.35, ephemeralOutputFraction: 0.2, ephemeralCharsPerToken: 4 }),
+	);
+	const fromFile = loadConfig({ agentDir, cwd, env: {} });
+	assert.equal(fromFile.ephemeralInputFraction, 0.35);
+	assert.equal(fromFile.ephemeralOutputFraction, 0.2);
+	assert.equal(fromFile.ephemeralCharsPerToken, 4);
+	const fromEnv = loadConfig({ agentDir, cwd, env: {
+		PI_SPOOL_EPHEMERAL_INPUT_FRACTION: "0.9",
+		PI_SPOOL_EPHEMERAL_OUTPUT_FRACTION: "0.75",
+		PI_SPOOL_EPHEMERAL_CHARS_PER_TOKEN: "2",
+	} });
+	assert.equal(fromEnv.ephemeralInputFraction, 0.5, "input fraction hard-capped at 50%");
+	assert.equal(fromEnv.ephemeralOutputFraction, 0.5, "output fraction hard-capped at 50%");
+	assert.equal(fromEnv.ephemeralCharsPerToken, 2);
+});
+
 test("config: malformed JSON, unknown keys, and bad env values are ignored", (t) => {
 	const dir = withTemp(t);
 	const agentDir = join(dir, "agent");

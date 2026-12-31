@@ -3,7 +3,14 @@ import { randomUUID } from "node:crypto";
 import { redactHeadersForAudit, type ToolCallsConfig } from "./config.ts";
 import { expectedEcFromSpec, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
-import { clipText, forceEphemeralHeader, onlyTrueFlags } from "./shared.ts";
+import {
+	clipText,
+	ephemeralBudget,
+	ephemeralBudgetNote,
+	forceEphemeralHeader,
+	onlyTrueFlags,
+	type EphemeralBudget,
+} from "./shared.ts";
 import type {
 	CallRecord,
 	EphemeralQueryRecord,
@@ -79,23 +86,21 @@ const COMMAND_CAP = 1000;
 const PURPOSE_CAP = 300;
 const QUESTION_CAP = 1000;
 const MAX_LLM_INPUT_LINES = 160;
-// ~2.5 chars per token, with half the context window reserved for prompt/answer overhead.
-const CONTEXT_WINDOW_CHAR_FACTOR = 0.5 * 2.5;
+/** Effective bounded LLM budget: config caps plus the resolved ephemeral model's contextWindow. */
+export function effectiveEphemeralBudget(
+	config: ToolCallsConfig,
+	contextWindow?: number,
+): EphemeralBudget {
+	return ephemeralBudget({ config, contextWindow, lineCap: MAX_LLM_INPUT_LINES });
+}
 
-/** Effective bounded LLM input budget: config caps plus active model's contextWindow when known. */
+/** Backward-compatible line/char view of `effectiveEphemeralBudget`. */
 export function effectiveLlmBudget(
 	config: ToolCallsConfig,
 	contextWindow?: number,
 ): { llmInputLines: number; llmInputChars: number } {
-	let lines = Math.min(config.llmInputLines, MAX_LLM_INPUT_LINES);
-	let chars = config.llmInputChars;
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		chars = Math.min(chars, Math.floor(contextWindow * CONTEXT_WINDOW_CHAR_FACTOR));
-	}
-	return {
-		llmInputLines: Math.max(0, Math.floor(lines)),
-		llmInputChars: Math.max(0, Math.floor(chars)),
-	};
+	const budget = effectiveEphemeralBudget(config, contextWindow);
+	return { llmInputLines: budget.inputLines, llmInputChars: budget.inputChars };
 }
 
 export interface QueryLlmResult {
@@ -110,6 +115,8 @@ export interface QueryLlmResult {
 	budgetExceeded?: boolean;
 	/** True when the model stopped at its token limit. */
 	tokenLimitHit?: boolean;
+	/** Effective context-derived input/output budget for this ephemeral call. */
+	budget?: EphemeralBudget;
 }
 
 /** Concise, accurate statement of which lines reached the ephemeral model and why. */
@@ -123,6 +130,7 @@ export function buildSelectionNote(opts: {
 	regexFallback?: boolean;
 	budgetExceeded?: boolean;
 	tokenLimitHit?: boolean;
+	budget?: EphemeralBudget;
 }): string {
 	const { selectedLines, matchedCount, totalLines, callTruncated, filtered, charClipped = false } = opts;
 	let note: string;
@@ -142,6 +150,7 @@ export function buildSelectionNote(opts: {
 	if (opts.regexFallback) note += "; invalid regex treated as literal substring";
 	if (opts.budgetExceeded) note += "; regex budget exceeded — partial results";
 	if (opts.tokenLimitHit) note += "; stopped at token limit";
+	if (opts.budget) note += ephemeralBudgetNote(opts.budget);
 	return note;
 }
 
@@ -281,6 +290,7 @@ export async function queryLlm(
 	const headers = forceEphemeralHeader(config.ephemeralHeader);
 	const model = resolveModel(ctx, config);
 	const modelLabel = `${model.provider}/${model.id}`;
+	const budget = effectiveEphemeralBudget(config, model.contextWindow);
 
 	const lineFilter: { stream?: StreamName | "both"; pattern?: string; regex?: boolean } = {};
 	if (stream === "stdout" || stream === "stderr" || stream === "both") lineFilter.stream = stream;
@@ -288,7 +298,10 @@ export async function queryLlm(
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
 	const flags = onlyTrueFlags(lineResult);
-	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, model.contextWindow));
+	const window = selectLlmWindowDetailed(lineResult, {
+		llmInputLines: budget.inputLines,
+		llmInputChars: budget.inputChars,
+	});
 	const selected = window.lines;
 	const filtered = Boolean(pattern || (stream && stream !== "both"));
 	let selectionNote = buildSelectionNote({
@@ -299,6 +312,7 @@ export async function queryLlm(
 		filtered,
 		charClipped: window.clipped,
 		...flags,
+		budget,
 	});
 
 	const metadata = [
@@ -349,7 +363,7 @@ export async function queryLlm(
 		response = await ctx.modelRegistry.complete(
 			model,
 			{ systemPrompt: EPHEMERAL_SYSTEM_PROMPT, messages: [{ role: "user", content }] },
-			{ headers, signal, maxTokens: config.ephemeralMaxTokens },
+			{ headers, signal, maxTokens: budget.maxTokens },
 		);
 	} catch (err) {
 		record("", err instanceof Error ? err.message : String(err));
@@ -402,5 +416,6 @@ export async function queryLlm(
 		usage,
 		...flags,
 		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
+		budget,
 	};
 }

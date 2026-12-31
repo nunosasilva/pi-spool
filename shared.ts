@@ -86,3 +86,87 @@ export function forceEphemeralHeader(headers: Record<string, string> | undefined
 	out["x-session-ephemeral"] = "1";
 	return out;
 }
+
+/** Hard ceilings for the configurable ephemeral context fractions. */
+/** Minimum readable input budget for tiny context windows (matches investigate's floor). */
+export const MIN_EPHEMERAL_INPUT_CHARS = 320;
+export const EPHEMERAL_INPUT_FRACTION_CAP = 0.5;
+export const EPHEMERAL_OUTPUT_FRACTION_CAP = 0.5;
+/** Cumulative all-turns tool-result text share for the multi-turn investigate agent. */
+export const INVESTIGATE_TOOL_RESULT_FRACTION = 0.18;
+
+export interface EphemeralBudget {
+	contextWindow?: number;
+	inputChars: number;
+	inputLines: number;
+	maxTokens: number;
+	inputFraction: number;
+	outputFraction: number;
+	charsPerToken: number;
+	/** True when contextWindow capped input below config.llmInputChars. */
+	boundedByContext: boolean;
+}
+
+export interface EphemeralBudgetConfig {
+	llmInputLines: number;
+	llmInputChars: number;
+	ephemeralMaxTokens: number;
+	ephemeralInputFraction: number;
+	ephemeralOutputFraction: number;
+	ephemeralCharsPerToken: number;
+}
+
+function clampFraction(value: number, fallback: number, cap: number): number {
+	return Number.isFinite(value) && value > 0 ? Math.min(cap, value) : fallback;
+}
+
+/**
+ * Derive bounded ephemeral LLM input/output caps from the resolved model's contextWindow.
+ * Fractions are estimated token shares converted to chars with a conservative chars/token
+ * factor (default 3), so even dense code/log text stays within the intended context share.
+ */
+export function ephemeralBudget(opts: {
+	config: EphemeralBudgetConfig;
+	contextWindow?: number;
+	lineCap?: number;
+	charCap?: number;
+}): EphemeralBudget {
+	const { config, contextWindow } = opts;
+	const inputFraction = clampFraction(config.ephemeralInputFraction, 0.4, EPHEMERAL_INPUT_FRACTION_CAP);
+	const outputFraction = clampFraction(config.ephemeralOutputFraction, 0.25, EPHEMERAL_OUTPUT_FRACTION_CAP);
+	const charsPerToken = Number.isFinite(config.ephemeralCharsPerToken) && config.ephemeralCharsPerToken >= 1
+		? Math.min(8, Math.floor(config.ephemeralCharsPerToken))
+		: 3;
+	const extraCap = opts.charCap ?? Number.MAX_SAFE_INTEGER;
+	let inputChars = Math.max(0, Math.floor(config.llmInputChars));
+	let maxTokens = Math.max(1, Math.floor(config.ephemeralMaxTokens));
+	let boundedByContext = false;
+	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+		const windowChars = Math.floor(contextWindow * inputFraction * charsPerToken);
+		if (windowChars < inputChars) boundedByContext = true;
+		inputChars = Math.min(inputChars, windowChars);
+		maxTokens = Math.min(maxTokens, Math.max(1, Math.floor(contextWindow * outputFraction)));
+	}
+	const floor = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+		? MIN_EPHEMERAL_INPUT_CHARS
+		: 0;
+	return {
+		...(typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+			? { contextWindow }
+			: {}),
+		inputChars: Math.max(0, Math.min(Math.max(inputChars, floor), extraCap)),
+		inputLines: Math.max(0, Math.floor(Math.min(config.llmInputLines, opts.lineCap ?? Number.MAX_SAFE_INTEGER))),
+		maxTokens,
+		inputFraction,
+		outputFraction,
+		charsPerToken,
+		boundedByContext,
+	};
+}
+
+/** Loud disclosure of the effective ephemeral context budget (empty when contextWindow is unknown). */
+export function ephemeralBudgetNote(budget: EphemeralBudget): string {
+	if (budget.contextWindow === undefined) return "";
+	return `; ephemeral budget: ${budget.inputChars} chars (${Math.round(budget.inputFraction * 100)}% of ` +
+		`${budget.contextWindow}-token context, ~${budget.charsPerToken} chars/token)`;
+}

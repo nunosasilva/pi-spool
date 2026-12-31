@@ -458,7 +458,7 @@ test("spool-query LLM mode reports accurate selection policy for all lines, subs
 	assert.ok(subset.details.linesProvided < 300);
 	assert.match(
 		subset.details.selectionNote,
-		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown; line text was clipped to fit the character budget$/,
+		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown; line text was clipped to fit the character budget; ephemeral budget: 2400 chars \(40% of 2000-token context, ~3 chars\/token\)$/,
 	);
 	assert.match(textOf(subset), /not all stored lines were shown/);
 	assert.match(
@@ -1413,7 +1413,7 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 		assert.match(doc, /non-empty `?toolResult`?/i, `${label} should guarantee a non-empty toolResult per tool call`);
 		assert.match(doc, /telemetry[\s\S]{0,80}?guarded|guarded[\s\S]{0,80}?telemetry/i, `${label} should document guarded success telemetry`);
 	}
-	assert.match(contract, /effectiveLlmBudget\(config, model\.contextWindow\)/);
+	assert.match(contract, /effectiveEphemeralBudget\(config, model\.contextWindow\)/);
 	assert.match(contract, /resolved ephemeral `model\.contextWindow`/);
 	assert.match(contract, /stopReason === "length"/);
 	assert.match(contract, /tokenLimitHit\?: boolean/);

@@ -8,11 +8,14 @@ import { formatExpectedEc } from "./runner.ts";
 import {
 	clipText,
 	degradationNote,
+	ephemeralBudget,
 	forceEphemeralHeader,
+	INVESTIGATE_TOOL_RESULT_FRACTION,
 	isStorageError,
 	onlyTrueFlags,
 	storageErrorMessage,
 	type DegradationFlags,
+	type EphemeralBudget,
 } from "./shared.ts";
 import type { CallRecord, EphemeralQueryRecord, LineQueryResult, LineRecord } from "./types.ts";
 
@@ -36,6 +39,21 @@ export const investigateOutputSchema = Type.Object({
 		description: "Line ranges actually delivered via read_lines, e.g. stdout:1-100 (capped at 20)",
 	}),
 	ephemeral: Type.Boolean({ description: "True when answered by an ephemeral LLM call" }),
+	ephemeralBudget: Type.Optional(
+		Type.Object(
+			{
+				contextWindow: Type.Optional(Type.Integer({ description: "Resolved ephemeral model context window in tokens" })),
+				inputChars: Type.Integer({ description: "Context-derived candidate input char budget" }),
+				inputLines: Type.Integer({ description: "Candidate input line cap" }),
+				maxTokens: Type.Integer({ description: "Context-derived answer token cap" }),
+				inputFraction: Type.Number({ description: "Configured input fraction of context (capped at 0.5)" }),
+				outputFraction: Type.Number({ description: "Configured answer fraction of context (capped at 0.5)" }),
+				charsPerToken: Type.Integer({ description: "Conservative chars-per-token estimate" }),
+				boundedByContext: Type.Boolean({ description: "True when contextWindow capped input below config" }),
+			},
+			{ description: "Effective context-derived ephemeral budget" },
+		),
+	),
 	regexFallback: Type.Optional(
 		Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" }),
 	),
@@ -138,14 +156,18 @@ function clamp(value: number | undefined, fallback: number, cap: number): number
 
 /**
  * Derive the cumulative (all-turns) ephemeral tool-result char budget from contextWindow.
- * This is intentionally independent of the main-session maxContextChars bounder, which only
- * limits the stub returned to the main session; small-context models still get a tighter cap.
+ * Multi-turn transcripts accumulate tool schemas, prior bodies, and reasoning, so tool results
+ * get ~18% of context (estimated tokens -> chars) rather than the single-turn input fraction.
+ * Independent of the main-session maxContextChars bounder.
  */
 function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): number {
 	let budget = TOOL_RESULT_CHARS;
 	const contextWindow = model?.contextWindow ?? deps.model?.contextWindow;
+	const charsPerToken = deps.config.ephemeralCharsPerToken >= 1
+		? Math.min(8, Math.floor(deps.config.ephemeralCharsPerToken))
+		: 3;
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		budget = Math.min(budget, Math.floor(contextWindow * 0.5 * 2.5));
+		budget = Math.min(budget, Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * charsPerToken));
 	}
 	return Math.max(MIN_CHAR_BUDGET, Math.min(TOOL_RESULT_CHARS, budget));
 }
@@ -380,6 +402,7 @@ export async function investigate(
 	let remainingRegexMs = INVESTIGATE_REGEX_BUDGET_MS;
 	let model: InvestigateModel;
 	let modelLabel = "unknown";
+	let budget: EphemeralBudget | undefined;
 	let turnCharBudget = TOOL_RESULT_CHARS;
 	const { call, question } = args;
 
@@ -478,6 +501,13 @@ export async function investigate(
 	try {
 		model = resolveModel(deps);
 		modelLabel = `${model.provider}/${model.id}`;
+		budget = ephemeralBudget({ config: deps.config, contextWindow: model.contextWindow });
+		if (budget.contextWindow !== undefined) {
+			messages[0].content +=
+				`\nephemeral_budget: tool results <= ${deriveCharBudget(deps, model)} chars cumulative ` +
+				`(${Math.round(INVESTIGATE_TOOL_RESULT_FRACTION * 100)}% of ${budget.contextWindow}-token context), ` +
+				`answer <= ${budget.maxTokens} tokens`;
+		}
 		const totalCharBudget = deriveCharBudget(deps, model);
 		turnCharBudget = Math.max(MIN_CHAR_BUDGET, Math.floor(totalCharBudget / maxTurns));
 		tool.description = buildToolDescription(turnCharBudget, maxToolCallsPerTurn, maxLinesPerTurn);
@@ -492,7 +522,7 @@ export async function investigate(
 			const response = await deps.modelRegistry.streamSimple(
 				model,
 				{ systemPrompt: INVESTIGATE_SYSTEM_PROMPT, messages, tools },
-				{ headers, signal: deps.signal, maxTokens: deps.config.ephemeralMaxTokens },
+				{ headers, signal: deps.signal, maxTokens: budget?.maxTokens ?? deps.config.ephemeralMaxTokens },
 			).result();
 
 			if (response?.usage) {
@@ -903,6 +933,7 @@ export async function investigate(
 		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),
 		...(rangesOmitted > 0 ? { rangesOmitted } : {}),
 		...(duplicateReads > 0 ? { duplicateReads } : {}),
+		...(budget ? { ephemeralBudget: budget } : {}),
 	};
 	const details = {
 		id: call.id,

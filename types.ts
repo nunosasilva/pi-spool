@@ -170,6 +170,12 @@ export interface ToolCallsConfig {
   ephemeralModel: string | undefined;
   ephemeralHeader: Record<string, string>;
   ephemeralMaxTokens: number;
+  /** Fraction of the resolved ephemeral model's contextWindow for candidate lines (default 0.40, hard cap 0.50). */
+  ephemeralInputFraction: number;
+  /** Fraction of contextWindow reserved for the ephemeral answer (default 0.25, hard cap 0.50). */
+  ephemeralOutputFraction: number;
+  /** Conservative chars-per-token estimate used to convert context fractions into char caps (default 3). */
+  ephemeralCharsPerToken: number;
   deleteEnabled: boolean;
   replaceBash: boolean;
 }

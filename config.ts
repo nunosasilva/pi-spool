@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { forceEphemeralHeader } from "./shared.ts";
+import {
+	EPHEMERAL_INPUT_FRACTION_CAP,
+	EPHEMERAL_OUTPUT_FRACTION_CAP,
+	forceEphemeralHeader,
+} from "./shared.ts";
 import type { ToolCallsConfig } from "./types.ts";
 
 export type { ToolCallsConfig } from "./types.ts";
@@ -39,6 +43,9 @@ function defaults(agentDir: string): ToolCallsConfig {
 		ephemeralModel: undefined,
 		ephemeralHeader: { "x-session-ephemeral": "1" },
 		ephemeralMaxTokens: 2048,
+		ephemeralInputFraction: 0.4,
+		ephemeralOutputFraction: 0.25,
+		ephemeralCharsPerToken: 3,
 		deleteEnabled: true,
 		replaceBash: true,
 	};
@@ -104,6 +111,9 @@ const NUMBER_KEYS = [
 	"llmInputLines",
 	"llmInputChars",
 	"ephemeralMaxTokens",
+	"ephemeralInputFraction",
+	"ephemeralOutputFraction",
+	"ephemeralCharsPerToken",
 ] as const;
 const BOOLEAN_KEYS = ["deleteEnabled", "replaceBash"] as const;
 
@@ -158,6 +168,12 @@ function applyEnv(config: ToolCallsConfig, env: NodeJS.ProcessEnv): void {
 	if (deleteEnabled !== undefined) config.deleteEnabled = deleteEnabled;
 	const replaceBash = parseBoolean(env.PI_SPOOL_REPLACE_BASH);
 	if (replaceBash !== undefined) config.replaceBash = replaceBash;
+	const inputFraction = parseNumber(env.PI_SPOOL_EPHEMERAL_INPUT_FRACTION);
+	if (inputFraction !== undefined && inputFraction > 0) config.ephemeralInputFraction = inputFraction;
+	const outputFraction = parseNumber(env.PI_SPOOL_EPHEMERAL_OUTPUT_FRACTION);
+	if (outputFraction !== undefined && outputFraction > 0) config.ephemeralOutputFraction = outputFraction;
+	const charsPerToken = parseNumber(env.PI_SPOOL_EPHEMERAL_CHARS_PER_TOKEN);
+	if (charsPerToken !== undefined && charsPerToken >= 1) config.ephemeralCharsPerToken = charsPerToken;
 }
 
 /**
@@ -177,6 +193,16 @@ export function loadConfig(opts?: {
 	applyFile(config, join(agentDir, CONFIG_FILE));
 	applyFile(config, join(cwd, ".pi", CONFIG_FILE));
 	applyEnv(config, env);
+	// Hard ceilings on ephemeral context fractions; never allow config or env to exceed them.
+	config.ephemeralInputFraction = config.ephemeralInputFraction > 0
+		? Math.min(EPHEMERAL_INPUT_FRACTION_CAP, config.ephemeralInputFraction)
+		: 0.4;
+	config.ephemeralOutputFraction = config.ephemeralOutputFraction > 0
+		? Math.min(EPHEMERAL_OUTPUT_FRACTION_CAP, config.ephemeralOutputFraction)
+		: 0.25;
+	config.ephemeralCharsPerToken = config.ephemeralCharsPerToken >= 1
+		? Math.min(8, Math.floor(config.ephemeralCharsPerToken))
+		: 3;
 	// The ephemeral marker is mandatory: never allow config or env to weaken it.
 	config.ephemeralHeader = forceEphemeralHeader(config.ephemeralHeader);
 	return config;
