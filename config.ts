@@ -4,7 +4,9 @@ import { join } from "node:path";
 import {
 	EPHEMERAL_INPUT_FRACTION_CAP,
 	EPHEMERAL_OUTPUT_FRACTION_CAP,
+	DEFAULT_EPHEMERAL_CHARS_PER_TOKEN,
 	forceEphemeralHeader,
+	normalizeCharsPerToken,
 } from "./shared.ts";
 import type { ToolCallsConfig } from "./types.ts";
 
@@ -45,7 +47,7 @@ function defaults(agentDir: string): ToolCallsConfig {
 		ephemeralMaxTokens: 2048,
 		ephemeralInputFraction: 0.4,
 		ephemeralOutputFraction: 0.25,
-		ephemeralCharsPerToken: 3,
+		ephemeralCharsPerToken: DEFAULT_EPHEMERAL_CHARS_PER_TOKEN,
 		deleteEnabled: true,
 		replaceBash: true,
 	};
@@ -200,9 +202,7 @@ export function loadConfig(opts?: {
 	config.ephemeralOutputFraction = config.ephemeralOutputFraction > 0
 		? Math.min(EPHEMERAL_OUTPUT_FRACTION_CAP, config.ephemeralOutputFraction)
 		: 0.25;
-	config.ephemeralCharsPerToken = config.ephemeralCharsPerToken >= 1
-		? Math.min(8, Math.floor(config.ephemeralCharsPerToken))
-		: 3;
+	config.ephemeralCharsPerToken = normalizeCharsPerToken(config.ephemeralCharsPerToken);
 	// The ephemeral marker is mandatory: never allow config or env to weaken it.
 	config.ephemeralHeader = forceEphemeralHeader(config.ephemeralHeader);
 	return config;

@@ -241,10 +241,11 @@ Config keys stay camelCase (see `CONTRACT.md` for all keys); env keys are `PI_SP
 The default DB path is `<agentDir>/pi-spool/calls.sqlite` (`~/.pi/agent/pi-spool/calls.sqlite`).
 `PI_SPOOL_MODEL` selects an alternative model for ephemeral queries if desired.
 Ephemeral LLM input and answer sizes are bounded as fractions of the **resolved ephemeral model's**
-`contextWindow` (default 40% input, hard cap 50%; 25% answer; ~3 chars/token estimate, 320-char
-readability floor), and `spool-investigate` bounds cumulative all-turns tool-result text to ~18% of
-context (≤32 KiB). The effective budget is disclosed in the tool description, `selectionNote` /
-prompt metadata, and `ephemeralBudget` in `details` / `structuredContent`.
+`contextWindow` (default 40% input, hard cap 50%; 25% answer; conservative ~2 chars/token estimate,
+with disclosed 320-char / 256-token readability floors for tiny contexts); `spool-investigate` bounds
+cumulative all-turns tool-result text to ~18% of context (≤32 KiB) and cumulative answer tokens to
+the answer fraction. Disclosures always report the **effective** share (e.g. config-capped at 200k
+context) in `selectionNote` / prompt metadata and `ephemeralBudget` in `details` / `structuredContent`.
 Non-positive `timeoutMs` (env or config file) is ignored and falls back to the 120000 ms default; the runner
 clamps effective `setTimeout` delays to `[1, 2147483647]` ms to avoid `TimeoutOverflowWarning`. Internally,
 `db.getLines` retains matches in a bounded ring buffer (no per-match full-row hydration), delete previews use

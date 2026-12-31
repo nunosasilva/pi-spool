@@ -7,10 +7,13 @@ import { createRegexBudget, expectedEcFromSpec, MAX_PATTERN_CHARS, type ToolCall
 import { formatExpectedEc } from "./runner.ts";
 import {
 	clipText,
+	DEFAULT_EPHEMERAL_CHARS_PER_TOKEN,
 	degradationNote,
 	ephemeralBudget,
 	forceEphemeralHeader,
 	INVESTIGATE_TOOL_RESULT_FRACTION,
+	MIN_EPHEMERAL_INPUT_CHARS,
+	normalizeCharsPerToken,
 	isStorageError,
 	onlyTrueFlags,
 	storageErrorMessage,
@@ -43,10 +46,10 @@ export const investigateOutputSchema = Type.Object({
 		Type.Object(
 			{
 				contextWindow: Type.Optional(Type.Integer({ description: "Resolved ephemeral model context window in tokens" })),
-				inputChars: Type.Integer({ description: "Context-derived candidate input char budget" }),
-				inputLines: Type.Integer({ description: "Candidate input line cap" }),
-				maxTokens: Type.Integer({ description: "Context-derived answer token cap" }),
-				inputFraction: Type.Number({ description: "Configured input fraction of context (capped at 0.5)" }),
+				inputChars: Type.Integer({ description: "Config-capped (32 KiB), further bounded by context: cumulative all-turns tool-result char budget" }),
+				inputLines: Type.Integer({ description: "Per-turn read_lines line cap" }),
+				maxTokens: Type.Integer({ description: "Config-capped, further bounded by context: cumulative answer token cap" }),
+				inputFraction: Type.Number({ description: "Configured cumulative tool-result share of context (0.18)" }),
 				outputFraction: Type.Number({ description: "Configured answer fraction of context (capped at 0.5)" }),
 				charsPerToken: Type.Integer({ description: "Conservative chars-per-token estimate" }),
 				boundedByContext: Type.Boolean({ description: "True when contextWindow capped input below config" }),
@@ -68,6 +71,9 @@ export const investigateOutputSchema = Type.Object({
 	),
 	tokenLimitHit: Type.Optional(
 		Type.Boolean({ description: "True when the final ephemeral answer stopped at the model token limit" }),
+	),
+	answerBudgetExhausted: Type.Optional(
+		Type.Boolean({ description: "True when cumulative answer tokens reached the context-derived cap" }),
 	),
 	pendingToolCalls: Type.Optional(
 		Type.Integer({ description: "Number of tool calls left unexecuted because max turns was reached" }),
@@ -138,7 +144,7 @@ const TOOL_RESULT_CHARS = 32 * 1024;
 const TOOL_RESULT_MARGIN = 16;
 const HEADER_RESERVE = 220;
 const MIN_TOOL_BODY_CHARS = 64;
-const MIN_CHAR_BUDGET = 320;
+const MIN_CHAR_BUDGET = MIN_EPHEMERAL_INPUT_CHARS;
 const MAX_RANGES_SHOWN = 20;
 /** Per-toolResult readable floor reserved before rendering read bodies in a turn. */
 const MIN_TOOL_RESULT_CHARS = 16;
@@ -160,12 +166,9 @@ function clamp(value: number | undefined, fallback: number, cap: number): number
  * get ~18% of context (estimated tokens -> chars) rather than the single-turn input fraction.
  * Independent of the main-session maxContextChars bounder.
  */
-function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): number {
+function deriveCharBudget(deps: InvestigateDeps, contextWindow?: number): number {
 	let budget = TOOL_RESULT_CHARS;
-	const contextWindow = model?.contextWindow ?? deps.model?.contextWindow;
-	const charsPerToken = deps.config.ephemeralCharsPerToken >= 1
-		? Math.min(8, Math.floor(deps.config.ephemeralCharsPerToken))
-		: 3;
+	const charsPerToken = normalizeCharsPerToken(deps.config.ephemeralCharsPerToken);
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
 		budget = Math.min(budget, Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * charsPerToken));
 	}
@@ -472,6 +475,8 @@ export async function investigate(
 	let tokenLimitHit = false;
 	let aborted = false;
 	let charsUsedAllTurns = 0;
+	let answerTokensUsed = 0;
+	let answerBudgetExhausted = false;
 	/** Canonical read_lines signature -> first turn that executed it. */
 	const executedReads = new Map<string, number>();
 	const usedToolCallIds = new Set<string>();
@@ -501,14 +506,33 @@ export async function investigate(
 	try {
 		model = resolveModel(deps);
 		modelLabel = `${model.provider}/${model.id}`;
-		budget = ephemeralBudget({ config: deps.config, contextWindow: model.contextWindow });
-		if (budget.contextWindow !== undefined) {
+		// One effective contextWindow for both tool-result and answer caps: resolved ephemeral
+		// model first, falling back to the active model when it omits contextWindow.
+		const contextWindow = model.contextWindow ?? deps.model?.contextWindow;
+		budget = ephemeralBudget({ config: deps.config, contextWindow });
+		const totalCharBudget = deriveCharBudget(deps, contextWindow);
+		// Investigate's actual cumulative input is tool-result text, not query-style llmInputChars.
+		budget = {
+			...budget,
+			inputChars: totalCharBudget,
+			inputLines: maxLinesPerTurn,
+			inputFraction: INVESTIGATE_TOOL_RESULT_FRACTION,
+			boundedByContext: contextWindow !== undefined && totalCharBudget < TOOL_RESULT_CHARS,
+			...(contextWindow !== undefined &&
+			Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken) < MIN_CHAR_BUDGET
+				? { flooredByReadability: true }
+				: {}),
+		};
+		if (contextWindow !== undefined) {
+			const effectivePct = Math.round(totalCharBudget / (contextWindow * budget.charsPerToken) * 100);
+			const capNote = totalCharBudget < Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken)
+				? ", 32 KiB cap"
+				: "";
 			messages[0].content +=
-				`\nephemeral_budget: tool results <= ${deriveCharBudget(deps, model)} chars cumulative ` +
-				`(${Math.round(INVESTIGATE_TOOL_RESULT_FRACTION * 100)}% of ${budget.contextWindow}-token context), ` +
-				`answer <= ${budget.maxTokens} tokens`;
+				`\nephemeral_budget: tool results <= ${totalCharBudget} chars cumulative ` +
+				`(${effectivePct}% of ${contextWindow}-token context${capNote}), ` +
+				`cumulative answer <= ${budget.maxTokens} tokens`;
 		}
-		const totalCharBudget = deriveCharBudget(deps, model);
 		turnCharBudget = Math.max(MIN_CHAR_BUDGET, Math.floor(totalCharBudget / maxTurns));
 		tool.description = buildToolDescription(turnCharBudget, maxToolCallsPerTurn, maxLinesPerTurn);
 		for (let turn = 1; turn <= maxTurns; turn++) {
@@ -518,11 +542,20 @@ export async function investigate(
 				finalAnswer = accumulatedText;
 				break;
 			}
+			// Cumulative answer-token ceiling: later turns get only what remains of the budget.
+			const answerCap = budget?.maxTokens ?? deps.config.ephemeralMaxTokens;
+			const remainingAnswerTokens = answerCap - answerTokensUsed;
+			if (remainingAnswerTokens <= 16) {
+				answerBudgetExhausted = true;
+				turns = turn - 1;
+				finalAnswer = accumulatedText;
+				break;
+			}
 			turns = turn;
 			const response = await deps.modelRegistry.streamSimple(
 				model,
 				{ systemPrompt: INVESTIGATE_SYSTEM_PROMPT, messages, tools },
-				{ headers, signal: deps.signal, maxTokens: budget?.maxTokens ?? deps.config.ephemeralMaxTokens },
+				{ headers, signal: deps.signal, maxTokens: remainingAnswerTokens },
 			).result();
 
 			if (response?.usage) {
@@ -556,6 +589,8 @@ export async function investigate(
 			// isError stubs would flood the transcript past the declared char ceiling, and
 			// unmatched toolCalls break the next provider request.
 			const toolCalls = extractToolCalls(response).slice(0, maxToolCallsPerTurn);
+			const charsPerToken = budget?.charsPerToken ?? DEFAULT_EPHEMERAL_CHARS_PER_TOKEN;
+			answerTokensUsed += Math.ceil((text.length + JSON.stringify(toolCalls).length) / charsPerToken);
 			// Models may emit empty or duplicate toolCallIds; synthesize unique ids so the
 			// assistant toolCall parts and their toolResult responses stay valid.
 			const resolvedIds: string[] = [];
@@ -909,6 +944,7 @@ export async function investigate(
 		);
 	}
 	if (tokenLimitHit) disclosure.push("stopped at token limit");
+	if (answerBudgetExhausted) disclosure.push("stopped at answer token budget");
 	if (aborted) disclosure.push("aborted");
 	if (rangesOmitted > 0) disclosure.push(`+${rangesOmitted} more ranges`);
 	if (duplicateReads > 0) disclosure.push(`${duplicateReads} duplicate reads skipped`);
@@ -928,6 +964,7 @@ export async function investigate(
 		...(linesOmittedByCharBudget > 0 ? { linesOmittedByCharBudget } : {}),
 		...(lineTextClipped ? { lineTextClipped: true } : {}),
 		...(tokenLimitHit ? { tokenLimitHit: true } : {}),
+		...(answerBudgetExhausted ? { answerBudgetExhausted: true } : {}),
 		...(aborted ? { aborted: true } : {}),
 		...(pendingToolCalls > 0 ? { pendingToolCalls } : {}),
 		...(stoppedAtMaxTurns ? { stoppedAtMaxTurns: true } : {}),

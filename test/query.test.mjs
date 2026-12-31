@@ -505,8 +505,8 @@ test("effectiveLlmBudget uses small-model-safe caps and bounds by contextWindow"
 	// Large config values are capped: lines <= 160, chars <= floor(contextWindow * fraction * charsPerToken)
 	// with a 320-char readability floor for tiny context windows.
 	const large = makeConfig({ llmInputLines: 999, llmInputChars: 99999 });
-	assert.deepEqual(effectiveLlmBudget(large, 8000), { llmInputLines: 160, llmInputChars: 9600 });
-	assert.deepEqual(effectiveLlmBudget(large, 4097), { llmInputLines: 160, llmInputChars: 4916 });
+	assert.deepEqual(effectiveLlmBudget(large, 8000), { llmInputLines: 160, llmInputChars: 6400 });
+	assert.deepEqual(effectiveLlmBudget(large, 4097), { llmInputLines: 160, llmInputChars: 3277 });
 	assert.deepEqual(effectiveLlmBudget(large, 256), { llmInputLines: 160, llmInputChars: 320 });
 	assert.deepEqual(effectiveLlmBudget(large), { llmInputLines: 160, llmInputChars: 99999 });
 	// Explicit smaller config values always win.
@@ -519,12 +519,12 @@ test("effectiveLlmBudget uses small-model-safe caps and bounds by contextWindow"
 test("effectiveEphemeralBudget enforces configurable fractions, hard caps, and answer-token ceilings", () => {
 	const { effectiveEphemeralBudget } = queryMod;
 	const defaults = effectiveEphemeralBudget(makeConfig(), 8000);
-	assert.equal(defaults.inputChars, 9600, "40% of 8000 tokens at 3 chars/token");
+	assert.equal(defaults.inputChars, 6400, "40% of 8000 tokens at 2 chars/token");
 	assert.equal(defaults.maxTokens, 2000, "25% of 8000 tokens");
 	assert.equal(defaults.boundedByContext, true);
 	assert.equal(defaults.inputFraction, 0.4);
 	const tiny = effectiveEphemeralBudget(makeConfig(), 4096);
-	assert.equal(tiny.inputChars, 4915);
+	assert.equal(tiny.inputChars, 3276);
 	assert.equal(tiny.maxTokens, 1024);
 	const huge = effectiveEphemeralBudget(makeConfig(), 200000);
 	assert.equal(huge.inputChars, 16000, "config.llmInputChars remains the absolute ceiling");
@@ -541,6 +541,25 @@ test("effectiveEphemeralBudget enforces configurable fractions, hard caps, and a
 	assert.equal(capped.inputFraction, 0.5);
 	assert.equal(capped.outputFraction, 0.5);
 	assert.equal(effectiveEphemeralBudget(makeConfig(), 256).inputChars, 320);
+});
+
+test("ephemeralBudgetNote reports the effective share when config or floor binds", async () => {
+	const { ephemeralBudgetNote } = await jiti.import("../shared.ts");
+	const huge = effectiveEphemeralBudget(makeConfig(), 200000);
+	assert.equal(huge.inputChars, 16000);
+	assert.match(
+		ephemeralBudgetNote(huge),
+		/; ephemeral budget: 16000 chars \(4% of 200000-token context, ~2 chars\/token, config-capped\)/,
+	);
+	const tiny = effectiveEphemeralBudget(makeConfig(), 256);
+	assert.equal(tiny.inputChars, 320);
+	assert.equal(tiny.flooredByReadability, true);
+	assert.match(
+		ephemeralBudgetNote(tiny),
+		/; ephemeral budget: 320 chars \(63% of 256-token context, ~2 chars\/token, readability floor\)/,
+	);
+	const mid = effectiveEphemeralBudget(makeConfig(), 8000);
+	assert.match(ephemeralBudgetNote(mid), /; ephemeral budget: 6400 chars \(40% of 8000-token context, ~2 chars\/token\)$/);
 });
 
 test("queryLlm discloses the effective budget and caps maxTokens from contextWindow", async () => {
@@ -565,9 +584,9 @@ test("queryLlm discloses the effective budget and caps maxTokens from contextWin
 		config: makeConfig({ ephemeralMaxTokens: 4096 }),
 	});
 	assert.equal(captured.maxTokens, 2000, "answer cap tied to 25% of 8000-token context");
-	assert.equal(answer.budget.inputChars, 9600);
+	assert.equal(answer.budget.inputChars, 6400);
 	assert.equal(answer.budget.maxTokens, 2000);
-	assert.match(answer.selectionNote, /; ephemeral budget: 9600 chars \(40% of 8000-token context, ~3 chars\/token\)$/);
+	assert.match(answer.selectionNote, /; ephemeral budget: 6400 chars \(40% of 8000-token context, ~2 chars\/token\)$/);
 });
 
 test("queryLlm caps prompt lines and chars from ctx.model.contextWindow", async () => {

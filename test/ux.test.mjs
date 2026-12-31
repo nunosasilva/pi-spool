@@ -458,7 +458,7 @@ test("spool-query LLM mode reports accurate selection policy for all lines, subs
 	assert.ok(subset.details.linesProvided < 300);
 	assert.match(
 		subset.details.selectionNote,
-		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown; line text was clipped to fit the character budget; ephemeral budget: 2400 chars \(40% of 2000-token context, ~3 chars\/token\)$/,
+		/^ephemeral selection: \d+ of 300 lines \(stderr and error-like lines prioritized, plus stdout head\/tail\); not all stored lines were shown; line text was clipped to fit the character budget; ephemeral budget: 1600 chars \(40% of 2000-token context, ~2 chars\/token\)$/,
 	);
 	assert.match(textOf(subset), /not all stored lines were shown/);
 	assert.match(

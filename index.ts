@@ -1224,13 +1224,14 @@ const queryOutputSchema = Type.Object({
 		Type.Object(
 			{
 				contextWindow: Type.Optional(Type.Integer({ description: "Resolved ephemeral model context window in tokens" })),
-				inputChars: Type.Integer({ description: "Context-derived candidate input char budget" }),
+				inputChars: Type.Integer({ description: "Config-capped, further bounded by context: candidate input char budget" }),
 				inputLines: Type.Integer({ description: "Candidate input line cap" }),
-				maxTokens: Type.Integer({ description: "Context-derived answer token cap" }),
+				maxTokens: Type.Integer({ description: "Config-capped, further bounded by context: cumulative answer token cap" }),
 				inputFraction: Type.Number({ description: "Configured input fraction of context (capped at 0.5)" }),
 				outputFraction: Type.Number({ description: "Configured answer fraction of context (capped at 0.5)" }),
 				charsPerToken: Type.Integer({ description: "Conservative chars-per-token estimate" }),
 				boundedByContext: Type.Boolean({ description: "True when contextWindow capped input below config" }),
+				flooredByReadability: Type.Optional(Type.Boolean({ description: "True when the 320-char readability floor exceeded the fraction cap" })),
 			},
 			{ description: "Effective context-derived ephemeral budget (llm mode only)" },
 		),
@@ -2423,7 +2424,7 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-investigate",
 		label: "spool-investigate (ephemeral agent)",
 		description:
-			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1. Cumulative tool-result text and answer tokens are bounded to configurable fractions (~18% and <=25% by default) of the resolved model's context window, with the effective budget disclosed in the result.",
+			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1. Cumulative tool-result text is capped at ~18% of the resolved model's context window (<=32 KiB) and cumulative answer tokens at a configurable fraction (<=25% by default); the effective budget is disclosed in the result.",
 		promptSnippet:
 			"Paged ephemeral LLM over stored output: read_lines tool, bounded turns, no shell/tools or main context",
 		promptGuidelines: [

@@ -236,7 +236,7 @@ test("investigate pages with read_lines, sends ephemeral header on every turn, a
 			assert.equal(captured.options.headers["x-session-ephemeral"], "1");
 			assert.equal(captured.options.headers["x-custom"], "keep");
 			assert.equal(Object.keys(captured.options.headers).filter((k) => k.toLowerCase() === "x-session-ephemeral").length, 1);
-			assert.equal(captured.options.maxTokens, 2048);
+			assert.ok(captured.options.maxTokens <= 2048 && captured.options.maxTokens > 0, "per-turn cap stays within cumulative answer budget");
 			assert.equal(captured.options.signal, controller.signal);
 			assert.equal(captured.context.systemPrompt, INVESTIGATE_SYSTEM_PROMPT);
 			assert.equal(captured.context.tools.length, 1);
@@ -673,7 +673,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 4800 },
+				model: { ...registry.defaultModel, contextWindow: 7200 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Char budget" },
@@ -688,7 +688,7 @@ test("cumulative char budget omits lines truthfully and separates line-text clip
 		assert.equal(results[2].isError, true);
 		assert.match(results[2].content[0].text, /read_lines budget exhausted for this turn/);
 		const totalChars = results.reduce((sum, r) => sum + r.content[0].text.length, 0);
-		const totalBudget = Math.max(320, Math.min(32 * 1024, Math.floor(4800 * 0.18 * 3)));
+		const totalBudget = Math.max(320, Math.min(32 * 1024, Math.floor(7200 * 0.18 * 2)));
 		const turnBudget = Math.max(320, Math.floor(totalBudget / 6));
 		assert.ok(totalChars <= turnBudget, `cumulative tool result chars stay within budget (got ${totalChars})`);
 		const deliveredLines = results
@@ -859,7 +859,7 @@ test("cumulative char budget is divided across turns and disclosed in the read_l
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: Math.round(totalBudget / (0.18 * 3)) },
+				model: { ...registry.defaultModel, contextWindow: Math.round(totalBudget / (0.18 * 2)) + 1 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Cumulative", maxTurns },
@@ -1504,7 +1504,7 @@ test("char-clipped read_lines results are not deduplicated so the model can retr
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 1200 },
+				model: { ...registry.defaultModel, contextWindow: 1800 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Read all rows" },
@@ -1851,7 +1851,7 @@ test("budget-exhausted tool results match every toolCall with a readable body", 
 				db,
 				config: makeConfig(),
 				boundContext,
-				model: { ...registry.defaultModel, contextWindow: 256 },
+				model: { ...registry.defaultModel, contextWindow: 2048 },
 				modelRegistry: registry,
 			},
 			{ call, question: "Tight budget" },
@@ -2169,11 +2169,101 @@ test("investigate discloses context-derived budget and caps maxTokens", async ()
 		);
 		assert.equal(registry.calls[0].options.maxTokens, 2000, "answer cap tied to 25% of 8000-token context");
 		const content = registry.calls[0].context.messages[0].content;
-		assert.match(content, /ephemeral_budget: tool results <= 4320 chars cumulative \(18% of 8000-token context\), answer <= 2000 tokens/);
+		assert.match(content, /ephemeral_budget: tool results <= 2880 chars cumulative \(18% of 8000-token context\), cumulative answer <= 2000 tokens/);
 		assert.equal(result.details.ephemeralBudget.contextWindow, 8000);
+		assert.equal(result.details.ephemeralBudget.inputChars, 2880);
 		assert.equal(result.details.ephemeralBudget.maxTokens, 2000);
 		assert.deepEqual(result.structuredContent.ephemeralBudget, result.details.ephemeralBudget);
 		assert.ok(investigateOutputSchema.properties.ephemeralBudget);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate uses the active model contextWindow fallback when ephemeralModel omits it", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("Done.")] }]);
+		registry.found.set("local/cheap", { provider: "local", id: "cheap" });
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralModel: "local/cheap", ephemeralMaxTokens: 4096 }),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 8000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Fallback context" },
+		);
+		assert.equal(registry.calls[0].options.maxTokens, 2000, "25% of 8000-token fallback window");
+		assert.match(
+			registry.calls[0].context.messages[0].content,
+			/ephemeral_budget: tool results <= 2880 chars cumulative \(18% of 8000-token context\), cumulative answer <= 2000 tokens/,
+		);
+		assert.equal(result.details.ephemeralBudget.contextWindow, 8000);
+		assert.equal(result.details.ephemeralBudget.maxTokens, 2000);
+		assert.equal(result.details.ephemeralBudget.inputChars, 2880);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate discloses the effective share at large contextWindows and honors cumulative answer tokens", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([
+			{ content: [textBlock("A".repeat(400))] },
+			{ content: [textBlock("B".repeat(400))] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig(),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 200000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Large context", maxTurns: 4 },
+		);
+		assert.match(
+			registry.calls[0].context.messages[0].content,
+			/ephemeral_budget: tool results <= 32768 chars cumulative \(8% of 200000-token context, 32 KiB cap\), cumulative answer <= 2048 tokens/,
+		);
+		assert.equal(result.details.ephemeralBudget.inputChars, 32768);
+		assert.ok(registry.calls.every((c) => c.options.maxTokens <= 2048));
+		// Cumulative answer tokens reduce the following turn's cap.
+		if (registry.calls.length > 1) {
+			assert.ok(registry.calls[1].options.maxTokens < registry.calls[0].options.maxTokens);
+		}
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate stops cleanly when cumulative answer tokens reach the cap", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([
+			{ content: [textBlock("x".repeat(900)), toolBlock("t1", "read_lines", { limit: 1 })] },
+			{ content: [textBlock("should not be reached")] },
+			{ content: [textBlock("should not be reached")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralMaxTokens: 400 }),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 64000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Answer cap", maxTurns: 3 },
+		);
+		assert.equal(registry.calls.length, 1, "second turn is not issued after answer cap is exhausted");
+		assert.equal(result.details.answerBudgetExhausted, true);
+		assert.match(result.text, /stopped at answer token budget/);
 	} finally {
 		db.close();
 		cleanupDir(dir);
