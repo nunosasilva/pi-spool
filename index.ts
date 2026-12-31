@@ -971,21 +971,23 @@ function displaySelectionLine(opts: {
 }): string {
 	const { basePolicy, mode, result, rendered, errorMeta, aroundMeta, summaryMeta } = opts;
 	const shown = rendered.shown;
-	const approx = Boolean(result.scanCapped || result.budgetExceeded);
-	const suffix = `${degradationNote(result)}${approx ? "; matched count approximate" : ""}`;
+	const approx = Boolean(result.scanCapped || result.budgetExceeded || result.earlyExit);
+	const approxNote = approx ? "; matched count approximate" : "";
+	const suffix = degradationNote(result);
+	const baseApproxNote = basePolicy.includes("; matched count approximate") ? "" : approxNote;
 	const clipChars = mode === "summary" && summaryMeta ? summaryMeta.charBudget : MAX_CONTEXT_LINE_CHARS;
 	const lineClipNote = rendered.lineClipped && !basePolicy.includes("line text clipped")
 		? `; line text clipped to ${clipChars} chars`
 		: "";
 	if (!(mode === "around" && aroundMeta) && !(mode === "summary" && summaryMeta) && rendered.omitted === 0 && shown.length === result.lines.length) {
-		return `${basePolicy}${lineClipNote}${suffix}`;
+		return `${basePolicy}${lineClipNote}${suffix}${baseApproxNote}`;
 	}
 	if (mode === "summary" && summaryMeta) {
 		const omitNote = rendered.omitted > 0
 			? `; display clipped: showing first ${shown.length} of ${result.lines.length} selected lines; ` +
 				`tail omitted (${rendered.omitted} lines)${basePolicy.includes("; truncated") ? "" : "; truncated"}`
 			: "";
-		return `${basePolicy}${omitNote}${lineClipNote}${suffix}`;
+		return `${basePolicy}${omitNote}${lineClipNote}${suffix}${baseApproxNote}`;
 	}
 	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
 	const shownStdout = shown.length - shownStderr;
@@ -1000,7 +1002,7 @@ function displaySelectionLine(opts: {
 		return (
 			`showing ${shown.length} lines (${matchedShown} of ${aroundMeta.matchedTotal} matched + ${contextShown} context lines; ` +
 			`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}${suffix}`
+			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}${suffix}${approxNote}`
 		);
 	}
 	if (mode === "errors" && errorMeta) {
@@ -1033,14 +1035,14 @@ function displaySelectionLine(opts: {
 			`showing ${shown.length} lines (${policyParts.join("; ")}) of ${result.matched_count} matched (${result.total_lines} total); ` +
 			`display clipped: showing ${shown.length} of ${result.lines.length} selected lines ` +
 			`(head stderr ${headErr.shown}/${headErr.total}, tail stderr ${tailErr.shown}/${tailErr.total}); ` +
-			`${caveats.join("; ")}${truncated ? "; truncated" : ""}${suffix}`
+			`${caveats.join("; ")}${truncated ? "; truncated" : ""}${suffix}${approxNote}`
 		);
 	}
 	const keepTail = mode === "tail";
 	return (
 		`showing ${shown.length} lines (${shown.length} displayed of ${result.matched_count} matched; ` +
 		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-		`${omittedNote(keepTail)}${lineClipNote}${suffix}`
+		`${omittedNote(keepTail)}${lineClipNote}${suffix}${approxNote}`
 	);
 }
 

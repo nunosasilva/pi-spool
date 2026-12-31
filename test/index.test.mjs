@@ -2912,6 +2912,26 @@ test("pattern limit early-exit discloses matchedApproximate and an approximate r
 	assert.match(text, /; matched count approximate/);
 	assert.match(text, /; next: offset=200 \(at least 1 more matched; count approximate\)/);
 	assert.doesNotMatch(text, /\(1 more matched\)/);
+	assert.equal(text.match(/; matched count approximate/g)?.length, 1, "no duplicate approximate disclosure");
+});
+
+test("display-clipped pattern limit with start_line/end_line still discloses earlyExit", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "i=1; while [ $i -le 500 ]; do printf 'needle %0100d PADDING_PADDING_PADDING_PADDING\\n' $i; i=$((i+1)); done",
+		purpose: "early-exit-display-clip",
+		output_lines: 0,
+	});
+	const id = seeded.details.id;
+	const res = await callTool("spool-query", {
+		id, pattern: "needle", limit: 200, start_line: 1, end_line: 500,
+	});
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.matchedApproximate, true);
+	assert.equal(res.structuredContent.matchedApproximate, true);
+	const header = textOf(res).split("\n").find((l) => l.startsWith("showing ")) ?? "";
+	assert.match(header, /display clipped/);
+	assert.match(header, /; matched count approximate/);
+	assert.equal(header.match(/; matched count approximate/g)?.length, 1);
 });
 
 test("matchedApproximate is disclosed in header, details, and structuredContent when a scan is capped", async () => {
