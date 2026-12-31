@@ -1414,7 +1414,7 @@ test("CONTRACT.md and README.md document token-limit, investigate error-path, an
 		assert.match(doc, /telemetry[\s\S]{0,80}?guarded|guarded[\s\S]{0,80}?telemetry/i, `${label} should document guarded success telemetry`);
 	}
 	assert.match(contract, /effectiveEphemeralBudget\(config, model\.contextWindow\)/);
-	assert.match(contract, /resolved ephemeral `model\.contextWindow`/);
+	assert.match(contract, /model\.contextWindow \?\? ctx\.model\.contextWindow/);
 	assert.match(contract, /stopReason === "length"/);
 	assert.match(contract, /tokenLimitHit\?: boolean/);
 	assert.match(contract, /investigateOutputSchema[\s\S]*?aborted\?/);

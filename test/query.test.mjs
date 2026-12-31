@@ -557,14 +557,14 @@ test("ephemeralBudgetNote reports the effective share when config or floor binds
 	assert.equal(tiny.flooredOutputByReadability, true);
 	assert.match(
 		ephemeralBudgetNote(tiny),
-		/; ephemeral budget: 320 chars \(63% of 256-token context, ~2 chars\/token, input readability floor\)/,
+		/; ephemeral budget: 320 chars \(63% of 256-token context, ~2 chars\/token, input readability floor, answer readability floor\)/,
 	);
 	// Only the answer floor binds at 1000-token context; the input is exactly 40%.
 	const answerFloorOnly = effectiveEphemeralBudget(makeConfig(), 1000);
 	assert.equal(answerFloorOnly.inputChars, 800);
 	assert.equal(answerFloorOnly.flooredInputByReadability, undefined);
 	assert.equal(answerFloorOnly.flooredOutputByReadability, true);
-	assert.match(ephemeralBudgetNote(answerFloorOnly), /800 chars \(40% of 1000-token context, ~2 chars\/token\)$/);
+	assert.match(ephemeralBudgetNote(answerFloorOnly), /800 chars \(40% of 1000-token context, ~2 chars\/token, answer readability floor\)$/);
 	// A config cap below the readability floor is disclosed as the floor, not "config-capped".
 	const tinyConfig = effectiveEphemeralBudget(makeConfig({ llmInputChars: 100 }), 64000);
 	assert.equal(tinyConfig.inputChars, 320);
@@ -572,6 +572,33 @@ test("ephemeralBudgetNote reports the effective share when config or floor binds
 	assert.match(ephemeralBudgetNote(tinyConfig), /320 chars \(0% of 64000-token context, ~2 chars\/token, input readability floor\)/);
 	const mid = effectiveEphemeralBudget(makeConfig(), 8000);
 	assert.match(ephemeralBudgetNote(mid), /; ephemeral budget: 6400 chars \(40% of 8000-token context, ~2 chars\/token\)$/);
+});
+
+test("queryLlm falls back to active model contextWindow when ephemeral model omits it", async () => {
+	let captured;
+	const ctx = {
+		model: { provider: "local", id: "active", contextWindow: 8000 },
+		modelRegistry: {
+			find: () => ({ provider: "local", id: "cheap" }),
+			complete: async (_model, _context, options) => {
+				captured = options;
+				return { content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+			},
+		},
+	};
+	const db = {
+		getLines: () => ({ lines: [], matched_count: 0, total_lines: 0, truncated: false }),
+		recordEphemeralQuery: () => {},
+	};
+	const answer = await queryLlm(ctx, db, {
+		call: makeCall(),
+		question: "Summarize",
+		config: makeConfig({ ephemeralModel: "local/cheap", ephemeralMaxTokens: 4096 }),
+	});
+	assert.equal(answer.budget.contextWindow, 8000);
+	assert.equal(answer.budget.inputChars, 6400);
+	assert.equal(captured.maxTokens, 2000);
+	assert.match(answer.selectionNote, /ephemeral budget: 6400 chars \(40% of 8000-token context/);
 });
 
 test("queryLlm discloses the effective budget and caps maxTokens from contextWindow", async () => {

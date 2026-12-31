@@ -2249,7 +2249,10 @@ test("investigate stops cleanly when cumulative answer tokens reach the cap", as
 	const { db, dir, call } = setupDb(["line 1"], []);
 	try {
 		const registry = makeRegistry([
-			{ content: [textBlock("x".repeat(900)), toolBlock("t1", "read_lines", { limit: 1 })] },
+			{
+				content: [textBlock("x".repeat(900)), toolBlock("t1", "read_lines", { limit: 1 })],
+				usage: { input: 10, output: 390, totalTokens: 400 },
+			},
 			{ content: [textBlock("should not be reached")] },
 			{ content: [textBlock("should not be reached")] },
 		]);
@@ -2266,6 +2269,59 @@ test("investigate stops cleanly when cumulative answer tokens reach the cap", as
 		assert.equal(registry.calls.length, 1, "second turn is not issued after answer cap is exhausted");
 		assert.equal(result.details.answerBudgetExhausted, true);
 		assert.match(result.text, /stopped at answer token budget/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate counts provider usage.output (including reasoning) against cumulative answer cap", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([
+			{
+				content: [textBlock("short"), toolBlock("t1", "read_lines", { limit: 1 })],
+				usage: { input: 10, output: 390, totalTokens: 400 },
+			},
+			{ content: [textBlock("should not be reached")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralMaxTokens: 400 }),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 64000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Usage accounting", maxTurns: 3 },
+		);
+		assert.equal(registry.calls.length, 1, "usage.output exhausted the cap despite short text");
+		assert.equal(result.details.answerBudgetExhausted, true);
+		assert.match(result.text, /stopped at answer token budget/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
+test("investigate still issues the first turn when ephemeralMaxTokens is tiny", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([{ content: [textBlock("short answer")] }]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralMaxTokens: 8 }),
+				boundContext,
+				model: registry.defaultModel,
+				modelRegistry: registry,
+			},
+			{ call, question: "Tiny cap" },
+		);
+		assert.equal(registry.calls.length, 1);
+		assert.equal(registry.calls[0].options.maxTokens, 8);
+		assert.equal(result.details.answerBudgetExhausted, undefined);
+		assert.match(result.text, /short answer/);
 	} finally {
 		db.close();
 		cleanupDir(dir);

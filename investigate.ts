@@ -546,9 +546,10 @@ export async function investigate(
 				break;
 			}
 			// Cumulative answer-token ceiling: later turns get only what remains of the budget.
+			// Never skip the first turn even for a tiny ephemeralMaxTokens.
 			const answerCap = budget?.maxTokens ?? deps.config.ephemeralMaxTokens;
 			const remainingAnswerTokens = answerCap - answerTokensUsed;
-			if (remainingAnswerTokens <= 16) {
+			if (answerTokensUsed > 0 && remainingAnswerTokens <= 16) {
 				answerBudgetExhausted = true;
 				turns = turn - 1;
 				finalAnswer = accumulatedText;
@@ -558,7 +559,7 @@ export async function investigate(
 			const response = await deps.modelRegistry.streamSimple(
 				model,
 				{ systemPrompt: INVESTIGATE_SYSTEM_PROMPT, messages, tools },
-				{ headers, signal: deps.signal, maxTokens: remainingAnswerTokens },
+				{ headers, signal: deps.signal, maxTokens: Math.max(1, remainingAnswerTokens) },
 			).result();
 
 			if (response?.usage) {
@@ -593,7 +594,12 @@ export async function investigate(
 			// unmatched toolCalls break the next provider request.
 			const toolCalls = extractToolCalls(response).slice(0, maxToolCallsPerTurn);
 			const charsPerToken = budget?.charsPerToken ?? DEFAULT_EPHEMERAL_CHARS_PER_TOKEN;
-			answerTokensUsed += Math.ceil((text.length + JSON.stringify(toolCalls).length) / charsPerToken);
+			const usageOutput = response?.usage?.output;
+			// Prefer the provider's actual output-token count (includes reasoning/thinking tokens);
+			// fall back to a conservative char proxy only when usage is absent.
+			answerTokensUsed += typeof usageOutput === "number" && Number.isFinite(usageOutput) && usageOutput >= 0
+				? usageOutput
+				: Math.ceil((text.length + JSON.stringify(toolCalls).length) / charsPerToken);
 			// Models may emit empty or duplicate toolCallIds; synthesize unique ids so the
 			// assistant toolCall parts and their toolResult responses stay valid.
 			const resolvedIds: string[] = [];

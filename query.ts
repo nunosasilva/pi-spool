@@ -290,7 +290,10 @@ export async function queryLlm(
 	const headers = forceEphemeralHeader(config.ephemeralHeader);
 	const model = resolveModel(ctx, config);
 	const modelLabel = `${model.provider}/${model.id}`;
-	const budget = effectiveEphemeralBudget(config, model.contextWindow);
+	// Same effective contextWindow fallback as investigate: resolved ephemeral model first,
+	// then the active model when the resolved one omits contextWindow.
+	const contextWindow = model.contextWindow ?? ctx.model?.contextWindow;
+	const budget = effectiveEphemeralBudget(config, contextWindow);
 
 	const lineFilter: { stream?: StreamName | "both"; pattern?: string; regex?: boolean } = {};
 	if (stream === "stdout" || stream === "stderr" || stream === "both") lineFilter.stream = stream;

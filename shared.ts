@@ -188,6 +188,7 @@ export function ephemeralBudgetNote(budget: EphemeralBudget): string {
 		: budget.boundedByContext
 			? ""
 			: ", config-capped";
+	const answerFloorReason = budget.flooredOutputByReadability ? ", answer readability floor" : "";
 	return `; ephemeral budget: ${budget.inputChars} chars (${effectivePct}% of ` +
-		`${budget.contextWindow}-token context, ~${budget.charsPerToken} chars/token${reason})`;
+		`${budget.contextWindow}-token context, ~${budget.charsPerToken} chars/token${reason}${answerFloorReason})`;
 }
