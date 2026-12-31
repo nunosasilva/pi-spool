@@ -1319,7 +1319,7 @@ test("spool-query declares outputSchema and returns structuredContent with accur
 	assert.ok(schema, "query tool should declare outputSchema");
 	for (const key of [
 		"id", "mode", "matched_line_nos", "shown_line_nos", "matched", "total", "truncated",
-		"lineRanges", "ephemeral", "answer", "regexFallback", "budgetExceeded", "inputTruncated",
+		"lineRanges", "ephemeral", "answer", "regexFallback", "budgetExceeded",
 	]) {
 		assert.ok(schema.properties[key], `outputSchema should declare ${key}`);
 	}
@@ -3215,6 +3215,27 @@ test("session_shutdown defers closing the DB until an in-flight spool-execute dr
 	assert.doesNotMatch(textOf(result), /database is not open/);
 	// Once drained, the deferred close has released the handle.
 	for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, isolatedCtx);
+});
+
+test("spool-query count/exists modes use count_only without hydrating lines", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'a\\nb\\nc\\n'", purpose: "count-only-mode" });
+	const id = seeded.details.id;
+	const original = dbModule.ToolCallsDB.prototype.getLines;
+	const filters = [];
+	dbModule.ToolCallsDB.prototype.getLines = function (callId, filter) {
+		filters.push(filter);
+		return original.call(this, callId, filter);
+	};
+	try {
+		const count = await callTool("spool-query", { id, mode: "count", pattern: "b" });
+		assert.equal(count.details.count, 1);
+		const exists = await callTool("spool-query", { id, mode: "exists" });
+		assert.equal(exists.details.exists, true);
+		assert.equal(filters.length, 2);
+		assert.equal(filters.every((f) => f?.count_only === true), true);
+	} finally {
+		dbModule.ToolCallsDB.prototype.getLines = original;
+	}
 });
 
 test("session_shutdown defers DB close until spool-query LLM and spool-investigate drain", async () => {

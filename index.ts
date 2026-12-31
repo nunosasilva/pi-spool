@@ -30,6 +30,13 @@ import {
 	type StorageErrorEntry,
 } from "./doctor.ts";
 import { formatExpectedEc, generateCallId, resolveShellConfig, runCommand, type RunCommandResultWithExtras } from "./runner.ts";
+import {
+	degradationNote,
+	isStorageError,
+	onlyTrueFlags,
+	storageErrorMessage,
+	type DegradationFlags,
+} from "./shared.ts";
 import type { ExpectedEc, LineQueryResult, LineRecord, ToolCallsConfig } from "./types.ts";
 
 /** Runner result extended with stream pipe diagnostics (distinct from SQLite/filesystem `dbError`). */
@@ -55,29 +62,7 @@ const DEFAULT_TAIL_CHARS = 256;
 const SMALL_OUTPUT_LINES = 20;
 const NO_MATCH_STAGES = new Set(["grep", "egrep", "fgrep", "rg", "test", "["]);
 
-/** Loud degradation flags propagated from the shared matcher/db layer. */
-interface DegradationFlags {
-	regexFallback?: boolean;
-	budgetExceeded?: boolean;
-	inputTruncated?: boolean;
-}
-
-/** Keep only explicitly true degradation flags for details/structuredContent. */
-function degradationFlags(flags: DegradationFlags): DegradationFlags {
-	return {
-		...(flags.regexFallback ? { regexFallback: true } : {}),
-		...(flags.budgetExceeded ? { budgetExceeded: true } : {}),
-		...(flags.inputTruncated ? { inputTruncated: true } : {}),
-	};
-}
-
-function degradationNote(flags: DegradationFlags): string {
-	const notes: string[] = [];
-	if (flags.regexFallback) notes.push("invalid regex treated as literal substring");
-	if (flags.budgetExceeded) notes.push("regex budget exceeded — partial results");
-	if (flags.inputTruncated) notes.push("input truncated");
-	return notes.length ? `; ${notes.join("; ")}` : "";
-}
+const degradationFlags = onlyTrueFlags;
 
 /** Last-resort matcher check for around mode and list calls without a content-scan result. */
 function detectedRegexFallback(pattern?: string, regex?: boolean): boolean {
@@ -251,25 +236,9 @@ const STORAGE_ERROR_READ_STOP =
 	"Stored output could not be read; no command was executed; fix storage and retry the query.";
 const STORAGE_ERROR_READ_FIX =
 	"Fix storage (free space / permissions / /spool prune days=7 --yes); no command was executed, so retrying the read is safe.";
-const STORAGE_ERROR_RE =
-	/\b(?:SQLITE_[A-Z0-9_]+|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed)\b/i;
 const STORAGE_PREFIX_RE = /^\[pi-spool\]\s+[A-Za-z]+\s+failed(?:\s*\([^)]*\))?:\s*/;
 const MAX_ERROR_LINE_CHARS = 700;
 const MAX_DOCTOR_SUMMARY_CHARS = 360;
-
-/** True for SQLite / filesystem storage failures that must trigger the STOP banner. */
-function isStorageError(err: unknown): boolean {
-	const message = err instanceof Error ? err.message : String(err ?? "");
-	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-	return STORAGE_ERROR_RE.test(message) || STORAGE_ERROR_RE.test(code);
-}
-
-/** Preserve a storage error `code` when it is not already present in the message. */
-function storageErrorMessage(err: unknown): string {
-	const rawMessage = err instanceof Error ? err.message : String(err);
-	const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-	return code && STORAGE_ERROR_RE.test(code) && !rawMessage.includes(code) ? `${code}: ${rawMessage}` : rawMessage;
-}
 
 function clipErrorLine(line: string, max: number): { text: string; clipped: boolean } {
 	if (line.length <= max) return { text: line, clipped: false };
@@ -1252,7 +1221,6 @@ const queryOutputSchema = Type.Object({
 	exists: Type.Optional(Type.Boolean({ description: "Whether any line matches (count/exists modes)" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
-	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
 	matchedApproximate: Type.Optional(Type.Boolean({ description: "True when matched count is only a lower bound because the scan hit a cap or budget" })),
 });
 
@@ -1314,7 +1282,6 @@ const listOutputSchema = Type.Object({
 	snippetErrors: Type.Optional(Type.Integer({ description: "Number of non-storage per-call snippet lookup failures" })),
 	regexFallback: Type.Optional(Type.Boolean({ description: "True when invalid or unsupported regex fell back to literal substring matching" })),
 	budgetExceeded: Type.Optional(Type.Boolean({ description: "True when the regex scan budget expired and results are partial" })),
-	inputTruncated: Type.Optional(Type.Boolean({ description: "True when input was truncated before matching" })),
 	matchedApproximate: Type.Optional(Type.Boolean({ description: "True when matched count is only a lower bound because the scan hit a cap or budget" })),
 });
 
@@ -1508,7 +1475,6 @@ function deterministicQuery(
 		const aroundFlags: DegradationFlags = degradationFlags({
 			regexFallback: matcher?.regexFallback ?? detectedRegexFallback(params.pattern, params.regex),
 			budgetExceeded: matcher?.budgetExceeded,
-			inputTruncated: matcher?.inputTruncated,
 		});
 		const matches: LineRecord[] = [];
 		for (const line of all.lines) {
@@ -2031,6 +1997,7 @@ export default function (pi: ExtensionAPI) {
 						regex: params.regex,
 						start_line: params.start_line,
 						end_line: params.end_line,
+						count_only: true,
 					});
 					const flags = degradationFlags(result);
 					const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded);
@@ -2280,7 +2247,6 @@ export default function (pi: ExtensionAPI) {
 				const listFlags: DegradationFlags = degradationFlags({
 					regexFallback: matchResult?.regexFallback ?? detectedRegexFallback(params.output_pattern, params.output_regex),
 					budgetExceeded: matchResult?.budgetExceeded,
-					inputTruncated: matchResult?.inputTruncated,
 				});
 				let snippetBudgetExceeded = false;
 				let snippetErrors = 0;
@@ -2340,7 +2306,6 @@ export default function (pi: ExtensionAPI) {
 							listFlags.budgetExceeded = true;
 							snippetBudgetExceeded = true;
 						}
-						if (snippetFlags.inputTruncated) listFlags.inputTruncated = true;
 						if (first) {
 							const snippet = truncate(first.text.replace(/[\r\n]+/g, " "), MAX_LIST_MATCH_SNIPPET_CHARS);
 							structuredRow.snippet = snippet;

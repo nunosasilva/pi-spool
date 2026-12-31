@@ -994,7 +994,8 @@ test("spool-query structuredContent reports accurate line numbers under display 
 	assert.ok(schema && schema.properties.matched_line_nos && schema.properties.shown_line_nos);
 	assert.ok(schema.properties.answer, "outputSchema must declare answer");
 	assert.equal(schema.required.includes("answer"), false);
-	assert.ok(schema.properties.regexFallback && schema.properties.budgetExceeded && schema.properties.inputTruncated);
+	assert.ok(schema.properties.regexFallback && schema.properties.budgetExceeded);
+	assert.equal(schema.properties.inputTruncated, undefined);
 
 	const llmCtx = makeCtx(env.pi);
 	const llm = await callTool("spool-query", { id, question: "Summarize" }, llmCtx.ctx);
@@ -1037,7 +1038,6 @@ test("spool-list header discloses degradation flags alongside [scan capped]", as
 			scannedLines: 5000,
 			regexFallback: true,
 			budgetExceeded: true,
-			inputTruncated: true,
 		};
 	};
 	try {
@@ -1047,16 +1047,15 @@ test("spool-list header discloses degradation flags alongside [scan capped]", as
 		assert.match(header, /\[scan capped\]/);
 		assert.match(header, /invalid regex treated as literal substring/);
 		assert.match(header, /regex budget exceeded — partial results/);
-		assert.match(header, /input truncated/);
+		assert.equal(header.includes("input truncated"), false);
 		assert.equal(res.details.regexFallback, true);
 		assert.equal(res.details.budgetExceeded, true);
-		assert.equal(res.details.inputTruncated, true);
 		assert.equal(res.structuredContent.scanCapped, true);
 		assert.equal(res.structuredContent.scannedCalls, 3);
 		assert.equal(res.structuredContent.scannedLines, 5000);
 		assert.equal(res.structuredContent.regexFallback, true);
 		assert.equal(res.structuredContent.budgetExceeded, true);
-		assert.equal(res.structuredContent.inputTruncated, true);
+		assert.equal(res.structuredContent.inputTruncated, undefined);
 	} finally {
 		dbModule.ToolCallsDB.prototype.listCallsWithMatches = original;
 	}
@@ -1075,7 +1074,7 @@ test("spool-list declares outputSchema and returns structuredContent rows matchi
 	assert.ok(schema.properties.rows.items.properties.purpose);
 	assert.ok(schema.properties.rows.items.properties.stdout_lines);
 	assert.ok(schema.properties.rows.items.properties.stderr_lines);
-	for (const key of ["snippet", "snippet_stream", "snippet_line_no", "scanCapped", "scannedLines", "regexFallback", "budgetExceeded", "inputTruncated"]) {
+	for (const key of ["snippet", "snippet_stream", "snippet_line_no", "scanCapped", "scannedLines", "snippetErrors", "regexFallback", "budgetExceeded"]) {
 		assert.ok(schema.properties[key] ?? schema.properties.rows.items.properties[key], `outputSchema must declare ${key}`);
 	}
 	assert.match(tools.get("spool-list").description, /structuredContent/);

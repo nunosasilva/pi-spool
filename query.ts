@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { redactHeadersForAudit, type ToolCallsConfig } from "./config.ts";
 import { expectedEcFromSpec, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
+import { clipText, forceEphemeralHeader, onlyTrueFlags } from "./shared.ts";
 import type {
 	CallRecord,
 	EphemeralQueryRecord,
@@ -97,15 +98,6 @@ export function effectiveLlmBudget(
 	};
 }
 
-const CLIP_TEXT_SUFFIX = "… [clipped]";
-
-function clipText(text: string, max: number): string {
-	if (max <= 0) return "";
-	if (text.length <= max) return text;
-	if (max <= CLIP_TEXT_SUFFIX.length) return CLIP_TEXT_SUFFIX.slice(0, max);
-	return `${text.slice(0, max - CLIP_TEXT_SUFFIX.length)}${CLIP_TEXT_SUFFIX}`;
-}
-
 export interface QueryLlmResult {
 	text: string;
 	linesProvided: number;
@@ -116,8 +108,6 @@ export interface QueryLlmResult {
 	regexFallback?: boolean;
 	/** True when the regex scan budget expired and only partial lines were provided. */
 	budgetExceeded?: boolean;
-	/** True when input was truncated before matching. */
-	inputTruncated?: boolean;
 	/** True when the model stopped at its token limit. */
 	tokenLimitHit?: boolean;
 }
@@ -132,7 +122,6 @@ export function buildSelectionNote(opts: {
 	charClipped?: boolean;
 	regexFallback?: boolean;
 	budgetExceeded?: boolean;
-	inputTruncated?: boolean;
 	tokenLimitHit?: boolean;
 }): string {
 	const { selectedLines, matchedCount, totalLines, callTruncated, filtered, charClipped = false } = opts;
@@ -152,7 +141,6 @@ export function buildSelectionNote(opts: {
 	if (callTruncated) note += "; stored output was capped during capture (incomplete)";
 	if (opts.regexFallback) note += "; invalid regex treated as literal substring";
 	if (opts.budgetExceeded) note += "; regex budget exceeded — partial results";
-	if (opts.inputTruncated) note += "; input truncated";
 	if (opts.tokenLimitHit) note += "; stopped at token limit";
 	return note;
 }
@@ -290,11 +278,7 @@ export async function queryLlm(
 	const config = args.config;
 	// Merge at call time so config.ephemeralHeader can never drop the ephemeral marker (or override its value),
 	// including case-variant spellings of the header name.
-	const headers: Record<string, string> = {};
-	for (const [key, value] of Object.entries(config.ephemeralHeader ?? {})) {
-		if (key.toLowerCase() !== "x-session-ephemeral") headers[key] = value;
-	}
-	headers["x-session-ephemeral"] = "1";
+	const headers = forceEphemeralHeader(config.ephemeralHeader);
 	const model = resolveModel(ctx, config);
 	const modelLabel = `${model.provider}/${model.id}`;
 
@@ -303,11 +287,7 @@ export async function queryLlm(
 	if (pattern) lineFilter.pattern = pattern;
 	if (regex !== undefined) lineFilter.regex = regex;
 	const lineResult = db.getLines(call.id, lineFilter);
-	const flags = {
-		...(lineResult.regexFallback ? { regexFallback: true } : {}),
-		...(lineResult.budgetExceeded ? { budgetExceeded: true } : {}),
-		...(lineResult.inputTruncated ? { inputTruncated: true } : {}),
-	};
+	const flags = onlyTrueFlags(lineResult);
 	const window = selectLlmWindowDetailed(lineResult, effectiveLlmBudget(config, model.contextWindow));
 	const selected = window.lines;
 	const filtered = Boolean(pattern || (stream && stream !== "both"));
@@ -335,7 +315,6 @@ export async function queryLlm(
 	if (call.truncated) metadata.push("output_capped: true");
 	if (flags.regexFallback) metadata.push("regex_fallback: true (invalid regex treated as literal substring)");
 	if (flags.budgetExceeded) metadata.push("regex_budget_exceeded: true (partial results)");
-	if (flags.inputTruncated) metadata.push("input_truncated: true");
 	const content = [
 		metadata.join("\n"),
 		"--- output ---",

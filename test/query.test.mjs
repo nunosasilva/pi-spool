@@ -744,7 +744,7 @@ test("queryLlm propagates getLines degradation flags into result, selectionNote,
 			},
 		},
 	};
-	const flags = { regexFallback: true, budgetExceeded: true, inputTruncated: true };
+	const flags = { regexFallback: true, budgetExceeded: true };
 	const db = {
 		getLines: () => ({ lines: [], matched_count: 0, total_lines: 3, truncated: true, ...flags }),
 		recordEphemeralQuery: () => {},
@@ -757,12 +757,12 @@ test("queryLlm propagates getLines degradation flags into result, selectionNote,
 	});
 	assert.equal(answer.regexFallback, true);
 	assert.equal(answer.budgetExceeded, true);
-	assert.equal(answer.inputTruncated, true);
-	assert.match(answer.selectionNote, /; invalid regex treated as literal substring; regex budget exceeded — partial results; input truncated$/);
-	assert.match(content, /selection_policy: .*invalid regex treated as literal substring; regex budget exceeded — partial results; input truncated/);
+	assert.equal(answer.inputTruncated, undefined);
+	assert.match(answer.selectionNote, /; invalid regex treated as literal substring; regex budget exceeded — partial results$/);
+	assert.match(content, /selection_policy: .*invalid regex treated as literal substring; regex budget exceeded — partial results/);
 	assert.match(content, /regex_fallback: true/);
 	assert.match(content, /regex_budget_exceeded: true/);
-	assert.match(content, /input_truncated: true/);
+	assert.equal(content.includes("input_truncated"), false);
 
 	// Clean getLines results must not set spurious true flags.
 	const cleanDb = {
@@ -773,7 +773,6 @@ test("queryLlm propagates getLines degradation flags into result, selectionNote,
 			truncated: false,
 			regexFallback: false,
 			budgetExceeded: false,
-			inputTruncated: false,
 		}),
 		recordEphemeralQuery: () => {},
 	};
@@ -784,7 +783,6 @@ test("queryLlm propagates getLines degradation flags into result, selectionNote,
 	});
 	assert.equal(clean.regexFallback, undefined);
 	assert.equal(clean.budgetExceeded, undefined);
-	assert.equal(clean.inputTruncated, undefined);
 	assert.equal(clean.selectionNote, "all 1 stored lines provided");
 });
 

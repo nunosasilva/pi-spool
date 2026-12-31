@@ -5,6 +5,15 @@ import { Type } from "typebox";
 import { redactHeadersForAudit, type ToolCallsConfig } from "./config.ts";
 import { createRegexBudget, expectedEcFromSpec, MAX_PATTERN_CHARS, type ToolCallsDB } from "./db.ts";
 import { formatExpectedEc } from "./runner.ts";
+import {
+	clipText,
+	degradationNote,
+	forceEphemeralHeader,
+	isStorageError,
+	onlyTrueFlags,
+	storageErrorMessage,
+	type DegradationFlags,
+} from "./shared.ts";
 import type { CallRecord, EphemeralQueryRecord, LineQueryResult, LineRecord } from "./types.ts";
 
 /** Short fixed prompt so the ephemeral request keeps a stable, cacheable prefix. */
@@ -32,9 +41,6 @@ export const investigateOutputSchema = Type.Object({
 	),
 	budgetExceeded: Type.Optional(
 		Type.Boolean({ description: "True when the regex scan budget expired and results are partial" }),
-	),
-	inputTruncated: Type.Optional(
-		Type.Boolean({ description: "True when input was truncated before matching" }),
 	),
 	linesOmittedByCharBudget: Type.Optional(
 		Type.Integer({ description: "Number of matched lines omitted from read_lines results due to the per-turn character budget" }),
@@ -124,40 +130,6 @@ const STREAMS = new Set(["stdout", "stderr", "both"]);
 const BUDGET_EXHAUSTED_TEXT = "read_lines budget exhausted for this turn";
 const BUDGET_EXHAUSTED_SHORT = "read_lines budget exhausted";
 const BUDGET_EXHAUSTED_PLACEHOLDER = "budget exhausted";
-const STORAGE_ERROR_RE =
-	/SQLITE_|database|disk\s+is\s+full|ENOENT|EACCES|ENOSPC|EEXIST|no\s+such\s+table|read\s+failed/i;
-
-interface DegradationFlags {
-	regexFallback?: boolean;
-	budgetExceeded?: boolean;
-	inputTruncated?: boolean;
-}
-
-function onlyTrueFlags(flags: DegradationFlags): DegradationFlags {
-	return {
-		...(flags.regexFallback ? { regexFallback: true } : {}),
-		...(flags.budgetExceeded ? { budgetExceeded: true } : {}),
-		...(flags.inputTruncated ? { inputTruncated: true } : {}),
-	};
-}
-
-function degradationNote(flags: DegradationFlags): string {
-	const notes: string[] = [];
-	if (flags.regexFallback) notes.push("invalid regex treated as literal substring");
-	if (flags.budgetExceeded) notes.push("regex budget exceeded — partial results");
-	if (flags.inputTruncated) notes.push("input truncated");
-	return notes.length ? `; ${notes.join("; ")}` : "";
-}
-
-const CLIP_TEXT_SUFFIX = "… [clipped]";
-
-function clipText(text: string, max: number): string {
-	if (max <= 0) return "";
-	if (text.length <= max) return text;
-	if (max <= CLIP_TEXT_SUFFIX.length) return CLIP_TEXT_SUFFIX.slice(0, max);
-	return `${text.slice(0, max - CLIP_TEXT_SUFFIX.length)}${CLIP_TEXT_SUFFIX}`;
-}
-
 /** Clamp to [1, cap] so direct API callers passing 0 or negatives still get one turn/line/tool call. */
 function clamp(value: number | undefined, fallback: number, cap: number): number {
 	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
@@ -176,16 +148,6 @@ function deriveCharBudget(deps: InvestigateDeps, model: InvestigateModel): numbe
 		budget = Math.min(budget, Math.floor(contextWindow * 0.5 * 2.5));
 	}
 	return Math.max(MIN_CHAR_BUDGET, Math.min(TOOL_RESULT_CHARS, budget));
-}
-
-/** Ephemeral marker is mandatory even if config has an empty header or case-variant keys. */
-function forcedHeader(config: ToolCallsConfig): Record<string, string> {
-	const headers: Record<string, string> = {};
-	for (const [key, value] of Object.entries(config.ephemeralHeader ?? {})) {
-		if (key.toLowerCase() !== "x-session-ephemeral") headers[key] = value;
-	}
-	headers["x-session-ephemeral"] = "1";
-	return headers;
 }
 
 function resolveModel(deps: InvestigateDeps): InvestigateModel {
@@ -414,7 +376,7 @@ export async function investigate(
 		DEFAULT_MAX_TOOL_CALLS_PER_TURN,
 		MAX_TOOL_CALLS_PER_TURN_CAP,
 	);
-	const headers = forcedHeader(deps.config);
+	const headers = forceEphemeralHeader(deps.config.ephemeralHeader);
 	let remainingRegexMs = INVESTIGATE_REGEX_BUDGET_MS;
 	let model: InvestigateModel;
 	let modelLabel = "unknown";
@@ -792,16 +754,8 @@ export async function investigate(
 						...(scanBudget ? { regex_budget: scanBudget } : {}),
 					});
 				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					const code =
-						err && typeof err === "object" && "code" in err
-							? String((err as { code?: unknown }).code ?? "")
-							: "";
-					const storageCode = STORAGE_ERROR_RE.test(code) ? code : "";
-					const fullMessage = storageCode && !message.includes(storageCode)
-						? `${storageCode}: ${message}`
-						: message;
-					if (STORAGE_ERROR_RE.test(message) || storageCode) {
+					const fullMessage = storageErrorMessage(err);
+					if (isStorageError(err)) {
 						try {
 							deps.onStorageError?.(fullMessage);
 						} catch {
@@ -832,11 +786,9 @@ export async function investigate(
 				const turnFlags: DegradationFlags = {
 					regexFallback: lineResult.regexFallback,
 					budgetExceeded: lineResult.budgetExceeded,
-					inputTruncated: lineResult.inputTruncated,
 				};
 				if (lineResult.regexFallback) flags.regexFallback = true;
 				if (lineResult.budgetExceeded) flags.budgetExceeded = true;
-				if (lineResult.inputTruncated) flags.inputTruncated = true;
 
 				const buildHeader = (shownCount: number, clipped: boolean, omitted: number): string =>
 					`showing ${shownCount} of ${lineResult.matched_count} matched (${lineResult.total_lines} stored)` +

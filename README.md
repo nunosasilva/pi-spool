@@ -68,10 +68,10 @@ any mandatory literal (e.g. `\d+`) still scan up to the cap to preserve exact ma
 ranges (`formatRangeSummary`) are maintained incrementally during capture and validated cheaply before
 reuse, keeping the `spool-execute` and `spool-query` hot paths free of full line-table JS scans. Any degradation
 is disclosed loudly in the tool header/text (`; invalid regex treated as literal substring`,
-`; regex budget exceeded — partial results`, `; more lines may remain (scan capped/budget exceeded)`,
-`; input truncated`) and in `details` / `structuredContent`. The `inputTruncated` flag (and its
-`; input truncated` note) is vestigial and always `false` now that the 2048-char regex input cap is
-gone; it is kept only for schema and backward compatibility.
+`; regex budget exceeded — partial results`, `; more lines may remain (scan capped/budget exceeded)`)
+and in `details` / `structuredContent`. `spool-query` `count`/`exists` modes use `LineFilter.count_only`
+so counting matches never hydrates `LineRecord` objects; storage classification, degradation notes,
+metadata clipping, and forced `x-session-ephemeral: 1` headers live in one shared module (`shared.ts`).
 
 `script_path` is confined to the effective `cwd` tree: both the script and cwd are resolved with
 `realpathSync`, symlinks escaping cwd are rejected, `cwd` resolving to `/` is rejected

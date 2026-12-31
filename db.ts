@@ -99,7 +99,6 @@ export interface PatternMatcher {
 	(text: string): boolean;
 	regexFallback?: boolean;
 	engine?: "native" | "nfa" | "literal";
-	inputTruncated?: boolean;
 }
 
 function isBudgetError(error: unknown): boolean {
@@ -304,7 +303,6 @@ export function makePatternMatcher(
 		const matcher: PatternMatcher = (text) => text.toLowerCase().includes(needle);
 		matcher.engine = "literal";
 		matcher.regexFallback = filter.regex !== false;
-		matcher.inputTruncated = false;
 		return matcher;
 	};
 	if (filter.regex === false) {
@@ -345,7 +343,6 @@ export function makePatternMatcher(
 	};
 	matcher.engine = activeEngine;
 	matcher.regexFallback = false;
-	matcher.inputTruncated = false;
 	return matcher;
 }
 
@@ -589,7 +586,6 @@ export class ToolCallsDB {
 				scannedLines: 0,
 				regexFallback,
 				budgetExceeded: false,
-				inputTruncated: false,
 			};
 		}
 		if (limit === 0) {
@@ -600,7 +596,6 @@ export class ToolCallsDB {
 				scannedLines: 0,
 				regexFallback,
 				budgetExceeded: false,
-				inputTruncated: false,
 			};
 		}
 		const globalCap = normalizeCap(opts.output_max_lines, DEFAULT_OUTPUT_MAX_LINES);
@@ -661,7 +656,6 @@ export class ToolCallsDB {
 			scannedLines,
 			regexFallback,
 			budgetExceeded,
-			inputTruncated: false,
 		};
 	}
 
@@ -742,9 +736,9 @@ export class ToolCallsDB {
 				scanCapped: false,
 				regexFallback: false,
 				budgetExceeded: false,
-				inputTruncated: false,
 			};
 		}
+		const countOnly = filter?.count_only === true;
 		const matcher = makePatternMatcher(filter, filter?.regex_budget);
 		const regexFallback = matcher?.regexFallback === true;
 		const prefilter = matcher && matcher.engine !== "literal" ? requiredLiterals(filter?.pattern ?? "") : undefined;
@@ -772,13 +766,14 @@ export class ToolCallsDB {
 		if (matcher) {
 			// SQL pushes down call/stream/line_no; JS handles the pattern over full lines.
 			// Without tail, stop after offset + limit matches plus one probe match for exact truncation.
-			const stopAfter = tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
+			const stopAfter = !countOnly && tail === undefined && limit !== undefined ? offset + limit + 1 : undefined;
 			const scanCap = normalizeCap(filter?.output_max_lines, MAX_GET_LINES_MATCH_SCAN);
 			matchedCount = 0;
 			// Scan lightweight rows only (no per-match full-row hydration) and retain at most
 			// `tail` matches (ring buffer) or `limit + 1` matches after `offset`, so a scan with
-			// many matching lines cannot grow memory with the number of matches.
-			const capacity = tail !== undefined
+			// many matching lines cannot grow memory with the number of matches. `count_only`
+			// retains nothing while still scanning under the same cap for an exact count.
+			const capacity = countOnly ? 0 : tail !== undefined
 				? Math.min(tail, scanCap)
 				: limit !== undefined
 					? limit + 1
@@ -849,7 +844,9 @@ export class ToolCallsDB {
 			matchedCount = (
 				this.db.prepare(`SELECT COUNT(*) AS n FROM lines WHERE ${where}`).get(...params) as { n: number }
 			).n;
-			if (tail !== undefined) {
+			if (countOnly) {
+				out = [];
+			} else if (tail !== undefined) {
 				// Apply offset ascending, take the last `tail` rows, then first `limit` of those — all in SQL.
 				const sql =
 					`SELECT * FROM (SELECT * FROM (SELECT * FROM lines WHERE ${where} ` +
@@ -869,11 +866,10 @@ export class ToolCallsDB {
 			lines: out,
 			matched_count: matchedCount,
 			total_lines: totalLines,
-			truncated: out.length < matchedCount || scanCapped,
+			truncated: countOnly ? scanCapped : out.length < matchedCount || scanCapped,
 			scanCapped,
 			regexFallback,
 			budgetExceeded,
-			inputTruncated: false,
 		};
 	}
 

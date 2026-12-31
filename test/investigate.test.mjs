@@ -180,7 +180,6 @@ test("investigateOutputSchema declares all structuredContent fields", () => {
 	for (const key of [
 		"regexFallback",
 		"budgetExceeded",
-		"inputTruncated",
 		"linesOmittedByCharBudget",
 		"lineTextClipped",
 		"tokenLimitHit",

@@ -92,8 +92,6 @@ export interface CallListResult {
   regexFallback?: boolean;
   /** True when the regex wall-clock budget expired and the scan returned partial results. */
   budgetExceeded?: boolean;
-  /** Always false now that the 2048-char regex input cap has been removed. */
-  inputTruncated?: boolean;
 }
 
 export interface LineFilter {
@@ -109,6 +107,8 @@ export interface LineFilter {
   output_max_lines?: number;
   /** Optional injected regex budget (tests / long-running scans); defaults to 300ms. */
   regex_budget?: import("./db.ts").RegexBudget;
+  /** Count matches only: never hydrate or retain LineRecords; still bounded by output_max_lines. */
+  count_only?: boolean;
 }
 
 export interface LineQueryResult {
@@ -122,8 +122,6 @@ export interface LineQueryResult {
   regexFallback?: boolean;
   /** True when the regex wall-clock budget expired and the scan returned partial results. */
   budgetExceeded?: boolean;
-  /** Always false now that the 2048-char regex input cap has been removed. */
-  inputTruncated?: boolean;
 }
 
 export interface DeleteOptions {

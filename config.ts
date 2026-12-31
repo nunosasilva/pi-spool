@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { forceEphemeralHeader } from "./shared.ts";
 import type { ToolCallsConfig } from "./types.ts";
 
 export type { ToolCallsConfig } from "./types.ts";
@@ -177,11 +178,6 @@ export function loadConfig(opts?: {
 	applyFile(config, join(cwd, ".pi", CONFIG_FILE));
 	applyEnv(config, env);
 	// The ephemeral marker is mandatory: never allow config or env to weaken it.
-	const forcedHeader: Record<string, string> = {};
-	for (const [key, value] of Object.entries(config.ephemeralHeader ?? {})) {
-		if (key.toLowerCase() !== "x-session-ephemeral") forcedHeader[key] = value;
-	}
-	forcedHeader["x-session-ephemeral"] = "1";
-	config.ephemeralHeader = forcedHeader;
+	config.ephemeralHeader = forceEphemeralHeader(config.ephemeralHeader);
 	return config;
 }

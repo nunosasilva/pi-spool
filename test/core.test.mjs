@@ -265,7 +265,6 @@ test("db: CRUD, seq ordering, per-stream line_no, and stats", (t) => {
 		scanCapped: false,
 		regexFallback: false,
 		budgetExceeded: false,
-		inputTruncated: false,
 	});
 
 	database.appendLines(id, [
@@ -718,7 +717,6 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 		scannedLines: 6,
 		regexFallback: false,
 		budgetExceeded: false,
-		inputTruncated: false,
 	});
 	assert.deepEqual(database.listCalls({ output_pattern: "SENTINEL" }).map((c) => c.id), [ids.stderrCanary]);
 
@@ -754,8 +752,7 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 			scannedLines: 1,
 			regexFallback: false,
 			budgetExceeded: false,
-			inputTruncated: false,
-		},
+			},
 	);
 	assert.deepEqual(
 		database.listCallsWithMatches({ output_pattern: "SENTINEL", session_id: "session-2" }).calls.map((c) => c.id),
@@ -782,8 +779,7 @@ test("db: listCallsWithMatches searches output content with regex, literal fallb
 			scannedLines: 0,
 			regexFallback: false,
 			budgetExceeded: false,
-			inputTruncated: false,
-		},
+			},
 	);
 
 	assert.throws(() => database.listCallsWithMatches({ output_pattern: "x".repeat(501) }), /500/);
@@ -1107,8 +1103,7 @@ test("db: getLines SQL pushdown parity across all filters", (t) => {
 			scanCapped: false,
 			regexFallback: false,
 			budgetExceeded: false,
-			inputTruncated: false,
-		};
+			};
 	};
 
 	const filters = [
@@ -1162,7 +1157,6 @@ test("db: makePatternMatcher exposes engine and degradation metadata", () => {
 	assert.equal(regex("axxb"), false);
 	assert.equal(regex.engine, "native");
 	assert.equal(regex.regexFallback, false);
-	assert.equal(regex.inputTruncated, false);
 	const literal = makePatternMatcher({ pattern: "a.b", regex: false });
 	assert.equal(literal("A.B"), true);
 	assert.equal(literal("AXB"), false);
@@ -1332,7 +1326,6 @@ test("db: regex matching is bounded on very long lines", (t) => {
 	assert.equal(result.matched_count, 1);
 	assert.equal(result.total_lines, 2);
 	assert.equal(result.lines[0].line_no, 1);
-	assert.equal(result.inputTruncated, false);
 });
 
 test("db: findFirstMatch streams with a bounded per-call scan and returns the first match", (t) => {
@@ -1451,7 +1444,6 @@ test("db: regex tests full 64 KiB lines with no 2048-char truncation", (t) => {
 	assert.equal(tail.matched_count, 1);
 	assert.equal(tail.lines[0].line_no, 1);
 	assert.equal(tail.budgetExceeded, false);
-	assert.equal(tail.inputTruncated, false);
 	assert.ok(Date.now() - started < 3000, "regex on a 64 KiB line took too long");
 	// Anchored patterns must see past the old 2048-char cap too.
 	assert.equal(database.getLines(id, { pattern: "^a+TAILCANARY_END$" }).matched_count, 1);
@@ -3106,6 +3098,41 @@ test("db: pattern+tail and findFirstMatch use the multi-literal SQL prefilter", 
 	} finally {
 		database.db.prepare = realPrepare;
 	}
+});
+
+test("db: count_only counts matches without hydrating LineRecords", (t) => {
+	const { createRegexBudget } = dbMod;
+	const { database } = newDB(t);
+	const id = "20260101_000000_000_countonly";
+	database.createCall(callRec(id));
+	const total = 20000;
+	database.appendLines(id, Array.from({ length: total }, (_, i) => ({
+		seq: i + 1,
+		stream: "stdout",
+		line_no: i + 1,
+		text: i % 2 === 0 ? `MATCH line ${i}` : `filler ${i}`,
+	})));
+	const counted = database.getLines(id, {
+		pattern: "MATCH",
+		count_only: true,
+		regex_budget: createRegexBudget(10000),
+	});
+	assert.equal(counted.matched_count, total / 2);
+	assert.deepEqual(counted.lines, []);
+	assert.equal(counted.truncated, false);
+	assert.equal(counted.scanCapped, false);
+	const plain = database.getLines(id, { count_only: true });
+	assert.equal(plain.matched_count, total);
+	assert.deepEqual(plain.lines, []);
+	const capped = database.getLines(id, {
+		pattern: "MATCH",
+		count_only: true,
+		output_max_lines: 100,
+		regex_budget: createRegexBudget(10000),
+	});
+	assert.equal(capped.matched_count, 100, "SQL prefilter leaves only matching candidates under the scan cap");
+	assert.equal(capped.scanCapped, true);
+	assert.equal(capped.truncated, true);
 });
 
 test("db: appendLines and deleteCalls use BEGIN IMMEDIATE to avoid lock-upgrade SQLITE_BUSY", (t) => {
