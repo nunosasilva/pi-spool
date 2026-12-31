@@ -2304,6 +2304,35 @@ test("investigate counts provider usage.output (including reasoning) against cum
 	}
 });
 
+test("investigate falls back to char proxy when provider reports usage.output zero", async () => {
+	const { db, dir, call } = setupDb(["line 1"], []);
+	try {
+		const registry = makeRegistry([
+			{
+				content: [textBlock("x".repeat(900)), toolBlock("t1", "read_lines", { limit: 1 })],
+				usage: { input: 10, output: 0, totalTokens: 10 },
+			},
+			{ content: [textBlock("should not be reached")] },
+		]);
+		const result = await investigate(
+			{
+				db,
+				config: makeConfig({ ephemeralMaxTokens: 400 }),
+				boundContext,
+				model: { ...registry.defaultModel, contextWindow: 64000 },
+				modelRegistry: registry,
+			},
+			{ call, question: "Zero usage", maxTurns: 3 },
+		);
+		assert.equal(registry.calls.length, 1, "zero usage.output must not disable cumulative accounting");
+		assert.equal(result.details.answerBudgetExhausted, true);
+		assert.match(result.text, /stopped at answer token budget/);
+	} finally {
+		db.close();
+		cleanupDir(dir);
+	}
+});
+
 test("investigate still issues the first turn when ephemeralMaxTokens is tiny", async () => {
 	const { db, dir, call } = setupDb(["line 1"], []);
 	try {

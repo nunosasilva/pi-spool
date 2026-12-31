@@ -241,7 +241,7 @@ Config keys stay camelCase (see `CONTRACT.md` for all keys); env keys are `PI_SP
 The default DB path is `<agentDir>/pi-spool/calls.sqlite` (`~/.pi/agent/pi-spool/calls.sqlite`).
 `PI_SPOOL_MODEL` selects an alternative model for ephemeral queries if desired.
 Ephemeral LLM input and answer sizes are bounded as fractions of the **resolved ephemeral model's**
-`contextWindow` (default 40% input, hard cap 50%; 25% answer; conservative ~2 chars/token estimate,
+`contextWindow` (falling back to the active model's `contextWindow` if the configured ephemeral model omits it) (default 40% input, hard cap 50%; 25% answer; conservative ~2 chars/token estimate,
 with disclosed 320-char / 256-token readability floors for tiny contexts); `spool-investigate` bounds
 cumulative all-turns tool-result text to ~18% of context (≤32 KiB) and cumulative answer tokens to
 the answer fraction. Disclosures always report the **effective** share (e.g. config-capped at 200k

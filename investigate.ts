@@ -595,11 +595,15 @@ export async function investigate(
 			const toolCalls = extractToolCalls(response).slice(0, maxToolCallsPerTurn);
 			const charsPerToken = budget?.charsPerToken ?? DEFAULT_EPHEMERAL_CHARS_PER_TOKEN;
 			const usageOutput = response?.usage?.output;
-			// Prefer the provider's actual output-token count (includes reasoning/thinking tokens);
-			// fall back to a conservative char proxy only when usage is absent.
-			answerTokensUsed += typeof usageOutput === "number" && Number.isFinite(usageOutput) && usageOutput >= 0
-				? usageOutput
-				: Math.ceil((text.length + JSON.stringify(toolCalls).length) / charsPerToken);
+			// Prefer a positive provider output-token count (includes reasoning/thinking tokens);
+			// zero/absent usage on a non-empty response is unusable, so fall back to the char proxy
+			// to keep cumulative accounting strictly enforced across turns.
+			const proxyTokens = Math.ceil(
+				(text.length + (toolCalls.length > 0 ? JSON.stringify(toolCalls).length : 0)) / charsPerToken,
+			);
+			answerTokensUsed += typeof usageOutput === "number" && Number.isFinite(usageOutput) && usageOutput > 0
+				? Math.ceil(usageOutput)
+				: proxyTokens;
 			// Models may emit empty or duplicate toolCallIds; synthesize unique ids so the
 			// assistant toolCall parts and their toolResult responses stay valid.
 			const resolvedIds: string[] = [];
