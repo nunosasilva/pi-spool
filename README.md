@@ -84,7 +84,7 @@ positions per stream, whereas `[stream:line_no]` labels are per-stream), `matche
 `next_start_line`, `next_end_line`), `ephemeral`, `answer` (the ephemeral LLM answer text in `llm` mode), `tokenLimitHit?` (true when the
 ephemeral LLM stopped at its token limit),
 `count?: number` and `exists?: boolean` (for `count` / `exists` modes), and optional degradation flags (including `matchedApproximate`
-when a scan cap or regex budget makes `matched` only a lower bound, disclosed as `; matched count approximate` in
+when a scan cap, regex budget, or pattern `limit` early-exit makes `matched` only a lower bound, disclosed as `; matched count approximate` in
 the header) so codemode scripts can consume exact line numbers, answers, range summaries, and matcher status directly.
 `mode: "count"` and `mode: "exists"` reject `limit`, `offset`, `around`, and `question`, accept
 `stream` / `pattern` / `regex` / `start_line` / `end_line`, and return compact two-line text plus
@@ -94,6 +94,9 @@ without dumping matching lines into context. Paging pointers are emitted only fo
 honest `; truncated` / omission disclosures) and never for text-only line clipping. For `lines` / `head`, clipped
 results append `; next: offset=<next_offset> (<remaining> more matched)`, plus optional `; start_line=<lastShownLine + 1>`
 (single-stream contiguous, no pattern); `start_line`/`end_line` filters prefer `next_start_line` and omit `next_offset`.
+When a pattern query stopped at `offset + limit + 1` probe matches, `matched`/`remaining` are lower bounds:
+the clause says `(at least <remaining> more matched; count approximate)` and `matchedApproximate: true` is set,
+so the model is never told an exact count that hides later matches.
 When a regex or scan cap stopped the scan, the header appends `; more lines may remain (scan capped/budget exceeded)`
 without numeric paging fields. `mode: "tail"` emits only `; next: end_line=<firstShownLine - 1> (use mode lines)` for
 a follow-up `mode: lines` query (no `next_offset`/`remaining`). Default `spool-execute` results show

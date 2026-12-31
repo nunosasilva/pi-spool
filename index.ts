@@ -933,8 +933,12 @@ function computePaging(
 	}
 	const next_offset = (params.offset ?? 0) + rendered.shown.length;
 	const remaining = Math.max(0, result.matched_count - next_offset);
-	if (remaining <= 0) return undefined;
-	const clause = `; next: offset=${next_offset} (${remaining} more matched)` +
+	if (remaining <= 0 && !result.earlyExit) return undefined;
+	// When a pattern scan stopped at offset + limit + 1, remaining is only a lower bound:
+	// disclose it instead of reporting an exact count that hides most matches.
+	const lowerBound = result.earlyExit === true;
+	const clause = `; next: offset=${next_offset} (` +
+		`${lowerBound ? "at least " : ""}${remaining} more matched${lowerBound ? "; count approximate" : ""})` +
 		(next_start_line !== undefined ? `; start_line=${next_start_line}` : "");
 	return {
 		next_offset,
@@ -2000,7 +2004,7 @@ export default function (pi: ExtensionAPI) {
 						count_only: true,
 					});
 					const flags = degradationFlags(result);
-					const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded);
+					const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded || result.earlyExit);
 					const notes = `${degradationNote(flags)}${matchedApproximate ? "; matched count approximate" : ""}`;
 					const n = result.matched_count;
 					const summaryLine = countQueryMode === "count"
@@ -2097,14 +2101,17 @@ export default function (pi: ExtensionAPI) {
 						result.lines.length < result.matched_count ||
 						result.lines.length < result.total_lines ||
 						result.scanCapped ||
-						result.budgetExceeded,
+						result.budgetExceeded ||
+						result.earlyExit,
 				);
 				let hint = needsMenu ? fullQueryHint(call.id) : shortQueryHint(call.id);
 				const lineRanges = db.getStreamRanges(call.id);
 				const expectedEcText = formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec));
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${expectedEcText})  ${formatRangeSummary(lineRanges)}`;
+				const approximateCount = Boolean(result.scanCapped || result.budgetExceeded || result.earlyExit);
 				const basePolicy = out.policy ??
-					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)${result.truncated ? "; truncated" : ""}`;
+					`showing ${result.lines.length} of ${result.matched_count} matched lines (${result.total_lines} total)` +
+					`${result.truncated ? "; truncated" : ""}${approximateCount ? "; matched count approximate" : ""}`;
 				const headerWith = (policy: string) => [headerId, policy].join("\n");
 				const renderFor = (policy: string) => {
 					const bodyBudget = bounder.bodyBudgetFor(headerWith(policy), hint);
@@ -2162,7 +2169,7 @@ export default function (pi: ExtensionAPI) {
 						: result.lines.map((line) => line.line_no),
 				);
 				const resultFlags = degradationFlags(result);
-				const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded);
+				const matchedApproximate = Boolean(result.scanCapped || result.budgetExceeded || result.earlyExit);
 				const approximateFlag = matchedApproximate ? { matchedApproximate: true } : {};
 				return textResult(
 					bounder.boundContext([headerWith(finalPolicy), hint, rendered.body].filter(Boolean).join("\n")),
@@ -2218,8 +2225,9 @@ export default function (pi: ExtensionAPI) {
 			const ready = safeEnsureState("spool-list", ctx.cwd);
 			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { db, bounder } = ready.state;
-			const hasOutputPattern = Boolean(params.output_pattern?.trim());
-			if (params.output_pattern !== undefined && params.output_pattern.length > MAX_PATTERN_CHARS) {
+			const outputPattern = params.output_pattern?.trim() || undefined;
+			const hasOutputPattern = outputPattern !== undefined;
+			if (outputPattern !== undefined && outputPattern.length > MAX_PATTERN_CHARS) {
 				return errorResult(bounder.boundContext(`output_pattern exceeds ${MAX_PATTERN_CHARS} characters`));
 			}
 			try {
@@ -2237,7 +2245,7 @@ export default function (pi: ExtensionAPI) {
 				const matchResult = hasOutputPattern
 					? db.listCallsWithMatches({
 							...opts,
-							output_pattern: params.output_pattern,
+							output_pattern: outputPattern,
 							output_regex: params.output_regex,
 							regex_budget: regexBudget,
 						})
@@ -2245,7 +2253,7 @@ export default function (pi: ExtensionAPI) {
 				const calls = matchResult ? matchResult.calls : db.listCalls(opts);
 				const withOutput = matchResult !== undefined;
 				const listFlags: DegradationFlags = degradationFlags({
-					regexFallback: matchResult?.regexFallback ?? detectedRegexFallback(params.output_pattern, params.output_regex),
+					regexFallback: matchResult?.regexFallback ?? detectedRegexFallback(outputPattern, params.output_regex),
 					budgetExceeded: matchResult?.budgetExceeded,
 				});
 				let snippetBudgetExceeded = false;
@@ -2287,7 +2295,7 @@ export default function (pi: ExtensionAPI) {
 							rawFirst = db.findFirstMatch(
 								call.id,
 								{
-									pattern: params.output_pattern,
+									pattern: outputPattern,
 									regex: params.output_regex,
 								},
 								regexBudget,

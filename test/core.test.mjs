@@ -2097,6 +2097,7 @@ test("db: getLines tail + pattern scans 20k matches without N+1 hydration or unb
 			regex_budget: createRegexBudget(10000),
 		});
 		assert.equal(early.matched_count, 6, "stops at offset + limit + 1 matches");
+		assert.equal(early.earlyExit, true, "early exit is disclosed as a lower bound");
 		assert.deepEqual(early.lines.map((l) => l.line_no), [3, 4, 5]);
 		assert.equal(early.truncated, true);
 
@@ -3037,6 +3038,29 @@ test("safe-regex: \\u{...} and invalid hex escapes follow non-unicode JS semanti
 		assert.equal(isNativeSafeRegex(pattern), true, pattern);
 	}
 	for (const pattern of nfaPatterns) assert.equal(isNativeSafeRegex(pattern), false, pattern);
+});
+
+test("safe-regex: NFA agrees with native RegExp on screen-approved patterns", (t) => {
+	const patterns = [
+		"ERROR|WARN", "^foo\\d+bar$", "prefix-[a-z]{2,4}", "\\bcase\\b",
+		"a.{1,3}b", "\\x41|\\u0042", "file\\.txt$", "needle[^\\s]{1,3}x",
+	];
+	const samples = [
+		"ERROR", "warn", "foo123bar", "xfoo123bar", "ab-CD", "case", "cases",
+		"axxxb", "Ab", "file.txt", "fileXtxt", "needle_abcx", "unrelated",
+	];
+	for (const pattern of patterns) {
+		assert.equal(isNativeSafeRegex(pattern), true, `screen should approve ${pattern}`);
+		const re = new RegExp(pattern, "i");
+		const nfa = compileSafeRegex(pattern);
+		for (const sample of samples) {
+			assert.equal(
+				nfa.test(sample),
+				re.test(sample),
+				`NFA/native parity for /${pattern}/i on ${JSON.stringify(sample)}`,
+			);
+		}
+	}
 });
 
 test("safe-regex: requiredLiterals prefilters top-level alternations soundly", (t) => {

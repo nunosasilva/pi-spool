@@ -2137,11 +2137,15 @@ test("spool-query clipped results advertise next_offset, remaining, start_line, 
 	assert.equal(offset.details.remaining, 5);
 	assert.match(textOf(offset), /\[stdout:3\] 3/);
 
-	// getLines caps its scan at offset + limit + 1 matches, so matched_count is 4 here.
+	// getLines caps its scan at offset + limit + 1 matches, so matched_count is 4 here
+	// and the remaining count is disclosed as an approximate lower bound.
 	const pattern = await callTool("spool-query", { id, pattern: "^[0-9]$", limit: 3 });
-	assert.match(textOf(pattern), /; next: offset=3 \(1 more matched\)/);
+	assert.match(textOf(pattern), /; next: offset=3 \(at least 1 more matched; count approximate\)/);
+	assert.match(textOf(pattern), /; matched count approximate/);
 	assert.equal(pattern.details.next_offset, 3);
 	assert.equal(pattern.details.remaining, 1);
+	assert.equal(pattern.details.matchedApproximate, true);
+	assert.equal(pattern.structuredContent.matchedApproximate, true);
 	assert.equal(pattern.details.next_start_line, undefined);
 
 	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 3 });
@@ -2890,6 +2894,26 @@ test("capture-truncated default-tail, output_lines: N, and output_lines: 0 resul
 	}
 });
 
+test("pattern limit early-exit discloses matchedApproximate and an approximate remaining lower bound", async () => {
+	const seeded = await callTool("spool-execute", {
+		command: "i=1; while [ $i -le 4000 ]; do if [ $((i % 4)) -eq 0 ]; then echo needle; else echo filler; fi; i=$((i+1)); done",
+		purpose: "early-exit-approx",
+		output_lines: 0,
+	});
+	const id = seeded.details.id;
+	const res = await callTool("spool-query", { id, pattern: "needle", limit: 200 });
+	assert.equal(res.isError, undefined);
+	assert.equal(res.details.matched, 201, "offset + limit + 1 probe match");
+	assert.equal(res.details.matchedApproximate, true);
+	assert.equal(res.structuredContent.matchedApproximate, true);
+	assert.equal(res.details.next_offset, 200);
+	assert.equal(res.details.remaining, 1, "lower bound, not the true 800 remaining");
+	const text = textOf(res);
+	assert.match(text, /; matched count approximate/);
+	assert.match(text, /; next: offset=200 \(at least 1 more matched; count approximate\)/);
+	assert.doesNotMatch(text, /\(1 more matched\)/);
+});
+
 test("matchedApproximate is disclosed in header, details, and structuredContent when a scan is capped", async () => {
 	const seeded = await callTool("spool-execute", { command: "printf 'needle\\n'", purpose: "approx-flags" });
 	assert.ok(tools.get("spool-query").outputSchema.properties.matchedApproximate);
@@ -3215,6 +3239,18 @@ test("session_shutdown defers closing the DB until an in-flight spool-execute dr
 	assert.doesNotMatch(textOf(result), /database is not open/);
 	// Once drained, the deferred close has released the handle.
 	for (const handler of isolated.handlers.get("session_shutdown") ?? []) await handler({}, isolatedCtx);
+});
+
+test("spool-list trims output_pattern once for both blank check and search", async () => {
+	const seeded = await callTool("spool-execute", { command: "printf 'needle line\\n'", purpose: "list-trim-pattern" });
+	const id = seeded.details.id;
+	const trimmed = await callTool("spool-list", { output_pattern: "  needle  " });
+	assert.equal(trimmed.isError, undefined);
+	assert.match(textOf(trimmed), new RegExp(`${id} .*\\| match \\[stdout:1\\] needle line`));
+	const blank = await callTool("spool-list", { output_pattern: "   " });
+	assert.equal(blank.isError, undefined);
+	assert.equal(blank.details.regexFallback, undefined);
+	assert.equal(blank.structuredContent.rows[0].snippet, undefined);
 });
 
 test("spool-query count/exists modes use count_only without hydrating lines", async () => {

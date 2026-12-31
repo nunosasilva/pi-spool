@@ -122,6 +122,8 @@ export interface LineQueryResult {
   regexFallback?: boolean;
   /** True when the regex wall-clock budget expired and the scan returned partial results. */
   budgetExceeded?: boolean;
+  /** True when a pattern scan stopped at offset + limit + 1 matches; matched_count is a lower bound. */
+  earlyExit?: boolean;
 }
 
 export interface DeleteOptions {

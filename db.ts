@@ -5,7 +5,6 @@ import {
 	compileSafeRegex,
 	isNativeSafeRegex,
 	REGEX_BUDGET_ERROR,
-	requiredLiteral,
 	requiredLiterals,
 	type SafeRegex,
 } from "./safe-regex.ts";
@@ -92,7 +91,7 @@ const PATCH_COLUMNS = new Set<keyof CallPatch>([
 export const MAX_PATTERN_CHARS = 500;
 export const REGEX_SCAN_BUDGET_MS = 300;
 export const LIST_REGEX_SCAN_BUDGET_MS = 500;
-export { REGEX_BUDGET_ERROR, isNativeSafeRegex, requiredLiteral, requiredLiterals };
+export { REGEX_BUDGET_ERROR, isNativeSafeRegex, requiredLiterals };
 
 /** Case-insensitive line matcher plus engine/degradation metadata. */
 export interface PatternMatcher {
@@ -763,6 +762,7 @@ export class ToolCallsDB {
 		let out: LineRecord[];
 		let scanCapped = false;
 		let budgetExceeded = false;
+		let earlyExit = false;
 		if (matcher) {
 			// SQL pushes down call/stream/line_no; JS handles the pattern over full lines.
 			// Without tail, stop after offset + limit matches plus one probe match for exact truncation.
@@ -832,7 +832,12 @@ export class ToolCallsDB {
 				if (!isMatch) continue;
 				if (matchedCount >= offset) keepMatch(row);
 				matchedCount++;
-				if (stopAfter !== undefined && matchedCount >= stopAfter) break;
+				if (stopAfter !== undefined && matchedCount >= stopAfter) {
+					// Stopped after the one probe match beyond offset + limit: more matches
+					// may exist beyond the scan, so matched_count is only a lower bound.
+					earlyExit = true;
+					break;
+				}
 			}
 			const visible = Math.min(kept, ring.length);
 			out = [];
@@ -870,6 +875,7 @@ export class ToolCallsDB {
 			scanCapped,
 			regexFallback,
 			budgetExceeded,
+			...(earlyExit ? { earlyExit: true } : {}),
 		};
 	}
 
