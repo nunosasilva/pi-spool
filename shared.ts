@@ -115,8 +115,10 @@ export interface EphemeralBudget {
 	charsPerToken: number;
 	/** True when contextWindow capped input below config.llmInputChars. */
 	boundedByContext: boolean;
-	/** True when the 320-char readability floor exceeded the fraction-derived cap. */
-	flooredByReadability?: boolean;
+	/** True when the 320-char input readability floor exceeded the capped input budget. */
+	flooredInputByReadability?: boolean;
+	/** True when the 256-token answer readability floor exceeded the fraction-derived cap. */
+	flooredOutputByReadability?: boolean;
 }
 
 export interface EphemeralBudgetConfig {
@@ -149,16 +151,16 @@ export function ephemeralBudget(opts: {
 	let inputChars = Math.max(0, Math.floor(config.llmInputChars));
 	let maxTokens = Math.max(1, Math.floor(config.ephemeralMaxTokens));
 	let boundedByContext = false;
-	let flooredByReadability = false;
+	let flooredInputByReadability = false;
+	let flooredOutputByReadability = false;
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
 		const windowChars = Math.floor(contextWindow * inputFraction * charsPerToken);
 		if (windowChars < inputChars) boundedByContext = true;
 		inputChars = Math.min(inputChars, windowChars);
-		const answerWindow = Math.floor(contextWindow * outputFraction);
-		if (windowChars < MIN_EPHEMERAL_INPUT_CHARS || answerWindow < MIN_EPHEMERAL_ANSWER_TOKENS) {
-			flooredByReadability = true;
-		}
+		if (inputChars < MIN_EPHEMERAL_INPUT_CHARS) flooredInputByReadability = true;
 		inputChars = Math.max(inputChars, MIN_EPHEMERAL_INPUT_CHARS);
+		const answerWindow = Math.floor(contextWindow * outputFraction);
+		if (answerWindow < MIN_EPHEMERAL_ANSWER_TOKENS) flooredOutputByReadability = true;
 		maxTokens = Math.min(maxTokens, Math.max(MIN_EPHEMERAL_ANSWER_TOKENS, answerWindow));
 	}
 	return {
@@ -172,7 +174,8 @@ export function ephemeralBudget(opts: {
 		outputFraction,
 		charsPerToken,
 		boundedByContext,
-		...(flooredByReadability ? { flooredByReadability: true } : {}),
+		...(flooredInputByReadability ? { flooredInputByReadability: true } : {}),
+		...(flooredOutputByReadability ? { flooredOutputByReadability: true } : {}),
 	};
 }
 
@@ -180,8 +183,8 @@ export function ephemeralBudget(opts: {
 export function ephemeralBudgetNote(budget: EphemeralBudget): string {
 	if (budget.contextWindow === undefined) return "";
 	const effectivePct = Math.round(budget.inputChars / (budget.charsPerToken * budget.contextWindow) * 100);
-	const reason = budget.flooredByReadability
-		? ", readability floor"
+	const reason = budget.flooredInputByReadability
+		? ", input readability floor"
 		: budget.boundedByContext
 			? ""
 			: ", config-capped";

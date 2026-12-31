@@ -49,10 +49,12 @@ export const investigateOutputSchema = Type.Object({
 				inputChars: Type.Integer({ description: "Config-capped (32 KiB), further bounded by context: cumulative all-turns tool-result char budget" }),
 				inputLines: Type.Integer({ description: "Per-turn read_lines line cap" }),
 				maxTokens: Type.Integer({ description: "Config-capped, further bounded by context: cumulative answer token cap" }),
-				inputFraction: Type.Number({ description: "Configured cumulative tool-result share of context (0.18)" }),
+				inputFraction: Type.Number({ description: "Fixed cumulative tool-result share of context (0.18)" }),
 				outputFraction: Type.Number({ description: "Configured answer fraction of context (capped at 0.5)" }),
 				charsPerToken: Type.Integer({ description: "Conservative chars-per-token estimate" }),
 				boundedByContext: Type.Boolean({ description: "True when contextWindow capped input below config" }),
+				flooredInputByReadability: Type.Optional(Type.Boolean({ description: "True when the 320-char tool-result readability floor exceeded the fraction cap" })),
+				flooredOutputByReadability: Type.Optional(Type.Boolean({ description: "True when the 256-token answer readability floor exceeded the fraction cap" })),
 			},
 			{ description: "Effective context-derived ephemeral budget" },
 		),
@@ -518,16 +520,17 @@ export async function investigate(
 			inputLines: maxLinesPerTurn,
 			inputFraction: INVESTIGATE_TOOL_RESULT_FRACTION,
 			boundedByContext: contextWindow !== undefined && totalCharBudget < TOOL_RESULT_CHARS,
-			...(contextWindow !== undefined &&
-			Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken) < MIN_CHAR_BUDGET
-				? { flooredByReadability: true }
-				: {}),
+			flooredInputByReadability: contextWindow !== undefined &&
+				Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken) < MIN_CHAR_BUDGET,
 		};
 		if (contextWindow !== undefined) {
 			const effectivePct = Math.round(totalCharBudget / (contextWindow * budget.charsPerToken) * 100);
-			const capNote = totalCharBudget < Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken)
+			const fractionChars = Math.floor(contextWindow * INVESTIGATE_TOOL_RESULT_FRACTION * budget.charsPerToken);
+			const capNote = totalCharBudget < fractionChars
 				? ", 32 KiB cap"
-				: "";
+				: fractionChars < MIN_CHAR_BUDGET
+					? ", readability floor"
+					: "";
 			messages[0].content +=
 				`\nephemeral_budget: tool results <= ${totalCharBudget} chars cumulative ` +
 				`(${effectivePct}% of ${contextWindow}-token context${capNote}), ` +

@@ -2175,6 +2175,8 @@ test("investigate discloses context-derived budget and caps maxTokens", async ()
 		assert.equal(result.details.ephemeralBudget.maxTokens, 2000);
 		assert.deepEqual(result.structuredContent.ephemeralBudget, result.details.ephemeralBudget);
 		assert.ok(investigateOutputSchema.properties.ephemeralBudget);
+		assert.ok(investigateOutputSchema.properties.ephemeralBudget.properties.flooredInputByReadability);
+		assert.ok(investigateOutputSchema.properties.ephemeralBudget.properties.flooredOutputByReadability);
 	} finally {
 		db.close();
 		cleanupDir(dir);

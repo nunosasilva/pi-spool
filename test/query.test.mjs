@@ -553,11 +553,23 @@ test("ephemeralBudgetNote reports the effective share when config or floor binds
 	);
 	const tiny = effectiveEphemeralBudget(makeConfig(), 256);
 	assert.equal(tiny.inputChars, 320);
-	assert.equal(tiny.flooredByReadability, true);
+	assert.equal(tiny.flooredInputByReadability, true);
+	assert.equal(tiny.flooredOutputByReadability, true);
 	assert.match(
 		ephemeralBudgetNote(tiny),
-		/; ephemeral budget: 320 chars \(63% of 256-token context, ~2 chars\/token, readability floor\)/,
+		/; ephemeral budget: 320 chars \(63% of 256-token context, ~2 chars\/token, input readability floor\)/,
 	);
+	// Only the answer floor binds at 1000-token context; the input is exactly 40%.
+	const answerFloorOnly = effectiveEphemeralBudget(makeConfig(), 1000);
+	assert.equal(answerFloorOnly.inputChars, 800);
+	assert.equal(answerFloorOnly.flooredInputByReadability, undefined);
+	assert.equal(answerFloorOnly.flooredOutputByReadability, true);
+	assert.match(ephemeralBudgetNote(answerFloorOnly), /800 chars \(40% of 1000-token context, ~2 chars\/token\)$/);
+	// A config cap below the readability floor is disclosed as the floor, not "config-capped".
+	const tinyConfig = effectiveEphemeralBudget(makeConfig({ llmInputChars: 100 }), 64000);
+	assert.equal(tinyConfig.inputChars, 320);
+	assert.equal(tinyConfig.flooredInputByReadability, true);
+	assert.match(ephemeralBudgetNote(tinyConfig), /320 chars \(0% of 64000-token context, ~2 chars\/token, input readability floor\)/);
 	const mid = effectiveEphemeralBudget(makeConfig(), 8000);
 	assert.match(ephemeralBudgetNote(mid), /; ephemeral budget: 6400 chars \(40% of 8000-token context, ~2 chars\/token\)$/);
 });
