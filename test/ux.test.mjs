@@ -1452,29 +1452,34 @@ test("CONTRACT.md and README.md document read-path storage failures and dbError 
 test("CONTRACT.md stays a timeless spec and documents every exported symbol", () => {
 	const root = join(dirname(new URL(import.meta.url).pathname), "..");
 	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
-	for (const pattern of [
-		/\b(?:previously|formerly|used to|no longer)\b/i,
-		/\b(?:was|were)\s+(?:fixed|added|changed|removed|replaced|updated|simplified)\b/i,
-		/\b(?:fixed|addressed|resolved)\s+in\s+(?:commit|this|the)\b/i,
-		/\b(?:this|the|that)\s+(?:commit|change|fix|PR|patch)\b/i,
-		/\b(?:verified|measured)\b/i,
-		/\bregression\b/i,
+	const historyPatterns = [
+		/\b(?:previously|formerly)\b/i,
+		/\b(?:was|were)\s+(?:fixed|added|changed|removed|replaced|updated|simplified|verified|measured)\b/i,
+		/\b(?:fixed|addressed|resolved)\s+in\s+(?:(?:this|that)\s+(?:commit|change|PR|patch)|[0-9a-f]{7,})\b/i,
+		/\b(?:in|by|from|with|part of)\s+(?:this|that|the)\s+(?:commit|change|fix|PR|patch)\b/i,
+		/\b(?:this|that)\s+(?:commit|PR|patch)\b/i,
+		/\b(?:this|that)\s+change\s+(?:fixes|adds|removes|changes|replaces|updates|simplifies|makes)\b/i,
+		/\bused to\s+(?:be|do|have|return|emit|support|accept|use|exist|work|run)\b/i,
+		/\b(?:we|reviewer)\s+(?:verified|measured)\b/i,
+	];
+	// The guard should reject history, not legitimate present-tense spec prose.
+	for (const sentence of [
+		"A regression suite must stay green.",
+		"The change flag makes paging non-contiguous.",
+		"The cap is measured in bytes, not characters.",
+		"The path is verified to be inside cwd.",
+		"The value used to compute seq is rounded.",
+		"After the cap, further lines no longer append.",
 	]) {
+		for (const pattern of historyPatterns) {
+			assert.doesNotMatch(sentence, pattern, `history guard too broad for: ${sentence}`);
+		}
+	}
+	for (const pattern of historyPatterns) {
 		assert.doesNotMatch(contract, pattern, `CONTRACT.md should stay a timeless spec (matched ${pattern})`);
 	}
 
-	const moduleFiles = [
-		"config.ts",
-		"shared.ts",
-		"db.ts",
-		"doctor.ts",
-		"safe-regex.ts",
-		"runner.ts",
-		"query.ts",
-		"investigate.ts",
-		"types.ts",
-		"index.ts",
-	];
+	const moduleFiles = readdirSync(root).filter((file) => file.endsWith(".ts")).sort();
 	const missing = [];
 	for (const file of moduleFiles) {
 		const source = readFileSync(join(root, file), "utf8");
