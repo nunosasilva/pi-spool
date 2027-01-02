@@ -369,7 +369,7 @@ test("doctor: counts and checks are never undefined when stats() is missing or t
 	}
 });
 
-test("doctor: summary dirname uses the full dbPath and agrees with formatDoctorReport", async () => {
+test("doctor: summary dirname uses the full dbPath when it fits and agrees with formatDoctorReport", async () => {
 	await fire("session_shutdown");
 	const longDir = join(dir, `long-${"d".repeat(130)}`);
 	mkdirSync(longDir, { recursive: true });

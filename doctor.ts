@@ -119,7 +119,9 @@ export function diagnoseStorage(
 /** Compact 1–2 line auto-diagnosis embedded in the model-facing STOP banner. */
 export function formatDoctorSummary(d: StorageDiagnostics): string {
 	// Derive the directory from the FULL dbPath (not the display-clipped path) so the
-	// summary's free-space directory agrees with formatDoctorReport.
+	// summary's free-space directory normally agrees with formatDoctorReport. If the summary
+	// would exceed the cap, render() shrinks path first, then dirText, then quickCheck below
+	// so the mandatory counts clause always survives.
 	const dir = d.dbPath ? dirname(d.dbPath) : "(unknown)";
 	let path = d.dbPath ? oneLine(d.dbPath, MAX_SUMMARY_DBPATH_CHARS) : "(unknown)";
 	let dirText = dir;
