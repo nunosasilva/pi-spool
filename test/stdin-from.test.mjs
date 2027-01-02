@@ -246,7 +246,20 @@ test("stdin_from rejects unknown, blank, and ambiguous IDs with structured error
 	assert.match(textOf(blank), /stdin_from failed: Invalid call ID/);
 	assert.equal(blank.details.reason, "invalid_id");
 
-	const ambiguous = await callTool("spool-execute", { command: "cat", stdin_from: "2026" });
+	// Derive a prefix shared by at least two stored calls instead of hardcoding a year.
+	const byYear = new Map();
+	let ambiguousPrefix;
+	for (const call of db.listCalls({})) {
+		const prefix = call.id.slice(0, 4);
+		const count = (byYear.get(prefix) ?? 0) + 1;
+		byYear.set(prefix, count);
+		if (count >= 2) {
+			ambiguousPrefix = prefix;
+			break;
+		}
+	}
+	assert.ok(ambiguousPrefix, "expected at least two stored calls sharing a year prefix");
+	const ambiguous = await callTool("spool-execute", { command: "cat", stdin_from: ambiguousPrefix });
 	assert.equal(ambiguous.isError, true);
 	assert.match(textOf(ambiguous), /Ambiguous call ID prefix/);
 	assert.equal(ambiguous.details.reason, "ambiguous");
