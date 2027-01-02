@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for agents working in this repository. Read `CONTRACT.md` before touching code.
+Guidance for agents working in this repository. Read the relevant module section of `CONTRACT.md` before touching code.
 
 ## What this is
 
@@ -8,15 +8,15 @@ Guidance for agents working in this repository. Read `CONTRACT.md` before touchi
 `spool-execute` tool plus `spool-query`, `spool-investigate`, `spool-list`, and `spool-delete`. Full command output is
 stored line-by-line in SQLite; the main session only sees a compact stub with a call ID. Details can
 be retrieved later either deterministically (grep-like filters, line ranges) or through an ephemeral
-LLM call sent with the `x-session-ephemeral: 1` HTTP header, using the exact active model but almost
-zero context.
+LLM call sent with the `x-session-ephemeral: 1` HTTP header, using the configured ephemeral model
+(the active model by default) in a separate clean bounded context.
 
 ## Layout
 
 | File | Role |
 |---|---|
 | `types.ts` | Shared TypeScript interfaces (source of truth for module boundaries) |
-| `CONTRACT.md` | Module API contracts and default configuration |
+| `CONTRACT.md` | Normative module API contracts, invariants, and protocols (specification, not a changelog) |
 | `config.ts` | Config loading (`PI_SPOOL_*` env > project `.pi/pi-spool.json` > global `pi-spool.json` > defaults) |
 | `db.ts` | SQLite schema, queries, and read-only storage diagnostics (`node:sqlite`) |
 | `doctor.ts` | Storage failure auto-diagnosis, recent-error snapshot, and `/spool doctor` formatting |
@@ -47,3 +47,19 @@ outside temp dirs. Point `PI_SPOOL_DB_PATH` at a temp file in tests.
 - Do not weaken `spool-delete` guardrails (`confirm: true`, current-session protection).
 - Ephemeral LLM calls must always carry `config.ephemeralHeader` (`x-session-ephemeral: 1`).
 - Storage diagnostics must never throw or mask the original SQLite error; on `dbError`, tell the model to STOP and not blindly re-run side-effecting commands.
+
+## CONTRACT.md maintenance
+
+- `CONTRACT.md` is a timeless specification, not a changelog or review log. Describe current behavior
+  in the present tense: public exports/signatures, invariants, limits, error/protocol strings, and
+  cross-module contracts.
+- Never append history (`now`, `previously`, `fixed`, `added`, `verified`, `measured`, review notes)
+  or superseded behavior. Replace outdated statements instead; rationale belongs in commit messages,
+  PRs, or short code comments.
+- Update the affected module section in the same commit as any behavior, signature, limit, or
+  protocol-string change.
+- Keep sections scannable: bullets/tables and short paragraphs; split a module into subsections once
+  it grows beyond roughly a screen. Do not duplicate README usage examples or step-by-step internal
+  implementation walkthroughs.
+- Every exported symbol needs a contract entry. Before committing, run `npm test` (which also checks
+  required CONTRACT.md invariants) and verify the diff adds no changelog-style narrative.
