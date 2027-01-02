@@ -17,7 +17,8 @@
     "typebox": "*"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node scripts/test.mjs",
+    "test:unit": "node --test test/*.test.mjs",
     "typecheck": "node scripts/typecheck.mjs"
   }
 }

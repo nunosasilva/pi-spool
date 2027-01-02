@@ -37,13 +37,11 @@ npm test
 Tests load TypeScript via **jiti** from `~/.pi/agent/install/releases/*/node_modules/jiti`
 (or set `PI_JITI_PATH`). No build step, no external test framework.
 
-Optional strict typecheck (not wired into `npm test`):
+`npm test` runs the unit tests and then the strict typecheck as a **non-gating** check: typecheck
+failures are printed loudly but `npm test` exits with the unit-test result only. Run it standalone
+with `npm run typecheck` (or tests only with `npm run test:unit`).
 
-```sh
-npm run typecheck
-```
-
-It resolves peer type declarations from the newest installed Pi release (override with
+The typecheck resolves peer type declarations from the newest installed Pi release (override with
 `PI_SPOOL_RELEASE_NODE_MODULES`), uses local/`PI_SPOOL_TSC` TypeScript when available, and
 otherwise falls back to `npx --yes --package typescript@5.8.3 tsc`.
 
@@ -52,7 +50,7 @@ outside temp dirs. Point `PI_SPOOL_DB_PATH` at a temp file in tests.
 
 ## Conventions
 
-- No build step. No TypeScript compile for tests; `npm run typecheck` is an optional non-gating check.
+- No build step. No TypeScript compile for tests; `npm test` runs the typecheck non-gating after tests.
 - ESM, tabs for indentation, double quotes (matching the local Pi extension style).
 - Do not weaken `spool-delete` guardrails (`confirm: true`, current-session protection).
 - Ephemeral LLM calls must always carry `config.ephemeralHeader` (`x-session-ephemeral: 1`).
