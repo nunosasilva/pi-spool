@@ -2935,17 +2935,20 @@ test("spool-query guidelines route deterministic vs question= and explain the cl
 	const query = tools.get("spool-query");
 	const joined = query.promptGuidelines.join(" ");
 	assert.match(joined, /exact text to quote, edit, or verify/);
-	assert.match(joined, /question="\.\.\." \(or mode llm\)/);
+	assert.match(joined, /question="\.\.\." \(or mode llm;/);
 	assert.match(joined, /summarize failures, find the first root cause/);
 	assert.match(joined, /more than ~50 lines/);
 	assert.match(joined, /active model by default/);
-	assert.match(joined, /short fixed system prompt, the selected lines, and your question/);
+	assert.match(joined, /short fixed system prompt, small metadata header with call id, command, purpose, and selection policy, selected lines, and your question/);
+	assert.match(joined, /optionally with pattern\/stream/);
 	assert.match(query.description, /clean bounded context/);
 	assert.match(query.description, /active model by default/);
 	assert.match(query.promptSnippet, /question=/);
 	const questionDesc = query.parameters.properties.question.description;
 	assert.match(questionDesc, /clean bounded call/);
-	assert.match(questionDesc, /active model by default/);
+	assert.match(questionDesc, /active by default/);
+	assert.match(questionDesc, /metadata header/);
+	assert.match(questionDesc, /pattern\/stream prefilter/);
 	assert.match(questionDesc, /Implies mode llm/);
 	assert.match(
 		tools.get("spool-execute").promptGuidelines.join(" "),

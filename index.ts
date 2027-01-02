@@ -536,7 +536,7 @@ function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
 
 const SHELL_SYNTAX_ERROR = /Syntax error:|redirection unexpected|unexpected EOF|syntax error near/i;
 const QUERY_MENU =
-	'question="..." asks the configured ephemeral model (your active model by default) in a clean bounded context — use it for answers from many/noisy lines; or filter exact text with mode=lines|errors|head|tail|around|summary|count|exists (pattern|regex|stream|start_line|end_line|limit|offset; around=<N> implies around); for large/unfamiliar output use spool-investigate';
+	'question="..." (optionally with pattern/stream) asks the configured ephemeral model (your active model by default) in a clean bounded context — use it for answers from many/noisy lines; or filter exact text with mode=lines|errors|head|tail|around|summary|count|exists (pattern|regex|stream|start_line|end_line|limit|offset; around=<N> implies around); for large/unfamiliar output use spool-investigate';
 const inlineNote = (id: string, truncated: boolean, clipped: boolean): string => truncated
 	? `(output_lines=all; captured output ${clipped ? "clipped to context cap" : "included inline"}; stored output was capped during capture; SQLite ID ${id})`
 	: clipped
@@ -1188,7 +1188,7 @@ const queryParameters = Type.Object({
 	question: Type.Optional(
 		Type.String({
 			description:
-				"Ask about the stored output instead of loading lines into your context; runs one clean bounded call (configured ephemeral model, your active model by default; short system prompt + selected lines + your question) and returns only the answer. Implies mode llm.",
+				"Ask about the stored output instead of loading lines into your context; runs one clean bounded call (configured ephemeral model, active by default; short system prompt + metadata header + selected lines + your question; supports pattern/stream prefilter) and returns only the answer. Implies mode llm.",
 		}),
 	),
 });
@@ -1983,12 +1983,12 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
-			"Inspect stored output by call ID: deterministic modes (lines, errors, head, tail, around, summary, count, exists) for exact text, counts, or line slices; or pass question=\"...\" (mode llm) for an answer from many/noisy lines without loading them into your context. question= uses the configured ephemeral model (your active model by default) in a clean bounded context (short fixed system prompt + selected lines + your question); only the bounded answer returns. LLM input/answer are capped to configurable fractions (default 40% / 25%, hard cap 50%) of its context window; the effective budget is disclosed.",
+			"Inspect stored output by call ID: deterministic modes (lines, errors, head, tail, around, summary, count, exists) for exact text/counts/slices, or question=\"...\" (mode llm; optionally with pattern/stream) for an answer from many/noisy lines without loading them into your context. question= runs the configured ephemeral model (active model by default) in a clean bounded context — short fixed system prompt, small metadata header (call id, command, purpose, selection policy), selected lines, and your question — returning only the bounded answer. LLM input/answer are capped to configurable fractions (default 40% / 25%, hard cap 50%) of its context window; the effective budget is disclosed.",
 		promptSnippet: "Inspect stored command output by ID: exact line filters, count/exists, or question=\"...\" for a clean bounded LLM answer",
 		promptGuidelines: [
 			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context; use mode count or exists with pattern/stream for cheap deterministic answers without loading matching lines.",
 			"Use deterministic modes (lines, errors, head, tail, around, summary, count, exists) when you need exact text to quote, edit, or verify, exact counts/line numbers, or a specific range; pass pattern/stream to prefilter and around=<N> to imply mode around.",
-			"Use question=\"...\" (or mode llm) when you need an answer about many or noisy lines rather than the lines themselves — summarize failures, find the first root cause, extract values, or triage output before deciding next steps. If you'd otherwise pull more than ~50 lines into context just to read them, ask question= instead. It runs a clean bounded call with the configured ephemeral model (your active model by default; only a short fixed system prompt, the selected lines, and your question are in its context) and returns only the bounded answer to yours.",
+			"Use question=\"...\" (or mode llm; optionally with pattern/stream) when you need an answer about many or noisy lines rather than the lines themselves — summarize failures, find the first root cause, extract values, or triage output before deciding next steps. If you'd otherwise pull more than ~50 lines into context just to read them, ask question= instead. It runs a clean bounded call with the configured ephemeral model (your active model by default: short fixed system prompt, small metadata header with call id, command, purpose, and selection policy, selected lines, and your question) and returns only the bounded answer to yours.",
 		],
 		parameters: queryParameters,
 		outputSchema: queryOutputSchema,
