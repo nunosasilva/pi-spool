@@ -216,7 +216,7 @@ test("spool-execute returns a short-tail result with ID and EC mismatch indicato
 	assert.match(textOf(ok), /showing last 2 of 2 lines \(default tail\); full output in SQLite/);
 	assert.match(textOf(ok), /\[stdout:1\] alpha/);
 	assert.match(textOf(ok), /\[stdout:2\] beta/);
-	assert.match(textOf(ok), new RegExp(`Hint: full output in SQLite as ${ok.details.id}; call spool-query for filters/question\\.`));
+	assert.match(textOf(ok), new RegExp(`Hint: full output in SQLite as ${ok.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
 	assert.equal(ok.details.matched, true);
 
 	const mismatch = await callTool("spool-execute", {
@@ -2329,8 +2329,8 @@ test("spool-execute default tail points to spool-query with start_line/end_line 
 	assert.equal(stub.details.outputLinesLimited, true);
 	const text = textOf(stub);
 	assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} start_line=17 end_line=18 \\(earlier lines, mode lines\\)`));
-	assert.match(text, new RegExp(`Hint: full output in SQLite as ${stub.details.id}; call spool-query for filters/question\\.`));
-	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${stub.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|count|exists"), false);
 });
 
 test("flexible expected_ec accepts any and [0,1] across execute, query, and list", async () => {
@@ -2395,8 +2395,8 @@ test("flexible expected_ec accepts any and [0,1] across execute, query, and list
 test("inline hint is short, shell syntax errors suggest script_path, and normal stderr does not", async () => {
 	const small = await callTool("spool-execute", { command: "printf 'ok\\n'", output_lines: "all", purpose: "short-hint-seed" });
 	const smallText = textOf(small);
-	assert.match(smallText, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
-	assert.equal(smallText.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.match(smallText, /Hint: full output above \(also in SQLite\); call spool-query for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
+	assert.equal(smallText.includes("mode=lines|errors|head|tail|around|summary|count|exists"), false);
 
 	for (const command of ["if true; then", "echo >", 'echo "unclosed']) {
 		const res = await callTool("spool-execute", { command, purpose: "shell-syntax-seed" });
@@ -2468,9 +2468,9 @@ test("spool-execute default shows a short tail and reports outputLines details",
 	assert.equal(res.details.outputLinesLimited, false);
 	assert.match(text, /showing last 2 of 2 lines \(default tail\); full output in SQLite/);
 	assert.deepEqual(numberedLines(text), ["[stdout:1] one", "[stdout:2] two"]);
-	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
 	assert.equal(text.includes("output_lines="), false);
-	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|count|exists"), false);
 });
 
 test("spool-execute output_lines: 0 shows zero line text but keeps EC, range summary, notes, hint, and pointer", async () => {
@@ -2647,9 +2647,9 @@ test("spool-execute default tail shows last 2 of 5 lines with an earlier-lines n
 	assert.deepEqual(numberedLines(text), ["[stdout:4] l4", "[stdout:5] l5"]);
 	assert.match(text, /showing last 2 of 5 lines \(default tail\); full output in SQLite/);
 	assert.match(text, new RegExp(`next: spool-query id ${res.details.id} start_line=2 end_line=3 \\(earlier lines, mode lines\\)`));
-	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
 	assert.equal(text.includes("preview stdout"), false);
-	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|count|exists"), false);
 	assert.match(text, /lines: 5 total \(arrival positions: stdout 5 \[1-5\], stderr 0 \[\]\); bytes:/);
 	assert.match(text, /duration: \d+ms/);
 
@@ -2769,7 +2769,7 @@ test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes 
 		assert.ok(plainText.length <= 2048, "clipped all result stays within the context cap");
 		assert.match(plainText, /output clipped to context cap/);
 		assert.match(plainText, /… \[result clipped\]/);
-		assert.match(plainText, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.match(plainText, /Hint: output was clipped; call spool-query with this id for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
 		assert.equal(plainText.includes("full output above"), false, "clipped all result must not claim full output above");
 		assert.equal(plainText.includes("next: spool-query"), false, "all-mode shrink adds no preview pointer");
 		assert.equal(plain.details.inline, false);
@@ -2787,7 +2787,7 @@ test("near-cap output_lines: \"all\" shrink preserves Hint and diagnostic notes 
 		assert.ok(notedText.length <= 2048);
 		assert.match(notedText, /output clipped to context cap/);
 		assert.match(notedText, /… \[result clipped\]/);
-		assert.match(notedText, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.match(notedText, /Hint: output was clipped; call spool-query with this id for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
 		assert.equal(notedText.includes("full output above"), false);
 		assert.match(notedText, /Note: final pipeline stage is grep/);
 		assert.equal(notedText.includes("next: spool-query"), false);
@@ -2856,7 +2856,7 @@ test("spool-execute default tail keeps diagnostic notes, range summary, and dura
 	assert.match(text, /duration: \d+ms/);
 	assert.match(text, /stderr: \(empty\)/);
 	assert.match(text, /Note: final pipeline stage is grep;/);
-	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for filters/question\\.`));
+	assert.match(text, new RegExp(`Hint: full output in SQLite as ${res.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
 });
 
 test("spool-execute model-facing description, snippet, and guidelines stay concise and teach context economy", () => {
@@ -2908,7 +2908,7 @@ test("spool-execute guidelines teach explicit output-vs-exit-status choice and a
 });
 
 test("query menu is conditional: short hints for small results, full menu when output was omitted or truncated", async () => {
-	const menuToken = "mode=lines|errors|head|tail|around|summary|llm";
+	const menuToken = "mode=lines|errors|head|tail|around|summary|count|exists";
 	const small = await callTool("spool-execute", { command: "printf 'one\\ntwo\\n'", output_lines: 0 });
 	const smallText = textOf(small);
 	assert.equal(small.details.outputLines, 0);
@@ -2925,10 +2925,36 @@ test("query menu is conditional: short hints for small results, full menu when o
 	const completeQuery = await callTool("spool-query", { id: small.details.id });
 	assert.equal(completeQuery.isError, undefined);
 	assert.equal(textOf(completeQuery).includes(menuToken), false, "complete query uses a short hint");
-	assert.match(textOf(completeQuery), /Hint: on id "[^"]+", spool-query supports filters and questions\./);
+	assert.match(textOf(completeQuery), /Hint: on id "[^"]+", spool-query can filter exact lines or answer question="\.\.\." in a clean bounded LLM call\./);
 
 	const truncatedQuery = await callTool("spool-query", { id: large.details.id, limit: 5 });
 	assert.match(textOf(truncatedQuery), new RegExp(menuToken), "truncated query keeps the full query menu");
+});
+
+test("spool-query guidelines route deterministic vs question= and explain the clean bounded context", () => {
+	const query = tools.get("spool-query");
+	const joined = query.promptGuidelines.join(" ");
+	assert.match(joined, /exact text to quote, edit, or verify/);
+	assert.match(joined, /question="\.\.\." \(or mode llm\)/);
+	assert.match(joined, /summarize failures, find the first root cause/);
+	assert.match(joined, /more than ~50 lines/);
+	assert.match(joined, /active model by default/);
+	assert.match(joined, /short fixed system prompt, the selected lines, and your question/);
+	assert.match(query.description, /clean bounded context/);
+	assert.match(query.description, /active model by default/);
+	assert.match(query.promptSnippet, /question=/);
+	const questionDesc = query.parameters.properties.question.description;
+	assert.match(questionDesc, /clean bounded call/);
+	assert.match(questionDesc, /active model by default/);
+	assert.match(questionDesc, /Implies mode llm/);
+	assert.match(
+		tools.get("spool-execute").promptGuidelines.join(" "),
+		/without loading them into your context, pass question=.*clean bounded LLM call, same model by default/,
+	);
+	const investigate = tools.get("spool-investigate");
+	assert.match(investigate.description, /clean bounded context/);
+	assert.match(investigate.description, /active model by default/);
+	assert.match(investigate.promptGuidelines.join(" "), /clean separate context/);
 });
 
 test('spool-execute output_lines: "all" never claims full output inline when capture was truncated', async () => {
@@ -2961,7 +2987,7 @@ test('clipped output_lines: "all" hint contradicts clipping (PI_SPOOL_MAX_CONTEX
 		assert.equal(res.details.truncated, false, "capture was complete; only display clipping occurred");
 		assert.match(text, /output clipped to context cap/);
 		assert.match(text, /… \[result clipped\]/);
-		assert.match(text, /Hint: output was clipped; call spool-query with this id for full stored output\./);
+		assert.match(text, /Hint: output was clipped; call spool-query with this id for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
 		assert.equal(text.includes("full output above"), false, "clipped all result must never claim full output above");
 		const stored = await callTool("spool-query", { id: res.details.id, limit: 1, offset: 299 });
 		assert.deepEqual(numberedLines(textOf(stored)), ["[stdout:300] 300"]);

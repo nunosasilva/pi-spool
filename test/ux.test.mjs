@@ -204,9 +204,9 @@ test("spool-execute output_lines: \"all\" inlines small outputs with the full-ou
 	assert.match(text, /\[stdout:1\] one/);
 	assert.match(text, /\[stdout:2\] two/);
 	assert.match(text, /\[stderr:1\] err/);
-	assert.match(text, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.match(text, /Hint: full output above \(also in SQLite\); call spool-query for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
 	assert.equal(text.includes("no spool-query needed"), false);
-	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
+	for (const token of ["mode=lines|errors|head|tail|around|summary|count|exists", "start_line|end_line|limit|offset"]) {
 		assert.equal(text.includes(token), false, `inline hint should not repeat the full menu (${token})`);
 	}
 	assert.equal(text.includes("preview stdout"), false);
@@ -287,8 +287,8 @@ test("spool-execute default tail stays short and bounded by line count, char cap
 	assert.match(byLinesText, /showing last 2 of 1200 lines \(default tail\); full output in SQLite/);
 	assert.deepEqual(numberedLines(byLinesText), ["[stdout:1199] 1199", "[stdout:1200] 1200"]);
 	assert.match(byLinesText, new RegExp(`next: spool-query id ${byLines.details.id} start_line=1197 end_line=1198 \\(earlier lines, mode lines\\)`));
-	assert.match(byLinesText, new RegExp(`Hint: full output in SQLite as ${byLines.details.id}; call spool-query for filters/question\\.`));
-	for (const token of ["mode=lines|errors|head|tail|around|summary|llm", "start_line|end_line|limit|offset", 'question="..."']) {
+	assert.match(byLinesText, new RegExp(`Hint: full output in SQLite as ${byLines.details.id}; call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
+	for (const token of ["mode=lines|errors|head|tail|around|summary|count|exists", "start_line|end_line|limit|offset"]) {
 		assert.equal(byLinesText.includes(token), false, `short hint should not include ${token}`);
 	}
 	assert.equal(byLinesText.includes("full output included inline"), false);
@@ -314,7 +314,7 @@ test("spool-execute default tail stays short and bounded by line count, char cap
 	const cappedText = textOf(capped);
 	assert.match(cappedText, /; truncated/);
 	assert.match(cappedText, /showing last 2 of 3 lines \(default tail\); captured output in SQLite \(capture was capped during recording\)/);
-	assert.match(cappedText, new RegExp(`Hint: captured output in SQLite as ${capped.details.id} \\(capture was capped during recording\\); call spool-query for filters/question\\.`));
+	assert.match(cappedText, new RegExp(`Hint: captured output in SQLite as ${capped.details.id} \\(capture was capped during recording\\); call spool-query for exact lines or question="..." \\(clean bounded LLM\\)\\.`));
 	assert.equal(cappedText.includes("full output in SQLite"), false);
 	assert.equal(cappedText.includes("full output included inline"), false);
 });
@@ -1275,7 +1275,7 @@ test("display-clipped spool-query results stay bounded and include a matching ne
 	assert.equal(head.details.remaining, 60 - shown);
 	assert.equal(head.structuredContent.next_offset, shown);
 	assert.equal(head.structuredContent.remaining, 60 - shown);
-	assert.match(text, /mode=lines\|errors\|head\|tail\|around\|summary\|llm/, "deterministic query keeps the full query menu");
+	assert.match(text, /mode=lines\|errors\|head\|tail\|around\|summary\|count\|exists/, "deterministic query keeps the full query menu");
 
 	const singleStream = await callTool("spool-query", { id, stream: "stdout", limit: 60 });
 	const singleText = textOf(singleStream);
@@ -1291,7 +1291,7 @@ test("default tail advertises an accurate earlier-lines next: pointer within the
 	const text = textOf(stub);
 	assertBoundedResult(text);
 	assert.match(text, new RegExp(`next: spool-query id ${stub.details.id} start_line=1197 end_line=1198 \\(earlier lines, mode lines\\)`));
-	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|llm"), false);
+	assert.equal(text.includes("mode=lines|errors|head|tail|around|summary|count|exists"), false);
 });
 
 test("default tail caps text to 256 chars and points to earlier lines under a tight context cap", async () => {
@@ -1343,8 +1343,8 @@ test("CONTRACT.md and README.md document paging, flexible expected_ec, hints, an
 		}
 	}
 	assert.match(contract, /formatExpectedEc/);
-	assert.match(contract, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
-	assert.match(readme, /Hint: full output above \(also in SQLite\); call spool-query for filters\/question\./);
+	assert.match(contract, /Hint: full output above \(also in SQLite\); call spool-query for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
+	assert.match(readme, /Hint: full output above \(also in SQLite\); call spool-query for exact lines or question="\.\.\." \(clean bounded LLM\)\./);
 	for (const [label, doc] of [["CONTRACT.md", contract], ["README.md", readme]]) {
 		assert.match(doc, /default tail/, `${label} should document the short-tail default`);
 		assert.match(doc, /tail text clipped to 256 chars/, `${label} should disclose the 256-char cap`);

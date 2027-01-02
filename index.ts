@@ -536,31 +536,31 @@ function dedupeLineNos(nos: number[], cap = MAX_STRUCTURED_LINE_NOS): number[] {
 
 const SHELL_SYNTAX_ERROR = /Syntax error:|redirection unexpected|unexpected EOF|syntax error near/i;
 const QUERY_MENU =
-	'mode=lines|errors|head|tail|around|summary|llm; filters=pattern|regex|stream|start_line|end_line|limit|offset; mode=around also takes around=<context lines>; question="..." for an ephemeral LLM answer (implies mode=llm); for large/unfamiliar output use spool-investigate (paged ephemeral LLM with read_lines)';
+	'question="..." asks the configured ephemeral model (your active model by default) in a clean bounded context — use it for answers from many/noisy lines; or filter exact text with mode=lines|errors|head|tail|around|summary|count|exists (pattern|regex|stream|start_line|end_line|limit|offset; around=<N> implies around); for large/unfamiliar output use spool-investigate';
 const inlineNote = (id: string, truncated: boolean, clipped: boolean): string => truncated
 	? `(output_lines=all; captured output ${clipped ? "clipped to context cap" : "included inline"}; stored output was capped during capture; SQLite ID ${id})`
 	: clipped
 		? `(output_lines=all; output clipped to context cap; full output in SQLite as ID ${id})`
 		: `(output_lines=all; full output included inline; also stored in SQLite as ID ${id})`;
 const inlineHint = (truncated: boolean, clipped: boolean): string => truncated
-	? "Hint: captured output above (SQLite copy was capped); call spool-query for filters/question."
+	? "Hint: captured output above (SQLite copy was capped); call spool-query for exact lines or question=\"...\" (clean bounded LLM)."
 	: clipped
-		? "Hint: output was clipped; call spool-query with this id for full stored output."
-		: "Hint: full output above (also in SQLite); call spool-query for filters/question.";
+		? "Hint: output was clipped; call spool-query with this id for exact lines or question=\"...\" (clean bounded LLM)."
+		: "Hint: full output above (also in SQLite); call spool-query for exact lines or question=\"...\" (clean bounded LLM).";
 /** SQLite wording that stays truthful when capture hit a byte/line cap during recording. */
 const sqliteCopyLabel = (truncated: boolean): string =>
 	truncated ? "captured output in SQLite (capture was capped during recording)" : "full output in SQLite";
 const tailHint = (id: string, truncated: boolean): string => truncated
-	? `Hint: captured output in SQLite as ${id} (capture was capped during recording); call spool-query for filters/question.`
-	: `Hint: full output in SQLite as ${id}; call spool-query for filters/question.`;
+	? `Hint: captured output in SQLite as ${id} (capture was capped during recording); call spool-query for exact lines or question="..." (clean bounded LLM).`
+	: `Hint: full output in SQLite as ${id}; call spool-query for exact lines or question="..." (clean bounded LLM).`;
 const compactHint = (id: string): string =>
 	`Hint: stored as ${id}; spool-query for output.`;
 const stubHint = (id: string): string =>
 	`Hint: stored output is in SQLite as ${id}; call spool-query with this id using: ${QUERY_MENU}.`;
 const shortQueryHint = (id: string): string =>
-	`Hint: on id "${id}", spool-query supports filters and questions.`;
+	`Hint: on id "${id}", spool-query can filter exact lines or answer question="..." in a clean bounded LLM call.`;
 const fullQueryHint = (id: string): string =>
-	`Hint: on id "${id}", spool-query also supports: ${QUERY_MENU}.`;
+	`Hint: on id "${id}", spool-query can: ${QUERY_MENU}.`;
 /** Full query menu only pays for itself when meaningful output was omitted or capture was capped. */
 const needsFullMenu = (shown: number, total: number, runTruncated: boolean): boolean =>
 	runTruncated || (total > SMALL_OUTPUT_LINES && shown < total);
@@ -1150,7 +1150,7 @@ const queryParameters = Type.Object({
 			],
 			{
 				description:
-					"Deterministic mode (default lines; errors = stderr head/tail and stdout head/tail; count/exists = cheap deterministic answers), or llm for an ephemeral model answer",
+					"Deterministic mode (default lines; errors = stderr head/tail and stdout head/tail; count/exists = cheap deterministic answers), or llm to answer a question in the clean bounded ephemeral call (prefer passing question= instead)",
 			},
 		),
 	),
@@ -1186,7 +1186,10 @@ const queryParameters = Type.Object({
 		}),
 	),
 	question: Type.Optional(
-		Type.String({ description: "Question for the ephemeral LLM; supplying it implies mode llm" }),
+		Type.String({
+			description:
+				"Ask about the stored output instead of loading lines into your context; runs one clean bounded call (configured ephemeral model, your active model by default; short system prompt + selected lines + your question) and returns only the answer. Implies mode llm.",
+		}),
 	),
 });
 
@@ -1596,14 +1599,14 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-execute",
 		label: "spool-execute (stored output)",
 		description:
-			"Execute a shell command and store its stdout/stderr for later retrieval. Returns a call ID, exit code, output line and byte counts, and a short preview by default (last 2 lines, ≤256 chars). Choose `output_lines` according to what you need from the command; use `spool-query` with the ID to inspect additional output without rerunning. Honors Pi's Bash settings; `stdin_from` pipes a stored call's output into this command.",
+			"Execute a shell command and store its stdout/stderr for later retrieval. Returns a call ID, exit code, output line and byte counts, and a short preview by default (last 2 lines, ≤256 chars). Choose `output_lines` according to what you need from the command; use `spool-query` with the ID for exact lines or `question=\"...\"` (clean bounded LLM), without rerunning. Honors Pi's Bash settings; `stdin_from` pipes stored output into this command.",
 		promptSnippet:
 			"Execute a shell command; choose output_lines: 0|N|'all' for exit status, tail or full output; short preview + call ID, full output in SQLite (spool-query); stdin_from: <id>|'last' to pipe stored output",
 		promptGuidelines: [
 			"Before executing a command, consider whether you need its output, its exit status, or both. If you need every result from a reasonably small command, request output_lines: \"all\" on the initial execution.",
 			"When output size is unpredictable, use output_lines: 0 to inspect stored line and byte counts first, then spool-query for only what you need. Avoid piping through head, tail or wc merely to control context consumption, as this prevents Spool from capturing the original output.",
 			"Omit `expected_ec` for ordinary commands (defaults to 0); use `[0,1]` or `\"any\"` when multiple exit codes are acceptable. Add a short `purpose` only when the command's intent is unclear or worth remembering.",
-			"Use spool-query with the returned ID to inspect specific lines (try mode errors first for failures), ask an ephemeral LLM question, or follow the next: pointer on clipped sequential results; pass stdin_from with a call ID (or 'last') and optional stdin_stream to pipe stored output into grep/jq/awk/sort without rerunning.",
+			"Use spool-query with the returned ID for exact lines (try mode errors first for failures) or follow the next: pointer on clipped sequential results; to get an answer from many/noisy lines without loading them into your context, pass question=\"...\" (clean bounded LLM call, same model by default); pass stdin_from with a call ID (or 'last') and optional stdin_stream to pipe stored output into grep/jq/awk/sort without rerunning.",
 			"For multi-line scripts, use write to create a file and pass script_path (must resolve strictly inside cwd, <= 1 MiB); provide exactly one of command or script_path. Pass output_lines: N for the last N stored lines in arrival order.",
 		],
 		parameters: executeParameters,
@@ -1980,11 +1983,12 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-query",
 		label: "spool-query (stored output)",
 		description:
-			"Inspect stored command output by call ID with exact [stream:line_no] lines, cheap count/exists answers, or an ephemeral LLM question (almost zero main context). Modes: lines | around | head | tail | errors | summary | count | exists | llm; filters: pattern, regex, stream, start_line, end_line, limit, offset. Ephemeral LLM input and answer are bounded to configurable fractions (default 40% / 25%, hard cap 50%) of the resolved model's context window; the effective budget is disclosed in the result.",
-		promptSnippet: "Inspect stored command output by ID: exact line filters, count/exists, or ephemeral LLM question",
+			"Inspect stored output by call ID: deterministic modes (lines, errors, head, tail, around, summary, count, exists) for exact text, counts, or line slices; or pass question=\"...\" (mode llm) for an answer from many/noisy lines without loading them into your context. question= uses the configured ephemeral model (your active model by default) in a clean bounded context (short fixed system prompt + selected lines + your question); only the bounded answer returns. LLM input/answer are capped to configurable fractions (default 40% / 25%, hard cap 50%) of its context window; the effective budget is disclosed.",
+		promptSnippet: "Inspect stored command output by ID: exact line filters, count/exists, or question=\"...\" for a clean bounded LLM answer",
 		promptGuidelines: [
 			"Use spool-query with an ID from spool-execute or spool-list to inspect stored output without loading full command output into context; use mode count or exists with pattern/stream for cheap deterministic answers without loading matching lines.",
-			"Prefer deterministic modes (lines, errors, head, tail, around, summary, count, exists) with filters for exact lines; pass around=<N> to imply mode around, or question / mode llm only for summarization or interpretation.",
+			"Use deterministic modes (lines, errors, head, tail, around, summary, count, exists) when you need exact text to quote, edit, or verify, exact counts/line numbers, or a specific range; pass pattern/stream to prefilter and around=<N> to imply mode around.",
+			"Use question=\"...\" (or mode llm) when you need an answer about many or noisy lines rather than the lines themselves — summarize failures, find the first root cause, extract values, or triage output before deciding next steps. If you'd otherwise pull more than ~50 lines into context just to read them, ask question= instead. It runs a clean bounded call with the configured ephemeral model (your active model by default; only a short fixed system prompt, the selected lines, and your question are in its context) and returns only the bounded answer to yours.",
 		],
 		parameters: queryParameters,
 		outputSchema: queryOutputSchema,
@@ -2464,16 +2468,16 @@ export default function (pi: ExtensionAPI) {
 		name: "spool-investigate",
 		label: "spool-investigate (ephemeral agent)",
 		description:
-			"Investigate a large or unfamiliar stored call with a bounded, tool-using ephemeral LLM whose only tool is read_lines over this call's stored lines (no shell, files, or main context). Returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1. Cumulative tool-result text is capped at ~18% of the resolved model's context window (<=32 KiB) and cumulative answer tokens at a configurable fraction (<=25% by default); the effective budget is disclosed in the result.",
+			"Investigate large or unfamiliar stored output with a tool-using ephemeral LLM in a separate clean bounded context whose only tool is read-only read_lines over this call's stored lines (no shell, files, or main context). Uses the configured ephemeral model (your active model by default); returns the answer plus disclosed line ranges; every request carries x-session-ephemeral: 1. Cumulative tool-result text is capped at ~18% of its context window (<=32 KiB) and cumulative answer tokens at a configurable fraction (<=25% by default); the effective budget is disclosed in the result.",
 		promptSnippet:
-			"Paged ephemeral LLM over stored output: read_lines tool, bounded turns, no shell/tools or main context",
+			"Paged LLM investigation over stored output: read_lines tool, bounded turns, clean separate context",
 		promptGuidelines: [
-			"Use spool-investigate for large or unfamiliar stored output when deterministic spool-query modes are not enough; it pages through numbered lines with a bounded read_lines tool instead of loading everything into your context.",
-			"Prefer deterministic spool-query modes (especially errors, pattern, around) when you already know what to look for.",
+			"Use spool-investigate when you need to investigate large or unfamiliar stored output and don't know which lines matter — it pages through numbered lines with a bounded read_lines tool in a clean separate context instead of loading everything into your context.",
+			"Use spool-query instead for a single question over a known slice (question=\"...\"), exact lines, or filters you already understand.",
 		],
 		parameters: Type.Object({
 			id: Type.String({ description: "Call ID or unique prefix returned by spool-execute or spool-list" }),
-			question: Type.String({ description: "Question for the ephemeral LLM to answer from stored lines" }),
+			question: Type.String({ description: "Question for the clean bounded ephemeral LLM to answer from stored lines" }),
 			stream: Type.Optional(
 				Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], {
 					description: "Default stream for read_lines (default both); the ephemeral model may override it to broaden its search",
