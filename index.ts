@@ -1,8 +1,14 @@
 /** Pi extension entry: compact SQLite-backed shell tools and ephemeral querying. */
 import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import {
+	getAgentDir,
+	type AgentToolResult,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { Type, type TSchema } from "typebox";
 import { loadConfig } from "./config.ts";
 import {
 	createRegexBudget,
@@ -479,16 +485,16 @@ function ensureState(cwd?: string): {
 
 /** Never let DB initialization failures escape a tool handler as raw exceptions. */
 function safeEnsureState(toolName: string, cwd?: string):
-	| { state: ReturnType<typeof ensureState>; error?: undefined }
-	| { state?: undefined; error: string } {
+	| { ok: true; state: ReturnType<typeof ensureState> }
+	| { ok: false; error: string } {
 	// Shutdown lifecycle rejection is not a storage failure: never add it to the doctor ring.
-	if (shutdownPending) return { error: "pi-spool is shutting down" };
+	if (shutdownPending) return { ok: false, error: "pi-spool is shutting down" };
 	try {
-		return { state: ensureState(cwd) };
+		return { ok: true, state: ensureState(cwd) };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		recordStorageError(`${toolName}: ${message}`);
-		return { error: `${toolName} failed: ${message} (try /spool doctor)` };
+		return { ok: false, error: `${toolName} failed: ${message} (try /spool doctor)` };
 	}
 }
 
@@ -500,20 +506,20 @@ function textResult(
 	text: string,
 	details?: Record<string, unknown>,
 	structuredContent?: Record<string, unknown>,
-) {
+): AgentToolResult<unknown> {
 	return {
 		content: [{ type: "text" as const, text }],
 		...(details ? { details } : {}),
 		...(structuredContent ? { structuredContent } : {}),
-	};
+	} as unknown as AgentToolResult<unknown>;
 }
 
-function errorResult(text: string, details?: Record<string, unknown>) {
+function errorResult(text: string, details?: Record<string, unknown>): AgentToolResult<unknown> {
 	return {
 		content: [{ type: "text" as const, text }],
 		...(details ? { details } : {}),
 		isError: true,
-	};
+	} as unknown as AgentToolResult<unknown>;
 }
 
 function truncate(text: string, max: number): string {
@@ -1592,7 +1598,9 @@ function deterministicQuery(
 
 export default function (pi: ExtensionAPI) {
 	// Every async tool execution uses the DB handle; hold shutdown until all drain.
-	const registerSpoolTool = (def: any): void => {
+	const registerSpoolTool = <TParams extends TSchema, TDetails = unknown>(
+		def: ToolDefinition<TParams, TDetails>,
+	): void => {
 		pi.registerTool({ ...def, execute: withInFlightRun(def.execute) });
 	};
 	registerSpoolTool({
@@ -1612,7 +1620,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: executeParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-execute", ctx.cwd);
-			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			if (!ready.ok) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			if (params.timeout_ms !== undefined) {
 				if (typeof params.timeout_ms !== "number" || !Number.isInteger(params.timeout_ms) || params.timeout_ms < 1) {
@@ -1741,7 +1749,9 @@ export default function (pi: ExtensionAPI) {
 						stdinNotes.push("Note: stdin source capture was capped; input may be incomplete.");
 					}
 				}
-				const settings = ctx.getSettings?.();
+				const settings = (ctx as ExtensionContext & {
+					getSettings?: () => { shellPath?: string; shellCommandPrefix?: string };
+				}).getSettings?.();
 				run = await runCommand({
 					db,
 					id,
@@ -1764,7 +1774,7 @@ export default function (pi: ExtensionAPI) {
 					env: process.env,
 					signal,
 				});
-				const dbError = run.dbError;
+				const dbError: unknown = run.dbError;
 				const dbErrorMessage = dbError !== undefined
 					? (dbError instanceof Error ? dbError.message : String(dbError))
 					: undefined;
@@ -1994,7 +2004,7 @@ export default function (pi: ExtensionAPI) {
 		outputSchema: queryOutputSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-query", ctx.cwd);
-			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			if (!ready.ok) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			const hasQuestion = Boolean(params.question?.trim());
 			// Passing around=<N> implies mode around, just as question implies mode llm.
@@ -2083,7 +2093,8 @@ export default function (pi: ExtensionAPI) {
 					const queryCtx: QueryLlmContext = {
 						model: ctx.model,
 						modelRegistry: ctx.modelRegistry as unknown as ModelRegistryLike,
-						appendUsage: (record) => pi.appendUsage(record),
+						appendUsage: (record) =>
+							pi.appendUsage(record as Parameters<ExtensionAPI["appendUsage"]>[0]),
 					};
 					const answer = await queryLlm(queryCtx, db, {
 						call: resolved,
@@ -2276,7 +2287,7 @@ export default function (pi: ExtensionAPI) {
 		outputSchema: listOutputSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-list", ctx.cwd);
-			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			if (!ready.ok) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { db, bounder } = ready.state;
 			const outputPattern = params.output_pattern?.trim() || undefined;
 			const hasOutputPattern = outputPattern !== undefined;
@@ -2422,7 +2433,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: deleteParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-delete", ctx.cwd);
-			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			if (!ready.ok) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			if (!config.deleteEnabled) return errorResult(bounder.boundContext("spool-delete is disabled by configuration"));
 			if (params.confirm !== true) return errorResult(bounder.boundContext("spool-delete requires confirm: true"));
@@ -2456,7 +2467,7 @@ export default function (pi: ExtensionAPI) {
 				});
 				return textResult(
 					bounder.boundContext(`deleted ${result.deleted_calls} calls (${result.deleted_lines} lines)`),
-					result,
+					{ ...result },
 				);
 			} catch (err) {
 				return errorResult(bounder.boundContext(`spool-delete refused: ${err instanceof Error ? err.message : String(err)}`));
@@ -2508,7 +2519,7 @@ export default function (pi: ExtensionAPI) {
 		outputSchema: investigateOutputSchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
 			const ready = safeEnsureState("spool-investigate", ctx.cwd);
-			if (ready.error) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
+			if (!ready.ok) return errorResult(FALLBACK_BOUNDER.boundContext(ready.error));
 			const { config, db, bounder } = ready.state;
 			if (params.pattern !== undefined && params.pattern.length > MAX_PATTERN_CHARS) {
 				return errorResult(bounder.boundContext(`pattern exceeds ${MAX_PATTERN_CHARS} characters`), {
@@ -2526,7 +2537,8 @@ export default function (pi: ExtensionAPI) {
 						boundContext: (text) => bounder.boundContext(text),
 						model: ctx.model as { provider: string; id: string; contextWindow?: number },
 						modelRegistry: ctx.modelRegistry,
-						appendUsage: (record) => pi.appendUsage(record),
+						appendUsage: (record) =>
+							pi.appendUsage(record as Parameters<ExtensionAPI["appendUsage"]>[0]),
 						signal: signal ?? ctx.signal,
 						onStorageError: (message) => recordStorageError(message),
 					},
@@ -2580,10 +2592,10 @@ export default function (pi: ExtensionAPI) {
 
 	const runSessionStart = (
 		cwd?: string,
-		ui?: { notify?: (message: string, level?: string) => void },
+		ui?: { notify?: (message: string, level?: "info" | "error" | "warning") => void },
 	): void => {
 		const ready = safeEnsureState("session_start", cwd);
-		if (ready.error) {
+		if (!ready.ok) {
 			if (shutdownPending) {
 				// Lifecycle drain, not a storage failure: replay setup once the DB is closed.
 				pendingSessionStarts.push(() => runSessionStart(cwd, ui));

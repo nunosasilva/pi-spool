@@ -46,8 +46,8 @@ export interface AssistantResponseLike {
 
 export interface UsageRecordLike {
 	kind: "ephemeral";
-	provider?: string;
-	model?: string;
+	provider: string;
+	model: string;
 	usage?: unknown;
 	note?: string;
 }
@@ -181,7 +181,7 @@ export function selectLlmWindowDetailed(
 
 	const entries = result.lines
 		.map((line, index) => ({ line, index }))
-		.sort((a, b) => a.seq - b.seq || a.index - b.index);
+		.sort((a, b) => a.line.seq - b.line.seq || a.index - b.index);
 
 	const seen = new Set<number>();
 	const chosen: typeof entries = [];

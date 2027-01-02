@@ -1,6 +1,6 @@
 import { mkdirSync, statSync, statfsSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
 	compileSafeRegex,
 	isNativeSafeRegex,
@@ -291,7 +291,7 @@ export function makePatternMatcher(
 	filter?: Pick<LineFilter, "pattern" | "regex">,
 	budget?: RegexBudget,
 ): PatternMatcher | undefined {
-	const pattern = filter?.pattern;
+	const { pattern, regex } = filter ?? {};
 	if (pattern === undefined || pattern === "") return undefined;
 	if (pattern.length > MAX_PATTERN_CHARS) {
 		throw new Error(`pattern exceeds ${MAX_PATTERN_CHARS} characters`);
@@ -301,10 +301,10 @@ export function makePatternMatcher(
 		const needle = pattern.toLowerCase();
 		const matcher: PatternMatcher = (text) => text.toLowerCase().includes(needle);
 		matcher.engine = "literal";
-		matcher.regexFallback = filter.regex !== false;
+		matcher.regexFallback = regex !== false;
 		return matcher;
 	};
-	if (filter.regex === false) {
+	if (regex === false) {
 		return literal();
 	}
 	let test: ((text: string, deadlineMs?: number) => boolean) | undefined;
@@ -434,7 +434,9 @@ export class ToolCallsDB {
 		);
 		if (keys.length === 0) return;
 		const assignments = keys.map((k) => `${k} = ?`).join(", ");
-		const values = keys.map((k) => (patch as Record<string, unknown>)[k]);
+		const values = keys.map((k) => (patch as Record<string, SQLInputValue | undefined>)[k]).filter(
+			(value): value is SQLInputValue => value !== undefined,
+		);
 		const info = this.db.prepare(`UPDATE calls SET ${assignments} WHERE id = ?`).run(...values, id);
 		if (info.changes === 0) throw new Error(`call ${id} not found`);
 	}
@@ -494,7 +496,7 @@ export class ToolCallsDB {
 		if (typeof idOrPrefix !== "string" || idOrPrefix.trim().length === 0) {
 			throw new Error("Invalid call ID");
 		}
-		const exact = this.db.prepare("SELECT * FROM calls WHERE id = ?").get(idOrPrefix) as
+		const exact = this.db.prepare("SELECT * FROM calls WHERE id = ?").get(idOrPrefix) as unknown as
 			| CallRecord
 			| undefined;
 		if (exact) return exact;
@@ -502,7 +504,7 @@ export class ToolCallsDB {
 		// ambiguity without materializing every matching call row.
 		const matches = this.db
 			.prepare("SELECT * FROM calls WHERE instr(id, ?) = 1 ORDER BY id ASC LIMIT 2")
-			.all(idOrPrefix) as CallRecord[];
+			.all(idOrPrefix) as unknown as CallRecord[];
 		if (matches.length === 0) return undefined;
 		if (matches.length > 1) {
 			throw new Error(
@@ -514,9 +516,9 @@ export class ToolCallsDB {
 		return matches[0];
 	}
 
-	private callFilterSql(opts: ListOptions): { where: string; params: unknown[] } {
+	private callFilterSql(opts: ListOptions): { where: string; params: SQLInputValue[] } {
 		const conditions: string[] = [];
-		const params: unknown[] = [];
+		const params: SQLInputValue[] = [];
 		if (opts.filter) {
 			const like = `%${escapeLike(opts.filter)}%`;
 			conditions.push(
@@ -554,7 +556,7 @@ export class ToolCallsDB {
 			.prepare(
 				"SELECT * FROM calls WHERE pi_session_id = ? AND ended_at IS NOT NULL ORDER BY ended_at DESC, rowid DESC LIMIT 1",
 			)
-			.get(sessionId) as CallRecord | undefined;
+			.get(sessionId) as unknown as CallRecord | undefined;
 	}
 
 	/**
@@ -577,7 +579,7 @@ export class ToolCallsDB {
 			const limitSql = limit !== undefined ? " LIMIT ?" : "";
 			const calls = this.db
 				.prepare(`SELECT * FROM calls ${where} ${order}${limitSql}`)
-				.all(...params, ...(limit !== undefined ? [limit] : [])) as CallRecord[];
+				.all(...params, ...(limit !== undefined ? [limit] : [])) as unknown as CallRecord[];
 			return {
 				calls,
 				scanCapped: false,
@@ -665,9 +667,9 @@ export class ToolCallsDB {
 		callId: string,
 		filter?: LineFilter,
 		prefilter?: string[],
-	): { sql: string; params: unknown[] } {
+	): { sql: string; params: SQLInputValue[] } {
 		const conditions = ["call_id = ?"];
-		const params: unknown[] = [callId];
+		const params: SQLInputValue[] = [callId];
 		if (prefilter && prefilter.length > 0) {
 			conditions.push(`(${prefilter.map(() => "instr(lower(text), ?) > 0").join(" OR ")})`);
 			params.push(...prefilter);
@@ -863,11 +865,11 @@ export class ToolCallsDB {
 					(limit !== undefined ? " LIMIT ?" : "");
 				out = this.db
 					.prepare(sql)
-					.all(...params, offset, tail, ...(limit !== undefined ? [limit] : [])) as LineRecord[];
+					.all(...params, offset, tail, ...(limit !== undefined ? [limit] : [])) as unknown as LineRecord[];
 			} else {
 				out = this.db
 					.prepare(`SELECT * FROM lines WHERE ${where} ORDER BY seq ASC, id ASC LIMIT ? OFFSET ?`)
-					.all(...params, limit ?? -1, offset) as LineRecord[];
+					.all(...params, limit ?? -1, offset) as unknown as LineRecord[];
 			}
 		}
 		return {
@@ -969,7 +971,7 @@ export class ToolCallsDB {
 	 * Accepts only anchored ISO date/timestamp, anchored compact YYYYMMDD[_HHMMSS],
 	 * or a resolvable exact call ID / unique prefix. Anything else throws.
 	 */
-	private beforePredicate(before: string): { sql: string; params: unknown[] } {
+	private beforePredicate(before: string): { sql: string; params: SQLInputValue[] } {
 		const value = before.trim();
 		const invalid = (): Error =>
 			new Error(
@@ -1035,7 +1037,7 @@ export class ToolCallsDB {
 		throw invalid();
 	}
 
-	private deleteSelection(opts: Omit<DeleteOptions, "confirm">): { where: string; params: unknown[] } | undefined {
+	private deleteSelection(opts: Omit<DeleteOptions, "confirm">): { where: string; params: SQLInputValue[] } | undefined {
 		const hasSelector =
 			opts.id !== undefined || opts.older_than_days !== undefined || opts.before !== undefined;
 		if (!hasSelector) {
@@ -1052,7 +1054,7 @@ export class ToolCallsDB {
 			return { where: "id = ?", params: [call.id] };
 		}
 		const conditions: string[] = [];
-		const params: unknown[] = [];
+		const params: SQLInputValue[] = [];
 		if (opts.current_session_id !== undefined && !opts.include_current) {
 			conditions.push("pi_session_id != ?");
 			params.push(opts.current_session_id);
@@ -1080,7 +1082,7 @@ export class ToolCallsDB {
 		return { where: conditions.join(" AND "), params };
 	}
 
-	private countDeletedSelection(where: string, params: unknown[]): DeleteResult {
+	private countDeletedSelection(where: string, params: SQLInputValue[]): DeleteResult {
 		// Three aggregate statements instead of one COUNT per call (N+1 inside the write transaction).
 		const deletedCalls = (
 			this.db.prepare(`SELECT COUNT(*) AS n FROM calls WHERE ${where}`).get(...params) as { n: number }

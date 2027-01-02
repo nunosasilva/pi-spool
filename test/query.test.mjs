@@ -109,6 +109,20 @@ test("selectLlmWindow prioritizes stderr, error-ish lines, and stdout head/tail 
 	assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b));
 });
 
+test("selectLlmWindow sorts by seq before head/tail selection when input lines are out of order", () => {
+	const lines = [
+		line(4, "stdout", 4, "row four"),
+		line(2, "stdout", 2, "row two"),
+		line(6, "stdout", 6, "row six"),
+		line(1, "stdout", 1, "row one"),
+		line(5, "stdout", 5, "row five"),
+		line(3, "stdout", 3, "row three"),
+	];
+	const result = { lines, matched_count: lines.length, total_lines: lines.length, truncated: false };
+	const selected = selectLlmWindow(result, { llmInputLines: 3, llmInputChars: 60000 });
+	assert.deepEqual(selected.map((l) => l.seq), [1, 2, 6]);
+});
+
 test("selectLlmWindow prioritizes uppercase FAIL lines as error-ish", () => {
 	const lines = [
 		line(1, "stdout", 1, "head one"),
