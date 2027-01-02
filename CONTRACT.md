@@ -119,8 +119,10 @@ REGEX_BUDGET_ERROR="Regex scan time budget exceeded; simplify pattern or use reg
 
 ## runner.ts
 
+### Public API
 **Exports:** generateCallId(now?); ShellConfigLike{shell,args,commandPrefix?,commandTransport?}; resolveShellConfig(shellPath?,commandPrefix?); matchesExpectedEc(actualEc,expected); formatExpectedEc(expected); RunCommandOptions; RunCommandResultWithExtras = RunCommandResult & {dbError?,streamError?,binaryDetected?,ansiStripped?}; runCommand(opts: RunCommandOptions): Promise<RunCommandResultWithExtras>.
 
+### Behavior & invariants
 - IDs/EC: UTC `YYYYMMDD_HHMMSS_ms_<8hex>`; EC "any"/array/number; format "any", `0|1`, `none`.
 - Shell: normalize `~`/`file://`; Pi getShellConfig else custom path (`Custom shell path not found: <path>`), Unix bash/sh -c, win32 sh -c; copy args/transport, truthy commandPrefix.
 - Spawn: reject `stdinText cannot be combined with stdin commandTransport` before db.createCall; cwd/env/detached:true, stdout/stderr piped, stdin piped for stdin/stdinText; prefix commandPrefix+"\n"; transport argv default, env sets PI_BASH_COMMAND, stdin writes command; EPIPE ignored. scriptPath: argv [scriptPath], no prefix, readable file else `[spawn error] <msg>` EC -1.
@@ -129,12 +131,16 @@ REGEX_BUDGET_ERROR="Regex scan time budget exceeded; simplify pattern or use reg
 - Caps: 5 MiB/50000 defaults; finite floored >=0, non-finite default; maxLineBytes=Math.max(1,Math.min(64 KiB,maxBytesPerStream)); after cap drain + truncated.
 - Kill: finite timeoutMs clamp [1,2147483647] -> timedOut/killed/SIGTERM; abort killed/SIGTERM; Unix -pid, win32 taskkill /pid <pid> /t /f; SIGTERM->SIGKILL 2000ms; SIGKILL KILL_FALLBACK_MS = 2250 destroy/settle; EXIT_DRAIN_GRACE_MS = 1000 backstop sets truncated/killed, SIGKILL group, destroy, finish EC; close primary.
 - Exit/DB: EC close/128+signal/-1; matched; always db.finishCall actual EC/duration/counts/flags/expected_ec_matched. `dbError` is strictly SQLite/filesystem appendLines/finishCall failures; createCall rejects. streamError is strictly pipe errors; store stderr `[<stream> stream error] <message>`; never storage.
-- Coupling: index.ts passes resolveShellConfig(...); streamError -> Note: ... (stored output may be incomplete), never SPOOL STORAGE ERROR.
+
+### Cross-module coupling
+- `index.ts` passes `resolveShellConfig(...)`; `streamError` -> `Note: ... (stored output may be incomplete)`, never `SPOOL STORAGE ERROR`.
 
 ## query.ts
 
+### Public API
 **Exports:** EPHEMERAL_SYSTEM_PROMPT; ModelLike, AssistantResponseLike, UsageRecordLike, ModelRegistryLike, QueryLlmContext, QueryLlmArgs, QueryLlmResult; effectiveEphemeralBudget(config,contextWindow?); effectiveLlmBudget(config,contextWindow?); buildSelectionNote(opts); formatLines(lines); selectLlmWindowDetailed(result,{llmInputLines,llmInputChars}); selectLlmWindow(...); queryLlm(ctx,db,args): Promise<QueryLlmResult>.
 
+### Behavior & invariants
 - Prompt: EPHEMERAL_SYSTEM_PROMPT = "You answer focused questions about captured shell command output. Use only the metadata and numbered output lines provided. Be concise and direct; cite relevant [stream:line_no] lines when useful. Do not speculate about lines you were not given."
 - Selection: formatLines -> `[stream:line_no] text`; prefilter prioritizes stderr+error-like (incl. fail(?:ed|ure)?s?, uppercase FAIL/FAILURE), stderr, other error-like, stdout head/tail (max(1,floor(maxLines/4))); preserves seq; line/char caps; clipped on cut/skip/zero budget.
 - Budgets: effectiveEphemeralBudget -> ephemeralBudget, line cap MAX_LLM_INPUT_LINES = 160; inputFraction .40/max .50, outputFraction .25/max .50, charsPerToken 2 [1,8]; llmInputChars <= floor(contextWindow*inputFraction*charsPerToken), floor 320; maxTokens = min(ephemeralMaxTokens,max(256,floor(contextWindow*outputFraction))). queryLlm uses model.contextWindow ?? ctx.model.contextWindow and effectiveEphemeralBudget(config, model.contextWindow).
@@ -142,30 +148,53 @@ REGEX_BUDGET_ERROR="Regex scan time budget exceeded; simplify pattern or use reg
 - queryLlm: config.ephemeralModel via find(provider,id) or active; unresolvable -> `Configured ephemeral model not found: <spec>`; no active -> `No active model available for ephemeral query`. Headers force config.ephemeralHeader + `"x-session-ephemeral": "1"` (drop case variants). db.getLines filter stream/pattern/regex; propagate regexFallback/budgetExceeded. complete(model,{systemPrompt,messages:[{role:"user",content}]},{headers,signal,maxTokens:budget.maxTokens}).
 - Prompt data: metadata id/purpose/command/expected+actual EC/counts/lines/selection policy, optional pattern/stream/`output_capped: true`/`regex_fallback: true (invalid regex treated as literal substring)`/`regex_budget_exceeded: true (partial results)`; clipText caps 300/1000/1000/200; content metadata + `--- output ---` + lines + `--- end output ---` + `question: ...`.
 - Stop: stopReason === "error"/"aborted" or errorMessage fails; detail errorMessage or `model stopped with aborted (partial answer discarded)` or `model stopped with <stopReason> without an answer`; throw `ephemeral LLM query failed: <detail>`. stopReason === "length" sets tokenLimitHit?: boolean, appends `; stopped at token limit` to selectionNote and text (empty -> `(empty answer); stopped at token limit`).
+
+### Errors, degradation, and telemetry
+- `regexFallback`/`budgetExceeded` propagate from `db.getLines` and appear in `QueryLlmResult`, `selectionNote`, and prompt metadata lines `regex_fallback` / `regex_budget_exceeded`.
 - Telemetry: record() writes ephemeral_queries row (mode:"llm", model, lines, question, response chars, error?, header_sent preserves names + `"x-session-ephemeral": "1"`, others `[redacted]`). record() runs BEFORE appendUsage ({kind:"ephemeral",note:"pi-spool query"}, when usage exists); record() and appendUsage() exceptions are swallowed.
 
 ## investigate.ts
 
 ### Purpose
-Ephemeral LLM over one call (spool-investigate), only read_lines on db.getLines; no shell/files/main context/recursion.
+Ephemeral LLM over one call (`spool-investigate`), with `read_lines` over `db.getLines` as its only tool; no shell, files, main context, or recursion.
 
 ### Public API
-INVESTIGATE_SYSTEM_PROMPT:string (no duplicate range/pattern); investigateOutputSchema req id,mode,answer,turns,lines_provided,ranges_shown,ephemeral; opt ephemeralBudget,regexFallback,budgetExceeded,linesOmittedByCharBudget,lineTextClipped,tokenLimitHit,answerBudgetExhausted,pendingToolCalls,stoppedAtMaxTurns,rangesOmitted,duplicateReads,aborted?; InvestigateModel{provider;id;contextWindow?}; InvestigateDeps{db;config;boundContext(text):string;model;modelRegistry{streamSimple(...);find?};appendUsage?;onStorageError?: (message: string) => void;signal?}; InvestigateArgs{call;question;stream?:"stdout"|"stderr"|"both";pattern?;regex?;maxTurns?;maxLinesPerTurn?;maxToolCallsPerTurn?}; InvestigateResult{text;details;structuredContent}; formatRanges(LineRecord[]):string[]; investigate(InvestigateDeps,InvestigateArgs):Promise<InvestigateResult>.
+- `INVESTIGATE_SYSTEM_PROMPT: string` — short fixed prompt (including no re-read rule).
+- `investigateOutputSchema` — required `id, mode, answer, turns, lines_provided, ranges_shown, ephemeral`; optional `ephemeralBudget, regexFallback, budgetExceeded, linesOmittedByCharBudget, lineTextClipped, tokenLimitHit, answerBudgetExhausted, pendingToolCalls, stoppedAtMaxTurns, rangesOmitted, duplicateReads, aborted?`.
+- Interfaces: `InvestigateModel{provider;id;contextWindow?}`; `InvestigateDeps{db;config;boundContext(text):string;model;modelRegistry{streamSimple(...);find?};appendUsage?;onStorageError?: (message: string) => void;signal?}`; `InvestigateArgs{call;question;stream?:"stdout"|"stderr"|"both";pattern?;regex?;maxTurns?;maxLinesPerTurn?;maxToolCallsPerTurn?}`; `InvestigateResult{text;details;structuredContent}`.
+- Functions: `formatRanges(LineRecord[]): string[]`; `investigate(InvestigateDeps, InvestigateArgs): Promise<InvestigateResult>`.
 
 ### Budgets
-Clamp [1,cap]: maxTurns 6/16,maxLinesPerTurn 300/1000,maxToolCallsPerTurn 6/12; pattern>500 (MAX_PATTERN_CHARS) throws `pattern exceeds 500 characters`. config.ephemeralModel via find else deps.model; contextWindow=model.contextWindow??deps.model?.contextWindow. Tool chars max(320,min(32768,floor(contextWindow*0.18*charsPerToken))); per-turn max(320,floor(budget/maxTurns))<=remaining cum. Answer cap min(ephemeralMaxTokens,max(256,floor(contextWindow*0.25))) (0.25/cap.5), remaining/turn; usage.output else text+toolCall JSON/charsPerToken; <=16 left after first turn stops answerBudgetExhausted:true,`; stopped at answer token budget`. Regex cum INVESTIGATE_REGEX_BUDGET_MS=1000 excl inference; regex (non-empty, regex!==false) uses createRegexBudget via LineFilter.regex_budget; literal free. clipText caps (`… [clipped]`):300 purpose,1000 command/question,200 pattern; contextWindow:`ephemeral_budget: tool results <= <N> chars cumulative (<pct>% of <contextWindow>-token context[, 32 KiB cap|readability floor]), cumulative answer <= <maxTokens> tokens`.
+- Limits: `maxTurns` default 6/cap 16; `maxLinesPerTurn` 300/1000; `maxToolCallsPerTurn` 6/12. Pattern >500 (`MAX_PATTERN_CHARS`) throws `pattern exceeds 500 characters`.
+- Model: `config.ephemeralModel` via `modelRegistry.find`, else `deps.model`; unresolved configured model throws `Configured ephemeral model not found: <spec>`; missing active model throws `No active model available for ephemeral investigate`.
+- Context window: `contextWindow = model.contextWindow ?? deps.model?.contextWindow` (resolved model first, active model fallback), shared by all budgets/disclosure.
+- Tool-result chars: `max(320, min(32768, floor(contextWindow * 0.18 * charsPerToken)))`; per-turn `max(320, floor(budget / maxTurns)) <= remaining cumulative`. `charsPerToken` default 2 (clamped [1,8]).
+- Answer cap: `min(ephemeralMaxTokens, max(256, floor(contextWindow * 0.25)))` (0.25, hard cap 0.5); per-turn `maxTokens` is remaining cap. Accounting prefers finite positive `usage.output`, else current-turn text + toolCall JSON `/ charsPerToken`; after the first turn, `<=16` remaining stops with `answerBudgetExhausted: true` and `; stopped at answer token budget`.
+- Regex budget: cumulative `INVESTIGATE_REGEX_BUDGET_MS = 1000` excluding inference; regex reads (`pattern` non-empty and `regex !== false`) get `createRegexBudget` via `LineFilter.regex_budget`; literal/no-pattern reads are not charged.
+- Metadata caps via `clipText` (`… [clipped]`): 300 purpose, 1000 command/question, 200 pattern. When `contextWindow` is known, prompt includes `ephemeral_budget: tool results <= <N> chars cumulative (<pct>% of <contextWindow>-token context[, 32 KiB cap|readability floor]), cumulative answer <= <maxTokens> tokens` using effective share.
 
 ### Protocol
-read_lines: start_line/end_line>=1,stream stdout|stderr|both,pattern,regex,limit<=maxLinesPerTurn; initial stream/pattern/regex default; desc `~<turnCharBudget> characters across all results`. Turn forces `x-session-ephemeral: 1`; streamSimple(model,{systemPrompt,messages,tools},{headers,signal,maxTokens}). Abort->aborted:true,`; aborted`; stopReason error/aborted or errorMessage -> `ephemeral investigate failed: <detail>`; stopReason === "length" -> tokenLimitHit,`; stopped at token limit`. Surplus toolCalls>maxToolCallsPerTurn dropped; empty/duplicate ids synthesized read_lines_<turn>_<index>[_<suffix>]; final-turn calls unexecuted->pendingToolCalls,stoppedAtMaxTurns,`stopped at max turns (<N>) with <K> pending tool calls`. One non-empty toolResult/call; later reserve `MIN_TOOL_RESULT_CHARS = 16`; over-budget isError `read_lines budget exhausted for this turn`. Bad JSON isError `Invalid read_lines JSON arguments; expected a JSON object`; db error `read_lines failed: <message>`, storage via onStorageError->recentStorageErrors.
+- `read_lines` parameters: `start_line`/`end_line` >=1, `stream` `stdout|stderr|both`, `pattern`, `regex`, `limit <= maxLinesPerTurn`; initial `stream`/`pattern`/`regex` are defaults; description discloses `~<turnCharBudget> characters across all results`.
+- Each turn forces `x-session-ephemeral: 1` and calls `streamSimple(model, {systemPrompt, messages, tools}, {headers, signal, maxTokens})`.
+- Abort -> `aborted: true`, `; aborted`. `stopReason` `error`/`aborted` or `errorMessage` throws `ephemeral investigate failed: <detail>`; `stopReason === "length"` sets `tokenLimitHit` and `; stopped at token limit`.
+- Tool calls above `maxToolCallsPerTurn` are dropped; empty/duplicate toolCallIds are synthesized as `read_lines_<turn>_<index>[_<suffix>]`; final-turn calls are not executed -> `pendingToolCalls`, `stoppedAtMaxTurns`, `stopped at max turns (<N>) with <K> pending tool calls`.
+- Every executed tool call gets **exactly one non-empty `toolResult`**; later results reserve `MIN_TOOL_RESULT_CHARS = 16`. Over-budget calls get an `isError` `read_lines budget exhausted for this turn`. If clipping would produce empty or half-word text, fall back to a readable whole-word prefix or a short stub (`read_lines budget exhausted`, `budget exhausted`, `read_lines returned no lines`); slightly exceeding the per-turn char cap is preferable to leaving a `toolCallId` unmatched.
+- Bad JSON arguments get `isError` `Invalid read_lines JSON arguments; expected a JSON object`; DB failures get `read_lines failed: <message>`, with storage-classified errors forwarded via `onStorageError` to `recentStorageErrors`.
 
 ### Dedup
-Signature [stream,pattern,regex,start_line,end_line,Math.min(effectiveRequestedLimit, maxLinesPerTurn)]; defaults collapse (""/"both"/regex true if empty/1/null); case-sensitive; stable clamp (DB maxLinesPerTurn-turnLinesUsed). Repeat before DB: no query/regex charge/counts; isError:false `Already read these exact lines in turn <firstTurn>; choose a different range/pattern or answer now.`; increments duplicateReads. Only genuinely complete reads (delivered all requested; no clipping/omission/scanCapped/budgetExceeded; matched_count<=shown or shown>=min(effectiveRequestedLimit, maxLinesPerTurn)) recorded; small limit complete even truncated; budget-cut retryable.
+- Signature is `[stream, pattern, regex, start_line, end_line, Math.min(effectiveRequestedLimit, maxLinesPerTurn)]`; defaults collapse (empty/`"both"`/regex true/`1`/`null`), pattern case-sensitive, stable clamp independent of mutable remaining lines.
+- A repeat before DB does not query, charge regex budget, or change counts; it emits `isError: false` `Already read these exact lines in turn <firstTurn>; choose a different range/pattern or answer now.` and increments `duplicateReads`.
+- Only genuinely complete reads are recorded (all requested lines delivered: no clipping/omission/`scanCapped`/`budgetExceeded`; `matched_count <= shown` or `shown >= min(effectiveRequestedLimit, maxLinesPerTurn)`). Small explicit limits count as complete even when `truncated`; reads cut short by remaining turn budget remain retryable.
 
-### Clipping/telemetry
-Ephemeral clipper (not boundContext): per-line 8192 `… [clip]`, total maxChars `… [result clipped]`, <=maxChars; boundContext only answer/telemetry. Counts linesProvided/rangesShown/linesOmittedByCharBudget/lineTextClipped from delivered; headers disclose `; line text clipped`,`; N lines omitted by char budget (more lines available)`,`; more lines available`. rangesShown<=20; rangesOmitted=delivered-kept; disclose `; +N more ranges`. regexFallback/budgetExceeded->headers/answer/details/structuredContent; final disclosure order: max-turns/pending,`stopped at token limit`,`stopped at answer token budget`,`aborted`,`+N more ranges`,`N duplicate reads skipped`; clipping preserves suffix. Telemetry guarded: per-turn appendUsage({kind:"ephemeral",note:"pi-spool investigate"}) try/catch; one ephemeral_queries row (mode:"investigate",redacted header_sent) via record() swallowing errors; errors record/rethrow; bounder throw preserves answer/telemetry. output flags true/positive + ephemeralBudget.
+### Clipping, degradation, and telemetry
+- Ephemeral clipper (not `boundContext`): per-line cap 8192 with `… [clip]`, total `maxChars` with `… [result clipped]`, never exceeding `maxChars`; `boundContext` bounds only the final answer and telemetry text.
+- `linesProvided`, `rangesShown`, `linesOmittedByCharBudget`, and `lineTextClipped` are computed from delivered text. Headers disclose `; line text clipped`, `; N lines omitted by char budget (more lines available)`, and `; more lines available`.
+- `rangesShown` keeps at most 20 labels; `rangesOmitted` reflects dropped ranges and adds `; +N more ranges`. `regexFallback`/`budgetExceeded` propagate to headers, answer, details, and structuredContent.
+- Final disclosure order: max-turns/pending, `stopped at token limit`, `stopped at answer token budget`, `aborted`, `+N more ranges`, `N duplicate reads skipped`; suffix disclosure survives bound clipping.
+- **Telemetry is guarded**: per-turn `appendUsage({kind:"ephemeral",note:"pi-spool investigate"})` and the one `ephemeral_queries` row (`mode:"investigate"`, redacted `header_sent`) are wrapped so exceptions never break an answer; errors record and rethrow; a throwing bounder preserves answer/telemetry. Flags appear only when true/positive, plus `ephemeralBudget` when resolved.
 
-### Coupling
-index.ts outputSchema investigateOutputSchema; onStorageError: (message) => recordStorageError(message).
+### Cross-module coupling
+- `index.ts` registers `outputSchema: investigateOutputSchema` and passes `onStorageError: (message) => recordStorageError(message)`; every ephemeral request carries `x-session-ephemeral: 1` and main-session history is untouched.
 
 ## index.ts
 

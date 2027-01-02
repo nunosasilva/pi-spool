@@ -1448,3 +1448,52 @@ test("CONTRACT.md and README.md document read-path storage failures and dbError 
 	assert.match(contract, /isStorageError\(new Error\(dbErrorMessage\)\)/);
 	assert.match(contract, /freeBytes` is `null`/);
 });
+
+test("CONTRACT.md stays a timeless spec and documents every exported symbol", () => {
+	const root = join(dirname(new URL(import.meta.url).pathname), "..");
+	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
+	for (const pattern of [
+		/\b(?:previously|formerly|used to|no longer)\b/i,
+		/\b(?:was|were)\s+(?:fixed|added|changed|removed|replaced|updated|simplified)\b/i,
+		/\b(?:fixed|addressed|resolved)\s+in\s+(?:commit|this|the)\b/i,
+		/\b(?:this|the|that)\s+(?:commit|change|fix|PR|patch)\b/i,
+		/\b(?:verified|measured)\b/i,
+		/\bregression\b/i,
+	]) {
+		assert.doesNotMatch(contract, pattern, `CONTRACT.md should stay a timeless spec (matched ${pattern})`);
+	}
+
+	const moduleFiles = [
+		"config.ts",
+		"shared.ts",
+		"db.ts",
+		"doctor.ts",
+		"safe-regex.ts",
+		"runner.ts",
+		"query.ts",
+		"investigate.ts",
+		"types.ts",
+		"index.ts",
+	];
+	const missing = [];
+	for (const file of moduleFiles) {
+		const source = readFileSync(join(root, file), "utf8");
+		const names = new Set();
+		for (const match of source.matchAll(/^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|interface|type)\s+([A-Za-z0-9_]+)/gm)) {
+			names.add(match[1]);
+		}
+		for (const match of source.matchAll(/^export\s+(?:type\s+)?\{([^}]+)\}/gm)) {
+			for (const part of match[1].split(",")) {
+				const name = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/).pop().trim();
+				if (name) names.add(name);
+			}
+		}
+		for (const name of names) {
+			if (!contract.includes(name)) missing.push(`${file}: ${name}`);
+		}
+	}
+	assert.deepEqual(missing, [], `CONTRACT.md should document every exported symbol; missing: ${missing.join(", ")}`);
+	for (const file of moduleFiles.filter((file) => file !== "types.ts")) {
+		assert.match(contract, new RegExp(`^## ${file.replace(".", "\\.")}$`, "m"), `CONTRACT.md should have a section for ${file}`);
+	}
+});
