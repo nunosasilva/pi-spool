@@ -508,14 +508,20 @@ test("spool-execute default tail shows the last 2 stored lines in arrival order 
 	const seen = new Set(numberedLines(text));
 	assert.equal(seen.size, numberedLines(text).length, "no duplicate numbered lines");
 
-	// output_lines: "all" still delivers every stored line once in arrival order.
+	// output_lines: "all" delivers every stored line once. Mixed-stream arrival order depends on
+	// which pipe event arrives first, so assert exact order only for a single stream.
 	const all = await callTool("spool-execute", {
 		command: "printf 'a\\n'; echo b >&2; printf 'c\\n'",
 		output_lines: "all",
 	});
 	const allLines = numberedLines(textOf(all));
-	assert.deepEqual(allLines, ["[stdout:1] a", "[stdout:2] c", "[stderr:1] b"]);
+	assert.deepEqual([...allLines].sort(), ["[stderr:1] b", "[stdout:1] a", "[stdout:2] c"]);
 	assert.equal(new Set(allLines).size, allLines.length);
+	const sequential = await callTool("spool-execute", {
+		command: "printf 'x\\ny\\nz\\n'",
+		output_lines: "all",
+	});
+	assert.deepEqual(numberedLines(textOf(sequential)), ["[stdout:1] x", "[stdout:2] y", "[stdout:3] z"]);
 });
 
 test("spool-query mode errors states actual policy for huge stderr, limits, and stream/pattern filters", async () => {
