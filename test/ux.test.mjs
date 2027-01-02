@@ -1455,7 +1455,7 @@ test("CONTRACT.md stays a timeless spec and documents every exported symbol", ()
 	const historyPatterns = [
 		/\b(?:previously|formerly)\b/i,
 		/\b(?:was|were)\s+(?:fixed|added|changed|removed|replaced|updated|simplified|verified|measured)\b/i,
-		/\b(?:fixed|addressed|resolved)\s+in\s+(?:(?:this|that)\s+(?:commit|change|PR|patch)|[0-9a-f]{7,})\b/i,
+		/\b(?:fixed|addressed|resolved)\s+in\s+(?:(?:this|that|the)\s+(?:commit|change|PR|patch)|(?:commit\s+)?[0-9a-f]{7,})\b/i,
 		/\b(?:in|by|from|with|part of)\s+(?:this|that|the)\s+(?:commit|change|fix|PR|patch)\b/i,
 		/\b(?:this|that)\s+(?:commit|PR|patch)\b/i,
 		/\b(?:this|that)\s+change\s+(?:fixes|adds|removes|changes|replaces|updates|simplifies|makes)\b/i,
@@ -1474,6 +1474,25 @@ test("CONTRACT.md stays a timeless spec and documents every exported symbol", ()
 		for (const pattern of historyPatterns) {
 			assert.doesNotMatch(sentence, pattern, `history guard too broad for: ${sentence}`);
 		}
+	}
+	// Canonical diary/changelog phrasings must still be caught.
+	for (const example of [
+		"Previously this returned a string.",
+		"The bug was fixed in the parser.",
+		"Fixed in commit 2278bcf.",
+		"Resolved in commit 1a2b3c4.",
+		"Fixed in 2278bcf.",
+		"Fixed in this commit.",
+		"Introduced by this change.",
+		"This commit fixes it.",
+		"This change adds input validation.",
+		"This used to return null.",
+		"We verified the behavior.",
+	]) {
+		assert.ok(
+			historyPatterns.some((pattern) => pattern.test(example)),
+			`history guard should catch: ${example}`,
+		);
 	}
 	for (const pattern of historyPatterns) {
 		assert.doesNotMatch(contract, pattern, `CONTRACT.md should stay a timeless spec (matched ${pattern})`);
