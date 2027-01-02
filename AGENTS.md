@@ -69,5 +69,8 @@ outside temp dirs. Point `PI_SPOOL_DB_PATH` at a temp file in tests.
 - Keep sections scannable: bullets/tables and short paragraphs; split a module into subsections once
   it grows beyond roughly a screen. Do not duplicate README usage examples or step-by-step internal
   implementation walkthroughs.
+- One fact per bullet, and no line over 1000 chars (a test enforces this). A dense paragraph passes
+  the export-coverage and history guards while making the spec unreadable, so width is checked
+  separately; split long bullets into sub-bullets rather than lowering the cap.
 - Every exported symbol needs a contract entry. Before committing, run `npm test` (which also checks
   required CONTRACT.md invariants) and verify the diff adds no changelog-style narrative.

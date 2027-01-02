@@ -1521,3 +1521,26 @@ test("CONTRACT.md stays a timeless spec and documents every exported symbol", ()
 		assert.match(contract, new RegExp(`^## ${file.replace(".", "\\.")}$`, "m"), `CONTRACT.md should have a section for ${file}`);
 	}
 });
+
+test("CONTRACT.md keeps lines short enough to scan", () => {
+	const root = join(dirname(new URL(import.meta.url).pathname), "..");
+	const contract = readFileSync(join(root, "CONTRACT.md"), "utf8");
+	// Export coverage and the history guard both pass on a 10k-char paragraph, so line width is
+	// checked separately: facts stay one-per-bullet or the spec stops being scannable. Lower the
+	// cap as prose is reflowed; it only ever ratchets down.
+	const MAX_CONTRACT_LINE_CHARS = 1000;
+	const overCap = (text) => text.split("\n").filter((line) => line.length > MAX_CONTRACT_LINE_CHARS);
+	// The check must not be vacuous: it has to reject exactly the case it exists to prevent.
+	assert.equal(overCap(`short\n${"x".repeat(MAX_CONTRACT_LINE_CHARS + 1)}`).length, 1, "over-cap line should be flagged");
+	assert.equal(overCap(`short\n${"x".repeat(MAX_CONTRACT_LINE_CHARS)}`).length, 0, "line exactly at the cap should pass");
+	const offenders = contract
+		.split("\n")
+		.map((line, index) => ({ lineNo: index + 1, chars: line.length }))
+		.filter((entry) => entry.chars > MAX_CONTRACT_LINE_CHARS);
+	assert.deepEqual(
+		offenders,
+		[],
+		`CONTRACT.md lines must stay <= ${MAX_CONTRACT_LINE_CHARS} chars; split them into sub-bullets: ` +
+			offenders.map((entry) => `line ${entry.lineNo} (${entry.chars} chars)`).join(", "),
+	);
+});
