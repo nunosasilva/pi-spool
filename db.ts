@@ -646,7 +646,10 @@ export class ToolCallsDB {
 				if (limit !== undefined && calls.length >= limit) break;
 				continue;
 			}
-			if (scanCapped) break;
+			// A per-call cap bounds this call's scan, not the whole search: keep looking at older calls
+			// so one large log cannot hide matches. Only a zero allowance cannot make progress; the
+			// global budget is already handled at the top of the loop.
+			if (allowed <= 0) break;
 		}
 		return {
 			calls,

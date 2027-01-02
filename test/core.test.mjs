@@ -858,7 +858,8 @@ test("db: listCallsWithMatches caps the output scan without hanging on a large s
 	});
 	assert.equal(perCallCapped.scanCapped, true);
 	assert.deepEqual(perCallCapped.calls, []);
-	assert.equal(perCallCapped.scannedLines, 50);
+	assert.equal(perCallCapped.scannedCalls, callCount);
+	assert.equal(perCallCapped.scannedLines, callCount * 50);
 
 	// Within caps the canary is found, and limit stops without scanning the whole DB.
 	const found = database.listCallsWithMatches({
@@ -870,6 +871,51 @@ test("db: listCallsWithMatches caps the output scan without hanging on a large s
 	assert.equal(found.calls.length, 1);
 	assert.equal(found.calls[0].id, "20260101_000000_029_00000029");
 	assert.equal(found.scannedCalls, 1);
+});
+
+test("db: listCallsWithMatches continues past a per-call cap to find older matches", (t) => {
+	const { database } = newDB(t);
+	const ids = {
+		olderMatch: "20260101_000000_000_aaaaaaaa",
+		hugeMiddle: "20260102_000000_000_bbbbbbbb",
+		newerNoMatch: "20260103_000000_000_cccccccc",
+	};
+	database.createCall(callRec(ids.olderMatch, { started_at: "2026-01-01T00:00:00.000Z" }));
+	database.createCall(callRec(ids.hugeMiddle, { started_at: "2026-01-02T00:00:00.000Z" }));
+	database.createCall(callRec(ids.newerNoMatch, { started_at: "2026-01-03T00:00:00.000Z" }));
+	database.appendLines(ids.olderMatch, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "no match" },
+		{ seq: 2, stream: "stdout", line_no: 2, text: "OLD_NEEDLE" },
+	]);
+	database.appendLines(ids.newerNoMatch, [
+		{ seq: 1, stream: "stdout", line_no: 1, text: "no match" },
+	]);
+	const huge = [];
+	for (let i = 0; i < 5001; i++) {
+		huge.push({ seq: i + 1, stream: "stdout", line_no: i + 1, text: `huge line ${i}` });
+	}
+	database.appendLines(ids.hugeMiddle, huge);
+
+	const result = database.listCallsWithMatches({ output_pattern: "OLD_NEEDLE" });
+	assert.equal(result.scanCapped, true);
+	assert.deepEqual(result.calls.map((c) => c.id), [ids.olderMatch]);
+	assert.equal(result.scannedCalls, 3);
+	assert.equal(result.scannedLines, 1 + 5000 + 2);
+});
+
+test("db: listCallsWithMatches stops immediately on zero global or per-call caps", (t) => {
+	const { database } = newDB(t);
+	for (const id of ["20260101_000000_000_aaaaaaaa", "20260102_000000_000_bbbbbbbb"]) {
+		database.createCall(callRec(id));
+		database.appendLines(id, [{ seq: 1, stream: "stdout", line_no: 1, text: "NEEDLE" }]);
+	}
+	for (const opts of [{ output_max_lines: 0 }, { output_max_lines_per_call: 0 }]) {
+		const result = database.listCallsWithMatches({ output_pattern: "NEEDLE", ...opts });
+		assert.equal(result.scanCapped, true);
+		assert.equal(result.scannedCalls, 1);
+		assert.equal(result.scannedLines, 0);
+		assert.deepEqual(result.calls, []);
+	}
 });
 
 test("db: deleteCalls guardrails (confirm, current session, id, age, before)", (t) => {

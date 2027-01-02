@@ -133,8 +133,9 @@ disclosure, budget bounds, and the mandatory ephemeral marker cannot diverge bet
     globally, 5000 lines per call; overridable via `output_max_lines` / `output_max_lines_per_call`).
     Budget expiry returns partial results with `budgetExceeded: true` rather than throwing, and
     literal-substring fallback sets `regexFallback: true`.
-    `scanCapped` is true when a budget stopped the scan before satisfying `limit` or exhausting candidates;
-    `scannedCalls` / `scannedLines` report the work done. Without `output_pattern` there is no line scan
+    `scanCapped` is true when a per-call cap truncated a call's line scan or a budget (global line cap or
+    regex time budget) stopped the scan before satisfying `limit` or exhausting candidates; a per-call cap
+    does not stop the search, so older calls are still scanned. `scannedCalls` / `scannedLines` report the work done. Without `output_pattern` there is no line scan
     (`scanCapped: false`, `scannedLines: 0`). FTS5 is deliberately not used: output is arbitrary ANSI/UTF-8
     escaped log text with regex patterns and per-call bounded scanning, and the shared JS matcher keeps
     `spool-list`, `spool-query`, and around-mode semantics identical without a second index to maintain or migrate.
