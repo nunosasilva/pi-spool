@@ -490,6 +490,30 @@ test("spool-list filters by purpose, current session, and EC mismatch", async ()
 	assert.equal(textOf(currentOnly).includes("seed-gamma"), false);
 });
 
+test("spool-delete rejects older_than_days <= 0 instead of deleting everything", async () => {
+	const otherSession = makeCtx(env.pi, {
+		sessionManager: { getSessionId: () => "session-delete-zero" },
+	});
+	const other = await callTool(
+		"spool-execute",
+		{ command: "printf 'keep\\n'", purpose: "delete-zero-keep" },
+		otherSession.ctx,
+	);
+	const id = other.details.id;
+	for (const older_than_days of [0, -1]) {
+		const res = await callTool("spool-delete", {
+			confirm: true,
+			older_than_days,
+			include_current: true,
+		});
+		assert.equal(res.isError, true, `older_than_days=${older_than_days} must be rejected`);
+		assert.equal(res.details.reason, "invalid_older_than_days");
+		assert.match(textOf(res), /older_than_days must be > 0/);
+	}
+	const stillThere = await callTool("spool-query", { id });
+	assert.equal(stillThere.isError, undefined, "rejected delete must not remove calls");
+});
+
 test("spool-delete guardrails: confirm and current-session protection", async () => {
 	const current = await callTool("spool-execute", { command: "printf 'keep\\n'", purpose: "delete-current" });
 	const unconfirmed = await callTool("spool-delete", { id: current.details.id, confirm: false });
@@ -2217,6 +2241,85 @@ test("text-only line clipping produces no paging pointer", async () => {
 	assert.equal(out.details.next_offset, undefined);
 	assert.equal(out.details.remaining, undefined);
 	assert.equal(out.structuredContent.next_offset, undefined);
+});
+
+test("spool-query next_offset advances past display-skipped lines instead of duplicating them", async () => {
+	await fire("session_shutdown");
+	process.env.PI_SPOOL_MAX_CONTEXT_CHARS = "2048";
+	try {
+		const seeded = await callTool("spool-execute", {
+			command: "node -e 'console.log(\"x\".repeat(9000)); for (let i=2;i<=12;i++) console.log(\"row\"+i)'",
+			purpose: "skip-large-line-paging",
+		});
+		const id = seeded.details.id;
+		const page1 = await callTool("spool-query", { id, mode: "lines", limit: 10 });
+		const page1Lines = numberedLines(textOf(page1));
+		assert.equal(page1Lines.some((line) => line.includes("[stdout:1] ")), false);
+		assert.match(page1Lines[0], /\[stdout:2\] row2/);
+		assert.match(page1Lines.at(-1), /\[stdout:10\] row10/);
+		assert.match(textOf(page1), /display clipped: showing last 9 of 10 selected lines; head omitted/);
+		assert.equal(page1.details.next_offset, 10);
+		assert.equal(page1.details.remaining, 2);
+		assert.match(textOf(page1), /; next: offset=10 \(2 more matched\)/);
+
+		const page2 = await callTool("spool-query", { id, mode: "lines", offset: 10, limit: 10 });
+		const page2Lines = numberedLines(textOf(page2));
+		assert.deepEqual(
+			page2Lines.map((line) => line.replace(/^\[stdout:\d+\] /, "")),
+			["row11", "row12"],
+		);
+		assert.equal(page2.details.next_offset, undefined);
+	} finally {
+		delete process.env.PI_SPOOL_MAX_CONTEXT_CHARS;
+		await fire("session_shutdown");
+	}
+});
+
+test("spool-query mixed-stream tail omits end_line pointer while single-stream tails keep it", async () => {
+	await fire("session_shutdown");
+	const seedDb = new dbModule.ToolCallsDB(dbPath);
+	const mixedId = "20260110_110000_000_mixedstr";
+	try {
+		seedDb.createCall({
+			id: mixedId,
+			pi_session_id: "session-A",
+			cwd: dir,
+			command: "mixed stream seed",
+			expected_ec: 0,
+			purpose: "mixed-stream-tail",
+			started_at: "2026-01-10T11:00:00.000Z",
+		});
+		seedDb.appendLines(mixedId, [
+			{ seq: 1, stream: "stdout", line_no: 1, text: "O1" },
+			{ seq: 2, stream: "stdout", line_no: 2, text: "O2" },
+			{ seq: 3, stream: "stderr", line_no: 1, text: "E1" },
+			{ seq: 4, stream: "stderr", line_no: 2, text: "E2" },
+			{ seq: 5, stream: "stdout", line_no: 3, text: "O3" },
+			{ seq: 6, stream: "stdout", line_no: 4, text: "O4" },
+			{ seq: 7, stream: "stderr", line_no: 3, text: "E3" },
+			{ seq: 8, stream: "stderr", line_no: 4, text: "E4" },
+			{ seq: 9, stream: "stdout", line_no: 5, text: "O5" },
+			{ seq: 10, stream: "stdout", line_no: 6, text: "O6" },
+			{ seq: 11, stream: "stderr", line_no: 5, text: "E5" },
+			{ seq: 12, stream: "stderr", line_no: 6, text: "E6" },
+		]);
+	} finally {
+		seedDb.close();
+	}
+
+	const mixedTail = await callTool("spool-query", { id: mixedId, mode: "tail", limit: 2 });
+	assert.match(textOf(mixedTail), /\[stderr:5\] E5/);
+	assert.match(textOf(mixedTail), /\[stderr:6\] E6/);
+	assert.match(textOf(mixedTail), /; truncated/);
+	assert.equal(textOf(mixedTail).includes("; next:"), false);
+	assert.equal(mixedTail.details.next_end_line, undefined);
+	assert.equal(mixedTail.structuredContent.next_end_line, undefined);
+
+	const stderrTail = await callTool("spool-query", { id: mixedId, mode: "tail", stream: "stderr", limit: 2 });
+	assert.match(textOf(stderrTail), /; next: end_line=4 \(use mode lines\)/);
+	assert.equal(stderrTail.details.next_end_line, 4);
+	const earlierStderr = await callTool("spool-query", { id: mixedId, mode: "lines", stream: "stderr", end_line: 4 });
+	assert.match(textOf(earlierStderr), /\[stderr:4\] E4/);
 });
 
 test("spool-execute default tail points to spool-query with start_line/end_line for earlier lines", async () => {

@@ -397,6 +397,28 @@ test("doctor: summary dirname uses the full dbPath and agrees with formatDoctorR
 	}
 });
 
+test("doctor: summary preserves counts clause with a long dirname and verbose quick_check", () => {
+	const longDir = join(dir, `long-${"q".repeat(80)}`);
+	const diag = {
+		dbPath: join(longDir, "calls.sqlite"),
+		dbExists: true,
+		dbBytes: 2048,
+		walBytes: 0,
+		shmBytes: 0,
+		freeBytes: 1024,
+		quickCheck: `row 1 missing from index ${"details ".repeat(30)}`,
+		calls: 7,
+		lines: 42,
+		ephemeralQueries: 0,
+		errors: [{ at: "2027-01-02T00:00:00.000Z", message: "SQLITE_FULL: disk full" }],
+	};
+	const summary = doctor.formatDoctorSummary(diag);
+	assert.ok(summary.length <= 360, `summary too long: ${summary.length}`);
+	assert.match(summary, /quick_check=/);
+	assert.match(summary, /7 calls \/ 42 lines, 1 recent storage errors\.$/);
+	assert.ok(summary.startsWith("Doctor (auto): db="));
+});
+
 test("doctor: an empty dbPath reports freeBytes null instead of CWD free space", () => {
 	const cwdStats = statfsSync(process.cwd());
 	const cwdFree = cwdStats.bsize * cwdStats.bavail;

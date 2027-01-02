@@ -892,6 +892,7 @@ function computePaging(
 	mode: string,
 	result: LineQueryResult,
 	rendered: BudgetRender,
+	singleStreamSelection: boolean,
 ): PagingMeta | undefined {
 	// around/errors/summary select non-contiguously (around/errors reject offset, summary ignores it);
 	// keep their honest `; truncated` / omission disclosures without a sequential paging pointer.
@@ -904,6 +905,10 @@ function computePaging(
 
 	const capped = Boolean(result.scanCapped || result.budgetExceeded);
 	if (mode === "tail") {
+		// end_line is a per-stream line number applied to both streams, so a mixed-stream tail
+		// pointer would skip earlier lines from the other stream. Only point back when the
+		// selection (and call) is single-stream; otherwise rely on the honest ; truncated note.
+		if (!singleStreamSelection) return undefined;
 		const firstShownLine = rendered.shown[0].line_no;
 		return firstShownLine > 1
 			? {
@@ -931,7 +936,13 @@ function computePaging(
 			? { next_start_line, clause: `; next: start_line=${next_start_line}` }
 			: undefined;
 	}
-	const next_offset = (params.offset ?? 0) + rendered.shown.length;
+	// Advance past the last shown line's position in result.lines, not shown.length:
+	// renderBudgetedBody may skip an over-budget line and continue with later smaller lines,
+	// so shown can be a non-contiguous subsequence. Using its length would re-serve lines.
+	const lastShown = rendered.shown.at(-1);
+	const lastShownIndex = lastShown ? result.lines.findIndex((line) => line.id === lastShown.id) : -1;
+	const consumed = lastShownIndex >= 0 ? lastShownIndex + 1 : rendered.shown.length;
+	const next_offset = (params.offset ?? 0) + consumed;
 	const remaining = Math.max(0, result.matched_count - next_offset);
 	if (remaining <= 0 && !result.earlyExit) return undefined;
 	// When a pattern scan stopped at offset + limit + 1, remaining is only a lower bound:
@@ -991,18 +1002,31 @@ function displaySelectionLine(opts: {
 	}
 	const shownStderr = shown.filter((line) => line.stream === "stderr").length;
 	const shownStdout = shown.length - shownStderr;
-	const omittedNote = (keepTail: boolean): string =>
-		rendered.omitted > 0
-			? `; display clipped: showing ${keepTail ? "last" : "first"} ${shown.length} of ${result.lines.length} selected lines; ` +
-				`${keepTail ? "head" : "tail"} omitted (${rendered.omitted} lines); truncated`
-			: "";
+	const omittedNote = (): string => {
+		if (rendered.omitted <= 0) return "";
+		// renderBudgetedBody can skip an over-budget line and keep later ones, so the omitted
+		// lines are not always at the tail (head) just because the mode prefers the head (tail).
+		const shownIds = new Set(shown.map((line) => line.id));
+		const isPrefix = result.lines.slice(0, shown.length).every((line) => shownIds.has(line.id));
+		const isSuffix = result.lines.slice(result.lines.length - shown.length).every((line) => shownIds.has(line.id));
+		if (isPrefix && !isSuffix) {
+			return `; display clipped: showing first ${shown.length} of ${result.lines.length} selected lines; ` +
+				`tail omitted (${rendered.omitted} lines); truncated`;
+		}
+		if (isSuffix && !isPrefix) {
+			return `; display clipped: showing last ${shown.length} of ${result.lines.length} selected lines; ` +
+				`head omitted (${rendered.omitted} lines); truncated`;
+		}
+		return `; display clipped: showing ${shown.length} of ${result.lines.length} selected lines; ` +
+			`${rendered.omitted} lines omitted by display budget; truncated`;
+	};
 	if (mode === "around" && aroundMeta) {
 		const matchedShown = shown.filter((line) => aroundMeta.matchedIds.has(line.id)).length;
 		const contextShown = shown.length - matchedShown;
 		return (
 			`showing ${shown.length} lines (${matchedShown} of ${aroundMeta.matchedTotal} matched + ${contextShown} context lines; ` +
 			`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote(false)}${lineClipNote}${suffix}${approxNote}`
+			`${result.truncated && rendered.omitted === 0 ? "; truncated" : ""}${omittedNote()}${lineClipNote}${suffix}${approxNote}`
 		);
 	}
 	if (mode === "errors" && errorMeta) {
@@ -1038,11 +1062,10 @@ function displaySelectionLine(opts: {
 			`${caveats.join("; ")}${truncated ? "; truncated" : ""}${suffix}${approxNote}`
 		);
 	}
-	const keepTail = mode === "tail";
 	return (
 		`showing ${shown.length} lines (${shown.length} displayed of ${result.matched_count} matched; ` +
 		`${shownStderr} stderr, ${shownStdout} stdout displayed) of ${result.total_lines} total` +
-		`${omittedNote(keepTail)}${lineClipNote}${suffix}${approxNote}`
+		`${omittedNote()}${lineClipNote}${suffix}${approxNote}`
 	);
 }
 
@@ -1314,7 +1337,7 @@ const deleteParameters = Type.Object({
 		Type.String({ description: "Delete a single call id or unique prefix (ignores age; takes precedence over older_than_days and before)" }),
 	),
 	older_than_days: Type.Optional(
-		Type.Number({ minimum: 0, description: "Delete calls older than this many days (ignored when id is given)" }),
+		Type.Number({ exclusiveMinimum: 0, description: "Delete calls older than this many days (must be > 0; ignored when id is given)" }),
 	),
 	before: Type.Optional(
 		Type.String({
@@ -2127,6 +2150,11 @@ export default function (pi: ExtensionAPI) {
 				);
 				let hint = needsMenu ? fullQueryHint(call.id) : shortQueryHint(call.id);
 				const lineRanges = db.getStreamRanges(call.id);
+				const singleStreamSelection =
+					params.stream === "stdout" ||
+					params.stream === "stderr" ||
+					lineRanges.streams.stdout.count === 0 ||
+					lineRanges.streams.stderr.count === 0;
 				const expectedEcText = formatExpectedEc(expectedEcFromSpec(call.expected_ec_spec));
 				const headerId = `id: ${call.id}  ec: ${call.actual_ec ?? "?"} (expected ${expectedEcText})  ${formatRangeSummary(lineRanges)}`;
 				const approximateCount = Boolean(result.scanCapped || result.budgetExceeded || result.earlyExit);
@@ -2153,7 +2181,7 @@ export default function (pi: ExtensionAPI) {
 					aroundMeta: out.aroundMeta,
 					summaryMeta: out.summaryMeta,
 				});
-				let paging = computePaging(params, mode, result, rendered);
+				let paging = computePaging(params, mode, result, rendered, singleStreamSelection);
 				let finalPolicy = `${selectionLine}${paging?.clause ?? ""}`;
 				// Re-render against the actual final header length if the disclosure or next: pointer grew.
 				for (let i = 0; i < 3 && headerWith(finalPolicy).length > headerWith(basePolicy).length; i++) {
@@ -2168,7 +2196,7 @@ export default function (pi: ExtensionAPI) {
 						aroundMeta: out.aroundMeta,
 						summaryMeta: out.summaryMeta,
 					});
-					paging = computePaging(params, mode, result, rendered);
+					paging = computePaging(params, mode, result, rendered, singleStreamSelection);
 					finalPolicy = `${selectionLine}${paging?.clause ?? ""}`;
 					if (finalPolicy === prevPolicy) break;
 				}
@@ -2401,6 +2429,17 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (!params.id && params.older_than_days === undefined && !params.before) {
 				return errorResult(bounder.boundContext("spool-delete requires one of id, older_than_days, or before"));
+			}
+			// Match /spool prune: 0 or negative days must not silently mean "delete everything".
+			if (
+				!params.id &&
+				params.older_than_days !== undefined &&
+				(!Number.isFinite(params.older_than_days) || params.older_than_days <= 0)
+			) {
+				return errorResult(
+					bounder.boundContext("spool-delete older_than_days must be > 0; use before for an explicit cutoff"),
+					{ reason: "invalid_older_than_days" },
+				);
 			}
 			try {
 				const result = db.deleteCalls({

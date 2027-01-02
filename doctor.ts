@@ -121,17 +121,29 @@ export function formatDoctorSummary(d: StorageDiagnostics): string {
 	// Derive the directory from the FULL dbPath (not the display-clipped path) so the
 	// summary's free-space directory agrees with formatDoctorReport.
 	const dir = d.dbPath ? dirname(d.dbPath) : "(unknown)";
-	const overhead = (
-		`Doctor (auto): db= (${formatBytes(d.dbBytes)}), wal=${formatBytes(d.walBytes)}, ` +
-		`free=${formatBytes(d.freeBytes)} on ${dir}, quick_check=${oneLine(d.quickCheck)}, ` +
-		`${d.calls} calls / ${d.lines} lines, ${d.errors.length} recent storage errors.`
-	).length;
-	const pathCap = Math.max(24, Math.min(MAX_SUMMARY_DBPATH_CHARS, MAX_SUMMARY_CHARS - overhead));
-	const path = d.dbPath ? oneLine(d.dbPath, pathCap) : "(unknown)";
-	const summary = `Doctor (auto): db=${path} (${formatBytes(d.dbBytes)}), ` +
-		`wal=${formatBytes(d.walBytes)}, free=${formatBytes(d.freeBytes)} on ${dir}, ` +
-		`quick_check=${oneLine(d.quickCheck)}, ${d.calls} calls / ${d.lines} lines, ` +
+	let path = d.dbPath ? oneLine(d.dbPath, MAX_SUMMARY_DBPATH_CHARS) : "(unknown)";
+	let dirText = dir;
+	let quickCheck = oneLine(d.quickCheck);
+	const render = () =>
+		`Doctor (auto): db=${path} (${formatBytes(d.dbBytes)}), ` +
+		`wal=${formatBytes(d.walBytes)}, free=${formatBytes(d.freeBytes)} on ${dirText}, ` +
+		`quick_check=${quickCheck}, ${d.calls} calls / ${d.lines} lines, ` +
 		`${d.errors.length} recent storage errors.`;
+	let summary = render();
+	// Shrink path first, then dirname, then quick_check so the mandatory counts clause always
+	// survives instead of the final oneLine cut truncating it from the end.
+	if (summary.length > MAX_SUMMARY_CHARS && d.dbPath && path.length > 1) {
+		path = oneLine(d.dbPath, Math.max(1, path.length - (summary.length - MAX_SUMMARY_CHARS)));
+		summary = render();
+	}
+	if (summary.length > MAX_SUMMARY_CHARS && dirText.length > 1) {
+		dirText = oneLine(dir, Math.max(1, dirText.length - (summary.length - MAX_SUMMARY_CHARS)));
+		summary = render();
+	}
+	if (summary.length > MAX_SUMMARY_CHARS && quickCheck.length > 1) {
+		quickCheck = oneLine(quickCheck, Math.max(1, quickCheck.length - (summary.length - MAX_SUMMARY_CHARS)));
+		summary = render();
+	}
 	return oneLine(summary, MAX_SUMMARY_CHARS);
 }
 
